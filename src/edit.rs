@@ -412,6 +412,7 @@ pub fn apply(take: &Take, edit_set: &EditSet) -> Result<Take> {
 /// says who is answering for a place where the file cannot say what the music
 /// is. A caller that has nothing to answer for never has to mention it. See #26.
 pub fn apply_allowing(take: &Take, edit_set: &EditSet, allowed: &[Site]) -> Result<Take> {
+    take.require_complete()?;
     Ok(apply_traced(take, edit_set, allowed)?.0)
 }
 

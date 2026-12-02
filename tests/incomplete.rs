@@ -1,0 +1,289 @@
+//! The SMF header and chunk lengths state what a Take should contain (#97).
+
+mod common;
+
+use common::mid;
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+
+// Format 1, two tracks, 480 PPQ. Each track strikes a note at Tick 0
+// and releases it at Tick 480, then ends. The variants below remove bytes
+// without changing the declarations being tested.
+const TWO_TRACKS: &[u8] = b"MThd\0\0\0\x06\0\x01\0\x02\x01\xe0\
+    MTrk\0\0\0\x0d\0\x90\x3c\x50\x83\x60\x80\x3c\x40\0\xff\x2f\0\
+    MTrk\0\0\0\x0d\0\x91\x30\x50\x83\x60\x81\x30\x40\0\xff\x2f\0";
+const TRACK_ONE_END: usize = 35;
+
+fn take(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+    let path = dir.join(name);
+    std::fs::write(&path, bytes).unwrap();
+    path
+}
+
+struct Case {
+    path: PathBuf,
+    tracks: usize,
+    notes: usize,
+    truncated: Value,
+    why: Option<&'static str>,
+}
+
+fn cases(dir: &Path) -> [Case; 5] {
+    let mut one_track = TWO_TRACKS[..TRACK_ONE_END].to_vec();
+    one_track[11] = 1;
+    [
+        Case {
+            path: take(dir, "one.mid", &one_track),
+            tracks: 1,
+            notes: 1,
+            truncated: Value::Null,
+            why: None,
+        },
+        Case {
+            path: take(dir, "two.mid", TWO_TRACKS),
+            tracks: 2,
+            notes: 2,
+            truncated: Value::Null,
+            why: None,
+        },
+        Case {
+            path: take(dir, "missing.mid", &TWO_TRACKS[..TRACK_ONE_END]),
+            tracks: 1,
+            notes: 1,
+            truncated: json!({"missing_tracks": {"first": 1, "last": 1}}),
+            why: Some("missing track 1"),
+        },
+        Case {
+            path: take(dir, "cut-between-events.mid", &TWO_TRACKS[..52]),
+            tracks: 2,
+            notes: 2,
+            truncated: json!({"truncated_track": {"track": 1, "byte": 52, "declared_end": 56}}),
+            why: Some("track 1 is truncated at byte 52 (declared end 56)"),
+        },
+        Case {
+            path: take(dir, "cut-inside-event.mid", &TWO_TRACKS[..51]),
+            tracks: 2,
+            notes: 1,
+            truncated: json!({
+                "truncated_track": {"track": 1, "byte": 51, "declared_end": 56},
+                "unreleased_strikes": [{"track": 1, "channel": 1, "pitch": 48, "tick": 0}]
+            }),
+            why: Some("track 1 is truncated at byte 51 (declared end 56)"),
+        },
+    ]
+}
+
+fn reading(command: &str, case: &Case) -> Value {
+    let path = &case.path;
+    let output = mid().args([command, "--json"]).arg(path).output().unwrap();
+    assert!(output.status.success(), "{command} {path:?}: {output:?}");
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        value.get("truncated"),
+        Some(&case.truncated),
+        "{command} {path:?}"
+    );
+    let human = mid().arg(command).arg(path).output().unwrap();
+    assert!(human.status.success(), "{command} {path:?}: {human:?}");
+    if let Some(reason) = case.why {
+        let stdout = std::str::from_utf8(&human.stdout).unwrap();
+        let first = stdout.lines().next().unwrap();
+        assert!(first.starts_with("incomplete Take"), "{first}");
+        assert!(first.contains(reason), "{first}");
+    }
+    value
+}
+
+#[test]
+fn info_reports_the_tracks_it_reads_and_the_truncation() {
+    let dir = tempfile::tempdir().unwrap();
+    for case in cases(dir.path()) {
+        let info = reading("info", &case);
+        assert_eq!(info["tracks"], case.tracks);
+    }
+}
+
+#[test]
+fn inspect_keeps_the_known_notes_and_reports_unreleased_strikes() {
+    let dir = tempfile::tempdir().unwrap();
+    for case in cases(dir.path()) {
+        let listing = reading("inspect", &case);
+        let notes = listing["notes"].as_array().unwrap();
+        assert_eq!(notes.len(), case.notes);
+        assert_eq!(notes[0]["pitch"], 60);
+        assert_eq!(notes[0]["duration"], 480);
+        if case.notes == 2 {
+            assert_eq!(notes[1]["pitch"], 48);
+            assert_eq!(notes[1]["duration"], 480);
+        }
+    }
+}
+
+fn refuses(output: std::process::Output, path: &Path, reason: &str) {
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let stderr = std::str::from_utf8(&output.stderr).unwrap();
+    assert!(stderr.contains(&*path.to_string_lossy()), "{stderr}");
+    assert!(stderr.contains(reason), "{stderr}");
+}
+
+#[test]
+fn diff_refuses_truncation_in_either_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let cases = cases(dir.path());
+    let healthy = &cases[1].path;
+    for case in &cases {
+        let path = &case.path;
+        if let Some(reason) = case.why {
+            for inputs in [[path, healthy], [healthy, path]] {
+                let output = mid()
+                    .args(["diff", "--json"])
+                    .args(inputs)
+                    .output()
+                    .unwrap();
+                refuses(output, path, reason);
+            }
+        } else {
+            mid()
+                .args(["diff", "--json"])
+                .args([path, path])
+                .assert()
+                .success();
+        }
+    }
+}
+
+#[test]
+fn apply_refuses_truncation_before_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let edits = common::empty_edit_set(dir.path());
+    let result = dir.path().join("applied.mid");
+    for case in cases(dir.path()) {
+        let output = mid()
+            .arg("apply")
+            .arg(&case.path)
+            .arg(&edits)
+            .arg("-o")
+            .arg(&result)
+            .output()
+            .unwrap();
+        if let Some(reason) = case.why {
+            refuses(output, &case.path, reason);
+            assert!(!result.exists());
+        } else {
+            assert!(output.status.success(), "{output:?}");
+            let original = std::fs::read(&case.path).unwrap();
+            let applied = std::fs::read(&result).unwrap();
+            assert_eq!(
+                midly::Smf::parse(&original).unwrap(),
+                midly::Smf::parse(&applied).unwrap()
+            );
+            std::fs::remove_file(&result).unwrap();
+        }
+    }
+}
+
+#[test]
+fn derive_refuses_truncation_in_either_input_before_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let cases = cases(dir.path());
+    let healthy = &cases[1].path;
+    let result = dir.path().join("derived.json");
+    for case in &cases {
+        let path = &case.path;
+        if let Some(reason) = case.why {
+            for inputs in [[path, healthy], [healthy, path]] {
+                let output = mid()
+                    .args(["derive", "--json"])
+                    .args(inputs)
+                    .arg("-o")
+                    .arg(&result)
+                    .output()
+                    .unwrap();
+                refuses(output, path, reason);
+                assert!(!result.exists());
+            }
+        } else {
+            mid()
+                .args(["derive", "--json"])
+                .args([path, path])
+                .arg("-o")
+                .arg(&result)
+                .assert()
+                .success();
+            let edits: Value = serde_json::from_slice(&std::fs::read(&result).unwrap()).unwrap();
+            assert_eq!(edits, json!({"edits": []}));
+            std::fs::remove_file(&result).unwrap();
+        }
+    }
+}
+
+#[test]
+fn unknown_chunks_are_skipped_and_extra_tracks_do_not_mean_truncation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut bytes = TWO_TRACKS.to_vec();
+    bytes.splice(
+        TRACK_ONE_END..TRACK_ONE_END,
+        b"JUNK\0\0\0\x04MTrk".iter().copied(),
+    );
+    bytes[11] = 1;
+    let case = Case {
+        path: take(dir.path(), "extra-track-with-unknown-chunk.mid", &bytes),
+        tracks: 2,
+        notes: 2,
+        truncated: Value::Null,
+        why: None,
+    };
+    let info = reading("info", &case);
+    assert_eq!(info["tracks"], 2);
+
+    bytes.truncate(TRACK_ONE_END + 12);
+    bytes[11] = 2;
+    let case = Case {
+        path: take(dir.path(), "missing-track-with-unknown-chunk.mid", &bytes),
+        tracks: 1,
+        notes: 1,
+        truncated: json!({"missing_tracks": {"first": 1, "last": 1}}),
+        why: Some("missing track 1"),
+    };
+    let info = reading("info", &case);
+    assert_eq!(info["tracks"], 1);
+}
+
+#[test]
+fn cut_and_missing_tracks_are_both_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut bytes = TWO_TRACKS[..52].to_vec();
+    bytes[11] = 4;
+    let case = Case {
+        path: take(dir.path(), "cut-and-missing.mid", &bytes),
+        tracks: 2,
+        notes: 2,
+        truncated: json!({
+            "missing_tracks": {"first": 2, "last": 3},
+            "truncated_track": {"track": 1, "byte": 52, "declared_end": 56}
+        }),
+        why: Some("missing tracks 2–3, track 1 is truncated at byte 52"),
+    };
+    reading("info", &case);
+}
+
+#[test]
+fn inspect_still_refuses_an_unreleased_note_on_an_uncut_track() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut bytes = TWO_TRACKS[..51].to_vec();
+    bytes[29] = 59; // Track 0 releases a different pitch from the one it strikes.
+    let path = take(dir.path(), "unreleased-on-uncut-track.mid", &bytes);
+    let output = mid()
+        .args(["inspect", "--json"])
+        .arg(path)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let stderr = std::str::from_utf8(&output.stderr).unwrap();
+    assert!(
+        stderr.contains("track 0 has a note on channel 0, pitch 60, that is never released"),
+        "{stderr}"
+    );
+}

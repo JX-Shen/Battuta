@@ -87,11 +87,11 @@ impl Take {
     /// Edit naming it is an Edit to this passage.
     pub fn notes_in(&self, bars: Option<BarRange>) -> Result<Vec<Note>> {
         let Some(bars) = bars else {
-            return self.notes();
+            return self.notes_in_fragment();
         };
         let span = self.tick_span(bars)?;
         Ok(self
-            .notes()?
+            .notes_in_fragment()?
             .into_iter()
             .filter(|note| span.start <= note.start && note.start < span.end)
             .collect())
@@ -108,7 +108,7 @@ impl Take {
         };
         let span = self.tick_span(bars)?;
         Ok(self
-            .notes()?
+            .notes_in_fragment()?
             .iter()
             .filter(|note| {
                 note.start < span.start

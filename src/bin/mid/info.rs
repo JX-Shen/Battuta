@@ -34,6 +34,9 @@ use std::path::PathBuf;
 /// In JSON, `tempo_at` has the same kind, value or candidates as `tempo`.
 /// It also carries the requested `tick` and the source `stated_from` Tick.
 /// `stated_from` is absent when the reading is unstated.
+///
+/// In JSON, `truncated` gives the missing tracks or cut track chunk and any
+/// unreleased strikes if the file ends early, and is null otherwise.
 #[derive(clap::Args)]
 #[command(verbatim_doc_comment)]
 pub struct Args {
@@ -73,6 +76,10 @@ pub fn run(args: Args) -> battuta::Result<()> {
             None => println!("{}", crate::json(&info)),
         }
         return Ok(());
+    }
+
+    if let Some(truncated) = &info.truncated {
+        println!("{}", crate::wording::incomplete_take(truncated));
     }
 
     // Through the same column mechanism `inspect` and `diff` use, rather than a

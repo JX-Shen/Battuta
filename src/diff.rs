@@ -419,6 +419,8 @@ const DEFAULT_TOLERANCE_DIVISOR: u32 = 4;
 /// refused rather than compared. Every number here is a Tick, and Ticks in the
 /// two files would not be the same unit — see `Error::PpqMismatch`.
 pub fn diff(before: &Take, after: &Take, tolerance: Option<u32>) -> Result<Diff> {
+    before.require_complete()?;
+    after.require_complete()?;
     let before_ppq = before.ppq()?;
     let after_ppq = after.ppq()?;
     if before_ppq != after_ppq {

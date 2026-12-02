@@ -91,6 +91,9 @@ use std::path::PathBuf;
 /// states and nothing else, so a Take that states none, or none until part way
 /// in, prints Ticks alone, and so does every Tick from one where two tracks
 /// state contradicting tempos. `mid info` says which. `--json` carries Ticks only.
+///
+/// In JSON, `truncated` gives the missing tracks or cut track chunk and any
+/// unreleased strikes if the file ends early, and is null otherwise.
 #[derive(clap::Args)]
 #[command(verbatim_doc_comment)]
 pub struct Args {
@@ -120,7 +123,7 @@ pub struct Args {
 /// State values carry a `kind`: unstated, determinate, or indeterminate.
 /// Indeterminate intervals retain candidate values and sources — #42.
 #[derive(serde::Serialize)]
-struct Listing {
+struct Listing<'a> {
     programs: Vec<battuta::Program>,
     stated_programs: Vec<battuta::StatedProgram>,
     controllers: Vec<battuta::Controller>,
@@ -141,6 +144,7 @@ struct Listing {
     /// begins, and so are not in `notes` (#67). Nought for a whole Take.
     /// Appended, and nothing above moved.
     held_in: usize,
+    truncated: Option<&'a battuta::take::Truncated>,
 }
 
 pub fn run(args: Args) -> battuta::Result<()> {
@@ -167,9 +171,14 @@ pub fn run(args: Args) -> battuta::Result<()> {
                 unranked_tempos,
                 notes,
                 held_in,
+                truncated: take.truncated(),
             })
         );
         return Ok(());
+    }
+
+    if let Some(truncated) = take.truncated() {
+        println!("{}", crate::wording::incomplete_take(truncated));
     }
 
     // Read once for the whole listing rather than per row: every Tick of a Take

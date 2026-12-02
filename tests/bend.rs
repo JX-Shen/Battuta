@@ -507,6 +507,7 @@ fn the_payload_gains_two_lists_and_moves_nothing() {
             "stated_bends",
             "stated_controllers",
             "stated_programs",
+            "truncated", // #97 checks the file before reporting what it read.
             "unranked",
             "unranked_tempos",
         ]

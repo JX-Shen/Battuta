@@ -1375,11 +1375,46 @@ pub fn rescaling(scaling: battuta::derive::Rescaling) -> String {
     )
 }
 
+pub fn incomplete_take(fact: &battuta::take::Truncated) -> String {
+    let mut causes = Vec::new();
+    if let Some(missing) = fact.missing_tracks {
+        causes.push(if missing.first == missing.last {
+            format!("missing track {}", missing.first)
+        } else {
+            format!("missing tracks {}–{}", missing.first, missing.last)
+        });
+    }
+    if let Some(cut) = fact.truncated_track {
+        causes.push(format!(
+            "track {} is truncated at byte {} (declared end {})",
+            cut.track, cut.byte, cut.declared_end
+        ));
+    }
+    let mut line = format!("incomplete Take — {}", causes.join(", "));
+    for strike in &fact.unreleased_strikes {
+        use std::fmt::Write;
+        write!(
+            line,
+            "\nunreleased strike on track {}, channel {}, pitch {}, tick {}",
+            strike.track, strike.channel, strike.pitch, strike.tick
+        )
+        .expect("writing to a String succeeds");
+    }
+    line
+}
+
 pub fn error(error: &battuta::Error) -> String {
     use battuta::derive::PpqTickRefusal;
     use battuta::Error;
 
     match error {
+        Error::TruncatedTake { path, truncated } => {
+            format!(
+                "mid: {} is an {}",
+                path.display(),
+                incomplete_take(truncated)
+            )
+        }
         Error::DeriveInexactPpq {
             before_ppq,
             after_ppq,

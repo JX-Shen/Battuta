@@ -68,6 +68,8 @@ pub struct Derived {
 /// Derive a verified Edit Set from the note identities in two Takes. A
 /// refusal names the differences the normal form could not reproduce.
 pub fn derive(before: &Take, after: &Take, tolerance_ticks: u32) -> Result<Derived> {
+    before.require_complete()?;
+    after.require_complete()?;
     let input = before.smf()?;
     let mut target = after.smf()?;
     let mut track_ends: Vec<_> = [&input, &target]

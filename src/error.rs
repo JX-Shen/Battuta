@@ -28,6 +28,12 @@ pub enum Error {
         source: std::io::Error,
     },
 
+    #[error("{path} is an incomplete Take")]
+    TruncatedTake {
+        path: PathBuf,
+        truncated: crate::take::Truncated,
+    },
+
     #[error("{path} is not a MIDI file this tool can read: {source}")]
     Malformed {
         path: PathBuf,

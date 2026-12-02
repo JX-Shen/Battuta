@@ -1,7 +1,7 @@
 use crate::error::{Error, Result};
 use crate::note::{Note, NoteId};
 use crate::reading::{Candidate, Reading, Timeline, UnrankedSpan};
-use midly::{Format, MetaMessage, MidiMessage, Smf, Timing, TrackEventKind};
+use midly::{Format, MetaMessage, MidiMessage, Smf, Timing, TrackEvent, TrackEventKind};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -26,6 +26,45 @@ use std::sync::Arc;
 pub struct Take {
     path: Option<PathBuf>,
     bytes: Vec<u8>,
+    truncated: Option<Truncated>,
+}
+
+/// What is missing from the file that holds a Take (#97).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct Truncated {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub missing_tracks: Option<MissingTracks>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub truncated_track: Option<TruncatedTrack>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unreleased_strikes: Vec<UnreleasedStrike>,
+}
+
+/// The missing track numbers, zero-based and inclusive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct MissingTracks {
+    pub first: usize,
+    pub last: usize,
+}
+
+/// The track chunk cut short and the first unavailable byte of the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct TruncatedTrack {
+    pub track: usize,
+    /// Zero-based offset from the start of the file.
+    pub byte: usize,
+    /// Zero-based byte offset immediately after the declared chunk.
+    pub declared_end: u64,
+}
+
+/// A strike read from a cut track that has no release in the bytes available.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct UnreleasedStrike {
+    pub track: usize,
+    pub channel: u8,
+    pub pitch: u8,
+    pub tick: u32,
 }
 
 /// What a Take is, before anything in it is looked at.
@@ -60,6 +99,8 @@ pub struct Info {
     /// whose fields above already say it.
     #[serde(skip)]
     pub no_bars: Option<NoBars>,
+    /// The file ends before its declarations, or `None` when it does not.
+    pub truncated: Option<Truncated>,
 }
 
 /// Why a Take has no Bar lines: each of the refusals `--bars` reports, as data.
@@ -184,14 +225,17 @@ impl Take {
             path: path.to_path_buf(),
             source,
         })?;
-        let take = Take {
+        let mut take = Take {
             path: Some(path.to_path_buf()),
             bytes,
+            truncated: None,
         };
         // Parsed here so an unreadable Take fails at `read`, naming the file,
         // rather than at whatever later call happened to touch it first. The
         // same pass settles the Tick range.
-        take.within_tick_range()?;
+        let smf = take.smf()?;
+        take.within_tick_range(&smf)?;
+        take.truncated = take.read_truncation(&smf)?;
         Ok(take)
     }
 
@@ -205,7 +249,11 @@ impl Take {
         let mut bytes = Vec::new();
         smf.write(&mut bytes)
             .map_err(|source| Error::Encode(source.to_string()))?;
-        let take = Take { path: None, bytes };
+        let take = Take {
+            path: None,
+            bytes,
+            truncated: None,
+        };
         // Checked here as well as in `read`, at the cost of parsing back what
         // was just written. No Edit can reach past the range — every one of them
         // lands its Ticks through a `u32` conversion, and a passage only ever
@@ -213,8 +261,87 @@ impl Take {
         // is worth more than the argument: it is what every unchecked `+=` in
         // this crate rests on, and an argument is a thing a later Edit breaks
         // silently.
-        take.within_tick_range()?;
+        take.within_tick_range(&take.smf()?)?;
         Ok(take)
+    }
+
+    /// Where the file read ends before what it declares, if it does (#97).
+    pub fn truncated(&self) -> Option<&Truncated> {
+        self.truncated.as_ref()
+    }
+
+    /// Require all the track data stated by the file before comparing or editing it (#97).
+    pub(crate) fn require_complete(&self) -> Result<()> {
+        if let Some(truncated) = self.truncated() {
+            return Err(Error::TruncatedTake {
+                path: self.described_path(),
+                truncated: truncated.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    fn read_truncation(&self, smf: &Smf<'_>) -> Result<Option<Truncated>> {
+        let (_, tracks) = midly::parse(&self.bytes).map_err(|source| Error::Malformed {
+            path: self.described_path(),
+            source,
+        })?;
+        // Before iteration, midly's hint is the count stated in MThd.
+        let declared = tracks.size_hint().0;
+        let mut chunks = tracks.unread();
+        // The iterator exposes the SMF payload, including inside an RMID file.
+        let end = chunks.as_ptr() as usize - self.bytes.as_ptr() as usize + chunks.len();
+        let mut found = 0;
+        let mut truncated_track = None;
+        while let Some((header, data)) = chunks.split_first_chunk::<8>() {
+            let len = u32::from_be_bytes(header[4..].try_into().expect("four length bytes"));
+            let len = len as usize;
+            if &header[..4] == b"MTrk" {
+                if len > data.len() {
+                    truncated_track = Some(TruncatedTrack {
+                        track: found,
+                        byte: end,
+                        declared_end: end as u64 + (len - data.len()) as u64,
+                    });
+                }
+                found += 1;
+            }
+            let Some(rest) = data.get(len..) else {
+                break;
+            };
+            chunks = rest;
+        }
+        let missing_tracks = (found < declared).then(|| MissingTracks {
+            first: found,
+            last: declared - 1,
+        });
+        if missing_tracks.is_none() && truncated_track.is_none() {
+            return Ok(None);
+        }
+        let mut unreleased = Vec::new();
+        if let Some(cut) = truncated_track {
+            if let Some(events) = smf.tracks.get(cut.track) {
+                for ((channel, pitch), strikes) in pair_track(cut.track, events, |_| {}) {
+                    unreleased.extend(strikes.into_iter().map(|strike| {
+                        (
+                            strike.on_event,
+                            UnreleasedStrike {
+                                track: cut.track,
+                                channel,
+                                pitch,
+                                tick: strike.start,
+                            },
+                        )
+                    }));
+                }
+            }
+        }
+        unreleased.sort_unstable_by_key(|(event, _)| *event);
+        Ok(Some(Truncated {
+            missing_tracks,
+            truncated_track,
+            unreleased_strikes: unreleased.into_iter().map(|(_, strike)| strike).collect(),
+        }))
     }
 
     /// Refuse a Take whose events accumulate past the largest absolute Tick this
@@ -235,8 +362,8 @@ impl Take {
     ///
     /// The alternative was widening every public Tick to `u64`; #15 records
     /// why refusing was chosen over paying that on every Take anyone has.
-    fn within_tick_range(&self) -> Result<()> {
-        for track in &self.smf()?.tracks {
+    fn within_tick_range(&self, smf: &Smf<'_>) -> Result<()> {
+        for track in &smf.tracks {
             let mut tick = 0u32;
             for event in track {
                 tick =
@@ -436,6 +563,7 @@ impl Take {
             // `info` describes a Take rather than diagnosing it.
             length_bars,
             no_bars,
+            truncated: self.truncated.clone(),
         })
     }
 
@@ -521,56 +649,24 @@ impl Take {
     /// The order is what fixes the occurrence index in each identity, so it is
     /// part of the contract rather than an implementation convenience.
     pub fn notes(&self) -> Result<Vec<Note>> {
+        self.paired_notes(None)
+    }
+
+    /// Read closed notes in a fragment, leaving open strikes to the truncation report.
+    pub(crate) fn notes_in_fragment(&self) -> Result<Vec<Note>> {
+        let cut = self.truncated().and_then(|fact| fact.truncated_track);
+        self.paired_notes(cut.map(|chunk| chunk.track))
+    }
+
+    fn paired_notes(&self, cut_track: Option<usize>) -> Result<Vec<Note>> {
         let smf = self.smf()?;
         let mut pairs: Vec<Pairing> = Vec::new();
 
-        for (track_index, track) in smf.tracks.iter().enumerate() {
-            // Note-ons waiting for their release, oldest first per (channel, pitch).
-            let mut open: HashMap<(u8, u8), Vec<OpenNote>> = HashMap::new();
-            let mut tick = 0u32;
-
-            for (event_index, event) in track.iter().enumerate() {
-                tick += event.delta.as_int();
-                let TrackEventKind::Midi { channel, message } = event.kind else {
-                    continue;
-                };
-                let channel = channel.as_int();
-                match message {
-                    MidiMessage::NoteOn { key, vel } if vel.as_int() > 0 => {
-                        open.entry((channel, key.as_int()))
-                            .or_default()
-                            .push(OpenNote {
-                                on_event: event_index,
-                                start: tick,
-                                velocity: vel.as_int(),
-                            });
-                    }
-                    // A note-on with velocity 0 is a note-off; the two spellings
-                    // are interchangeable in the format and must be here too.
-                    MidiMessage::NoteOff { key, .. } | MidiMessage::NoteOn { key, .. } => {
-                        let pitch = key.as_int();
-                        let Some(pending) = open.get_mut(&(channel, pitch)) else {
-                            continue;
-                        };
-                        if pending.is_empty() {
-                            continue;
-                        }
-                        let open_note = pending.remove(0);
-                        pairs.push(Pairing {
-                            track: track_index,
-                            channel,
-                            pitch,
-                            start: open_note.start,
-                            duration: tick - open_note.start,
-                            velocity: open_note.velocity,
-                            on_event: open_note.on_event,
-                            off_event: event_index,
-                        });
-                    }
-                    _ => {}
-                }
+        for (track_index, events) in smf.tracks.iter().enumerate() {
+            let open = pair_track(track_index, events, |pair| pairs.push(pair));
+            if cut_track == Some(track_index) {
+                continue;
             }
-
             if let Some((&(channel, pitch), _)) = open.iter().find(|(_, v)| !v.is_empty()) {
                 return Err(Error::UnterminatedNote {
                     track: track_index,
@@ -630,6 +726,60 @@ struct Pairing {
     velocity: u8,
     on_event: usize,
     off_event: usize,
+}
+
+fn pair_track(
+    track: usize,
+    events: &[TrackEvent<'_>],
+    mut emit: impl FnMut(Pairing),
+) -> HashMap<(u8, u8), Vec<OpenNote>> {
+    // Note-ons waiting for their release, oldest first per (channel, pitch).
+    let mut open: HashMap<(u8, u8), Vec<OpenNote>> = HashMap::new();
+    let mut tick = 0u32;
+
+    for (event_index, event) in events.iter().enumerate() {
+        tick += event.delta.as_int();
+        let TrackEventKind::Midi { channel, message } = event.kind else {
+            continue;
+        };
+        let channel = channel.as_int();
+        match message {
+            MidiMessage::NoteOn { key, vel } if vel.as_int() > 0 => {
+                open.entry((channel, key.as_int()))
+                    .or_default()
+                    .push(OpenNote {
+                        on_event: event_index,
+                        start: tick,
+                        velocity: vel.as_int(),
+                    });
+            }
+            // A note-on with velocity 0 is a note-off; the two spellings
+            // are interchangeable in the format and must be here too.
+            MidiMessage::NoteOff { key, .. } | MidiMessage::NoteOn { key, .. } => {
+                let pitch = key.as_int();
+                let Some(pending) = open.get_mut(&(channel, pitch)) else {
+                    continue;
+                };
+                if pending.is_empty() {
+                    continue;
+                }
+                let open_note = pending.remove(0);
+                emit(Pairing {
+                    track,
+                    channel,
+                    pitch,
+                    start: open_note.start,
+                    duration: tick - open_note.start,
+                    velocity: open_note.velocity,
+                    on_event: open_note.on_event,
+                    off_event: event_index,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    open
 }
 
 /// Write a complete artefact beside its destination before replacing it.
