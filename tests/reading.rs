@@ -115,9 +115,9 @@ fn same_track_final_values_and_cross_track_agreement_remain_determinate() {
         match kind {
             "tempo" => assert_eq!(
                 read.info().unwrap().tempo,
-                battuta::Reading::Determinate {
+                Some(battuta::Reading::Determinate {
                     value: battuta::Tempo::from_micros_per_quarter(high)
-                }
+                })
             ),
             "program" => assert_eq!(
                 read.programs_in(None).unwrap().programs[0].program,
