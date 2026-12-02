@@ -413,6 +413,29 @@ pub fn apply(take: &Take, edit_set: &EditSet) -> Result<Take> {
 /// is. A caller that has nothing to answer for never has to mention it. See #26.
 pub fn apply_allowing(take: &Take, edit_set: &EditSet, allowed: &[Site]) -> Result<Take> {
     take.require_complete()?;
+    // Refuse missing or repeated End-of-Track events before rewriting (#94).
+    for (track, events) in take.smf()?.tracks.iter().enumerate() {
+        let count = events
+            .iter()
+            .filter(|event| matches!(event.kind, TrackEventKind::Meta(MetaMessage::EndOfTrack)))
+            .count();
+        match count {
+            0 => {
+                return Err(Error::MissingTrackEnd {
+                    path: take.described_path(),
+                    track,
+                });
+            }
+            1 => (),
+            _ => {
+                return Err(Error::RepeatedTrackEnd {
+                    path: take.described_path(),
+                    track,
+                    count,
+                });
+            }
+        }
+    }
     Ok(apply_traced(take, edit_set, allowed)?.0)
 }
 

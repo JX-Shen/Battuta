@@ -34,6 +34,16 @@ pub enum Error {
         truncated: crate::take::Truncated,
     },
 
+    #[error("{path}: track {track} has no End-of-Track event")]
+    MissingTrackEnd { path: PathBuf, track: usize },
+
+    #[error("{path}: track {track} has {count} End-of-Track events")]
+    RepeatedTrackEnd {
+        path: PathBuf,
+        track: usize,
+        count: usize,
+    },
+
     #[error("{path} is not a MIDI file this tool can read: {source}")]
     Malformed {
         path: PathBuf,

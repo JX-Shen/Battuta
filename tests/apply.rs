@@ -275,6 +275,61 @@ fn an_empty_edit_set_round_trips_the_take() {
     );
 }
 
+// #94: complete chunks containing malformed track ends must leave both paths alone.
+fn refuses_malformed_track_end(end_count: usize, expected: &str) {
+    use midly::{MetaMessage, TrackEvent, TrackEventKind};
+
+    let dir = tempfile::tempdir().unwrap();
+    let input = common::build_note_event_take(
+        &dir.path().join("track-end.mid"),
+        &[
+            vec![(0, 0x90, 60, 64), (60, 0x80, 60, 0)],
+            vec![(0, 0x91, 48, 64), (60, 0x81, 48, 0)],
+        ],
+    );
+    let bytes = std::fs::read(&input).unwrap();
+    let mut take = midly::Smf::parse(&bytes).unwrap();
+    take.tracks[1].pop().unwrap();
+    take.tracks[1].extend((0..end_count).map(|_| TrackEvent {
+        delta: 0.into(),
+        kind: TrackEventKind::Meta(MetaMessage::EndOfTrack),
+    }));
+    take.save(&input).unwrap();
+    let original = std::fs::read(&input).unwrap();
+    let edits = empty_edit_set(dir.path());
+    let output = dir.path().join("output.mid");
+
+    let apply = || {
+        mid()
+            .arg("apply")
+            .arg(&input)
+            .arg(&edits)
+            .arg("-o")
+            .arg(&output)
+            .assert()
+            .code(1)
+            .stderr(predicates::str::contains(expected));
+        assert_eq!(std::fs::read(&input).unwrap(), original);
+    };
+
+    apply();
+    assert!(!output.exists());
+
+    std::fs::write(&output, b"previous output").unwrap();
+    apply();
+    assert_eq!(std::fs::read(&output).unwrap(), b"previous output");
+}
+
+#[test]
+fn apply_refuses_a_missing_track_end_before_writing() {
+    refuses_malformed_track_end(0, "track 1 has no End-of-Track event");
+}
+
+#[test]
+fn apply_refuses_repeated_track_ends_before_writing() {
+    refuses_malformed_track_end(2, "track 1 has 2 End-of-Track events");
+}
+
 #[test]
 fn the_round_trip_keeps_durations_exactly() {
     let dir = tempfile::tempdir().expect("temp dir");
