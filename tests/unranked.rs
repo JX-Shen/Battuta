@@ -727,3 +727,33 @@ fn a_program_on_one_track_and_a_bend_on_another_are_not_one_address() {
         "a program and a bend were read as one address: {rows:?}"
     );
 }
+
+#[test]
+fn program_and_strike_kept_at_their_input_tick_do_not_require_an_opt_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let take = apart(dir.path(), &[(0, 40), (10, 56)]);
+    let moves = r#"{"kind":"move_note","id":"t1:c0:p60:s0:n0","delta_ticks":10},
+                    {"kind":"move_note","id":"t1:c0:p60:s0:n0","delta_ticks":-10}"#;
+
+    for edits in ["", moves] {
+        let (ok, stderr, out) = applied(&take, edits, &[]);
+        assert!(ok, "{stderr}");
+        assert_eq!(common::event_stream(&out), common::event_stream(&take));
+    }
+}
+
+#[test]
+fn moving_to_a_program_at_a_new_tick_requires_its_addressed_opt_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let take = apart(dir.path(), &[(0, 40), (10, 56)]);
+    let edit = r#"{"kind":"move_note","id":"t1:c0:p60:s0:n0","delta_ticks":10}"#;
+
+    let (ok, stderr, out) = applied(&take, edit, &[]);
+    assert!(!ok);
+    assert!(stderr.contains("--allow-unranked t2:c0:s10"), "{stderr}");
+    assert!(!out.exists());
+
+    let (ok, stderr, out) = applied(&take, edit, &["t2:c0:s10"]);
+    assert!(ok, "{stderr}");
+    assert!(common::events_of_track(&out, 1).contains(&(10, "strikes")));
+}

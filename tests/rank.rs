@@ -1806,24 +1806,27 @@ fn apply_changes_bank_value_in_an_inherited_cross_track_relation() {
     assert_eq!(event_stream(&after), event_stream(&target));
 }
 
+fn single_track_rank_take(
+    path: &std::path::Path,
+    events: Vec<(u32, midly::TrackEventKind<'static>)>,
+) -> std::path::PathBuf {
+    let path = common::build_state_tracks(path, &[events]);
+    let bytes = std::fs::read(&path).unwrap();
+    let mut smf = midly::Smf::parse(&bytes).unwrap();
+    smf.header.format = midly::Format::SingleTrack;
+    smf.save(&path).unwrap();
+    path
+}
+
 #[test]
 fn apply_resolves_carried_strikes_after_a_later_edit_vacates_the_pitch() {
-    use common::{build_state_tracks, control_change, event_stream, release, strike};
-    use midly::{Format, Smf};
+    use common::{control_change, event_stream, release, strike};
     use serde_json::json;
 
     let dir = tempfile::tempdir().unwrap();
-    let write = |name, events| {
-        let path = build_state_tracks(&dir.path().join(name), &[events]);
-        let bytes = std::fs::read(&path).unwrap();
-        let mut smf = Smf::parse(&bytes).unwrap();
-        smf.header.format = Format::SingleTrack;
-        smf.save(&path).unwrap();
-        path
-    };
     let cut = control_change(0, 120, 0);
-    let before = write(
-        "before.mid",
+    let before = single_track_rank_take(
+        &dir.path().join("before.mid"),
         vec![
             strike(0, 60),
             cut,
@@ -1832,8 +1835,8 @@ fn apply_resolves_carried_strikes_after_a_later_edit_vacates_the_pitch() {
             release(60, 61),
         ],
     );
-    let target = write(
-        "target.mid",
+    let target = single_track_rank_take(
+        &dir.path().join("target.mid"),
         vec![
             strike(0, 61),
             cut,
@@ -1849,5 +1852,65 @@ fn apply_resolves_carried_strikes_after_a_later_edit_vacates_the_pitch() {
         transpose("t0:c0:p61:s0:n0")
     );
     let after = common::apply_state_case(&before, &edits, &[], true);
+    assert_eq!(event_stream(&after), event_stream(&target));
+}
+
+#[test]
+fn placing_a_program_between_strike_edits_can_require_two_edit_sets() {
+    use common::{control_change, event_stream, program_change, release, strike};
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cut = control_change(0, 120, 0);
+    let before = single_track_rank_take(
+        &dir.path().join("before.mid"),
+        vec![
+            strike(0, 60),
+            cut,
+            strike(0, 61),
+            release(60, 60),
+            release(60, 61),
+        ],
+    );
+    let target = single_track_rank_take(
+        &dir.path().join("target.mid"),
+        vec![
+            program_change(0, 4),
+            strike(0, 61),
+            cut,
+            strike(0, 62),
+            release(60, 62),
+            release(60, 61),
+        ],
+    );
+    let transpose = |id| json!({"kind": "transpose_note", "id": id, "semitones": 1});
+    let first = transpose("t0:c0:p60:s0:n0");
+    let last = transpose("t0:c0:p61:s0:n0");
+    let program = json!({"kind": "set_program", "track": 0, "channel": 0, "tick": 0, "program": 4});
+    let mixed = common::edit_set(dir.path(), "mixed", &format!("{first}, {program}, {last}"));
+    let never = dir.path().join("never.mid");
+    common::mid()
+        .arg("apply")
+        .args([&before, &mixed])
+        .arg("-o")
+        .arg(&never)
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("on track 0, at tick 0"))
+        .stderr(predicates::str::contains(
+            "program change on channel 0 behind a note it governs",
+        ));
+    assert!(!never.exists());
+
+    let transposed = common::apply_state_case(&before, &format!("{first}, {last}"), &[], true);
+    let program = common::edit_set(dir.path(), "program", &program.to_string());
+    let after = dir.path().join("after.mid");
+    common::mid()
+        .arg("apply")
+        .args([&transposed, &program])
+        .arg("-o")
+        .arg(&after)
+        .assert()
+        .success();
     assert_eq!(event_stream(&after), event_stream(&target));
 }

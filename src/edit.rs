@@ -781,9 +781,9 @@ impl std::str::FromStr for Site {
 ///   orders leave the channel where the Take says, so the file determining no
 ///   order determines nothing.
 ///
-/// State/strike checks concern written events; continuing-value checks concern
-/// affected addresses, including a move or deletion's source (#78). Unrelated
-/// carried sites remain the author's (ADR-0003); inspection reports them. See #26.
+/// Causal pairs are compared with the input events (#98). The legacy value
+/// and strike checks cover the remaining cases, including a move or deletion's
+/// source for continuing values (#78). Inspection reports carried sites.
 fn stay_rankable(
     tracks: &[Rewrite],
     format: Format,
@@ -799,6 +799,7 @@ fn stay_rankable(
     };
 
     let mut causal = BTreeSet::new();
+    let mut causal_strikes = BTreeMap::new();
     if format == Format::Parallel && tracks.len() > 1 {
         let events = tracks.iter().enumerate().flat_map(|(track, events)| {
             events
@@ -807,21 +808,38 @@ fn stay_rankable(
         });
         crate::rank::cross_track_pairs(
             events,
-            |first, second| first.changed || second.changed,
+            |first, second| first.written || second.written,
             |tick, channel, pair, first, second| {
                 use crate::RankedPairKind;
                 let (from, against) = (first.2, second.2);
                 let carried = from.tick == Some(tick)
                     && against.tick == Some(tick)
                     && crate::rank::midi_rank_pair(&from.kind, &against.kind) == Some(pair);
-                // Program/strike already has a refusal below. For a reset
-                // against a Controller value, that check reads the final
-                // batch and addresses the affected Controller's site (#79).
+                // Keep the existing Program/strike diagnostic in its traversal
+                // order, but decide admission here with the other causal pairs.
+                // Do not report other causal strike pairs again below.
+                if crate::rank::is_strike(&second.1) {
+                    let statement = match first.1 {
+                        MidiMessage::ProgramChange { .. } => Some(Statement::program(channel)),
+                        MidiMessage::Controller { controller, .. } => {
+                            Some(Statement::controller(channel, controller.as_int()))
+                        }
+                        _ => None,
+                    };
+                    if let Some(statement) = statement {
+                        let report = causal_strikes
+                            .entry((first.0, second.0, tick, statement))
+                            .or_insert(false);
+                        *report |= pair == RankedPairKind::ProgramBeforeStrike && !carried;
+                    }
+                }
                 let controller_against_reset = matches!(
                     (pair, second.1),
                     (RankedPairKind::ControllerResetOrder, MidiMessage::Controller { controller, .. })
                         if controller.as_int() < FIRST_CHANNEL_MODE
                 );
+                // The continuing reset rule addresses the affected
+                // Controller's site and reads the final batch (#79).
                 if !carried
                     && pair != RankedPairKind::ProgramBeforeStrike
                     && !controller_against_reset
@@ -842,6 +860,13 @@ fn stay_rankable(
             })?;
         }
     }
+
+    let reports_against_strike = |stating, sounding, tick, statement| {
+        causal_strikes
+            .get(&(stating, sounding, tick, statement))
+            .copied()
+            .unwrap_or(true)
+    };
 
     // Continuing values are reduced by the same reader as inspection (#42,
     // #78). Strike ordering below is a separate relation (ADR-0008).
@@ -946,7 +971,9 @@ fn stay_rankable(
                 continue;
             }
             for (other, elsewhere) in tracks.iter().enumerate() {
-                if other == stating {
+                if other == stating
+                    || !reports_against_strike(stating, other, state.tick, statement)
+                {
                     continue;
                 }
                 if elsewhere
@@ -983,7 +1010,9 @@ fn stay_rankable(
                     })
                 };
                 for state in final_statements[other].iter().filter(|state| {
-                    state.tick == note.tick && state.statement.channel == note.channel
+                    state.tick == note.tick
+                        && state.statement.channel == note.channel
+                        && reports_against_strike(other, stating, note.tick, state.statement)
                 }) {
                     report(state.statement.state.named())?;
                 }

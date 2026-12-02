@@ -189,7 +189,7 @@ impl Statement {
 pub(crate) struct EventOrigin<'a> {
     pub(crate) tick: Option<u32>,
     pub(crate) kind: TrackEventKind<'a>,
-    pub(crate) changed: bool,
+    pub(crate) written: bool,
 }
 
 /// A track opened up so a whole Edit Set can be applied to it.
@@ -478,7 +478,7 @@ impl<'a> Rewrite<'a> {
                 EventOrigin {
                     tick: slot.source_tick,
                     kind: slot.source_kind,
-                    changed: slot.source_tick != Some(slot.tick) || slot.source_kind != slot.kind,
+                    written: slot.written.is_some(),
                 },
             )
         })

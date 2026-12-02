@@ -134,6 +134,9 @@ use std::path::PathBuf;
 /// and notes of that pitch already start there, it must also follow their
 /// strikes to preserve their occurrence indices. If both orders cannot hold,
 /// the Edit Set is refused.
+/// Where Edits in one Edit Set both move strikes and place state at the same
+/// Tick, `apply` may refuse a combination that two Edit Sets applied in turn
+/// would accept.
 ///
 /// A strike newly arriving at a Tick shared with All Sound Off (CC120) or
 /// All Notes Off (CC123) on its track and channel is refused. The refusal names
