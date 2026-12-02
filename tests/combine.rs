@@ -607,6 +607,44 @@ fn combine(a: &Path, sides: [&Side; 2], output: &Path) -> Outcome {
 }
 
 #[test]
+fn replay_refuses_when_the_common_take_has_no_track_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let notes = [(0, 60, 60, 64, 64)];
+    let normal = synth(&dir.path().join("normal.mid"), &notes, &[], 60);
+    let bytes = std::fs::read(&normal).unwrap();
+    let mut smf = Smf::parse(&bytes).unwrap();
+    smf.tracks[0].pop();
+    let common = dir.path().join("missing-track-end.mid");
+    smf.save(&common).unwrap();
+    let edits_path = dir.path().join("empty.json");
+    std::fs::write(&edits_path, br#"{"edits":[]}"#).unwrap();
+    let alternative = Side {
+        take: normal,
+        edits_path,
+        edits: Vec::new(),
+    };
+
+    let result = combine(
+        &common,
+        [&alternative, &alternative],
+        &dir.path().join("out.mid"),
+    );
+    assert_eq!(result.exit_code, Some(1), "{}", result.document);
+    assert_eq!(result.document["refusal"]["kind"], "source_replay_failed");
+    for reason in [common.to_str().unwrap(), "track 0", "End-of-Track"] {
+        assert!(result.stderr.contains(reason), "{}", result.stderr);
+        assert!(result.document["refusal"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains(reason));
+    }
+    assert_eq!(result.document["sides"][0]["verified"], false);
+    assert_eq!(result.document["sides"][1]["verified"], Value::Null);
+    assert_eq!(result.document["output"], Value::Null);
+    assert!(!result.output.exists());
+}
+
+#[test]
 fn an_unreadable_input_gets_a_receipt_before_any_side_is_verified() {
     let dir = tempfile::tempdir().expect("temp dir");
     let a = plain_a(dir.path());

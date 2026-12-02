@@ -412,6 +412,24 @@ pub fn apply(take: &Take, edit_set: &EditSet) -> Result<Take> {
 /// says who is answering for a place where the file cannot say what the music
 /// is. A caller that has nothing to answer for never has to mention it. See #26.
 pub fn apply_allowing(take: &Take, edit_set: &EditSet, allowed: &[Site]) -> Result<Take> {
+    Ok(apply_traced(take, edit_set, allowed)?.0)
+}
+
+/// Which event of the input Take each written event is: per track, per
+/// position in the written track, the index the event arrived at — `None` for
+/// one an Edit added and for the end-of-track, which is re-appended.
+pub(crate) type Origins = Vec<Vec<Option<usize>>>;
+
+/// `apply_allowing`, saying as well which input event each written one is.
+///
+/// One path, not two: `apply_allowing` is this with the trace dropped, so what
+/// `combine` replays an Alternative's account through is exactly what `mid
+/// apply` ran when the Alternative was made.
+pub(crate) fn apply_traced(
+    take: &Take,
+    edit_set: &EditSet,
+    allowed: &[Site],
+) -> Result<(Take, Origins)> {
     take.require_complete()?;
     // Refuse missing or repeated End-of-Track events before rewriting (#94).
     for (track, events) in take.smf()?.tracks.iter().enumerate() {
@@ -436,24 +454,6 @@ pub fn apply_allowing(take: &Take, edit_set: &EditSet, allowed: &[Site]) -> Resu
             }
         }
     }
-    Ok(apply_traced(take, edit_set, allowed)?.0)
-}
-
-/// Which event of the input Take each written event is: per track, per
-/// position in the written track, the index the event arrived at — `None` for
-/// one an Edit added and for the end-of-track, which is re-appended.
-pub(crate) type Origins = Vec<Vec<Option<usize>>>;
-
-/// `apply_allowing`, saying as well which input event each written one is.
-///
-/// One path, not two: `apply_allowing` is this with the trace dropped, so what
-/// `combine` replays an Alternative's account through is exactly what `mid
-/// apply` ran when the Alternative was made.
-pub(crate) fn apply_traced(
-    take: &Take,
-    edit_set: &EditSet,
-    allowed: &[Site],
-) -> Result<(Take, Origins)> {
     apply_checked(take, edit_set, allowed, &mut Err)
 }
 
