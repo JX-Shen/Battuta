@@ -290,8 +290,6 @@ impl Take {
         // Before iteration, midly's hint is the count stated in MThd.
         let declared = tracks.size_hint().0;
         let mut chunks = tracks.unread();
-        // The iterator exposes the SMF payload, including inside an RMID file.
-        let end = chunks.as_ptr() as usize - self.bytes.as_ptr() as usize + chunks.len();
         let mut found = 0;
         let mut truncated_track = None;
         while let Some((header, data)) = chunks.split_first_chunk::<8>() {
@@ -299,6 +297,9 @@ impl Take {
             let len = len as usize;
             if &header[..4] == b"MTrk" {
                 if len > data.len() {
+                    // A real chunk is still a slice of the original SMF or RMID bytes.
+                    let end =
+                        chunks.as_ptr() as usize - self.bytes.as_ptr() as usize + chunks.len();
                     truncated_track = Some(TruncatedTrack {
                         track: found,
                         byte: end,

@@ -73,6 +73,16 @@ fn cases(dir: &Path) -> [Case; 5] {
     ]
 }
 
+fn short_header(dir: &Path) -> Case {
+    Case {
+        path: take(dir, "short-mthd.mid", b"MThd\0\0\0\x07\0\x01\0\x01\x01\xe0"),
+        tracks: 0,
+        notes: 0,
+        truncated: json!({"missing_tracks": {"first": 0, "last": 0}}),
+        why: Some("missing track 0"),
+    }
+}
+
 fn reading(command: &str, case: &Case) -> Value {
     let path = &case.path;
     let output = mid().args([command, "--json"]).arg(path).output().unwrap();
@@ -101,6 +111,13 @@ fn info_reports_the_tracks_it_reads_and_the_truncation() {
         let info = reading("info", &case);
         assert_eq!(info["tracks"], case.tracks);
     }
+}
+
+#[test]
+fn info_reports_a_missing_track_after_a_short_header() {
+    let dir = tempfile::tempdir().unwrap();
+    let case = short_header(dir.path());
+    assert_eq!(reading("info", &case)["tracks"], case.tracks);
 }
 
 #[test]
@@ -227,7 +244,12 @@ fn combine_reports_truncation_as_an_input_read_failure() {
     std::fs::write(&edits, br#"{"edits":[]}"#).unwrap();
     let result = dir.path().join("combined.mid");
 
-    for case in cases.iter().filter(|case| case.why.is_some()) {
+    let short_header = short_header(dir.path());
+    for case in cases
+        .iter()
+        .filter(|case| case.why.is_some())
+        .chain([&short_header])
+    {
         let path = &case.path;
         assert!(path.is_absolute());
         for [common, first, second] in [
