@@ -70,9 +70,8 @@ struct InfoJson<'a> {
 pub fn run(args: Args) -> battuta::Result<()> {
     let take = battuta::Take::read(&args.take)?;
     let info = take.info()?;
-    let tempo = info.tempo.as_ref();
-    let tempo_at = match (tempo, args.at) {
-        (Some(_), Some(tick)) => Some(take.tempo_at(tick)?),
+    let tempo_at = match (info.independent_sequences, args.at) {
+        (false, Some(tick)) => Some(take.tempo_at(tick)?),
         _ => None,
     };
 
@@ -82,7 +81,9 @@ pub fn run(args: Args) -> battuta::Result<()> {
             crate::json(&InfoJson {
                 info: &info,
                 tempo_at: tempo_at.as_ref(),
-                timeline: tempo.is_none().then_some("independent_sequences"),
+                timeline: info
+                    .independent_sequences
+                    .then_some("independent_sequences"),
             })
         );
         return Ok(());
@@ -92,19 +93,15 @@ pub fn run(args: Args) -> battuta::Result<()> {
         println!("{}", crate::wording::incomplete_take(truncated));
     }
 
-    let Some(tempo) = tempo else {
-        crate::wording::table(&[
-            vec!["format".to_string(), "2".to_string()],
-            vec!["tracks".to_string(), info.tracks.to_string()],
-            vec!["ppq".to_string(), info.ppq.to_string()],
-            vec![
-                "length".to_string(),
-                format!("up to {} ticks in a track", info.length_ticks),
-            ],
-        ]);
-        println!("Each track is an independent sequence. No shared timeline is computed.");
+    if info.independent_sequences {
+        crate::wording::independent_sequences(&info);
         return Ok(());
-    };
+    }
+
+    let tempo = info
+        .tempo
+        .as_ref()
+        .expect("shared timeline has a Tempo reading");
 
     // Through the same column mechanism `inspect` and `diff` use, rather than a
     // second one made of hand-typed spaces. The labels are the widest thing in

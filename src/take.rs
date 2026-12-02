@@ -72,6 +72,9 @@ pub struct UnreleasedStrike {
 pub struct Info {
     /// SMF format: 0 single track, 1 parallel tracks, 2 sequential tracks.
     pub format: u8,
+    /// Whether each track is an independent sequence (#99).
+    #[serde(skip)]
+    pub independent_sequences: bool,
     pub tracks: usize,
     /// Ticks per quarter note.
     pub ppq: u16,
@@ -554,6 +557,7 @@ impl Take {
                 Format::Parallel => 1,
                 Format::Sequential => 2,
             },
+            independent_sequences,
             tracks: smf.tracks.len(),
             ppq,
             tempo: (!independent_sequences).then(|| {

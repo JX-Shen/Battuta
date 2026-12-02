@@ -1433,6 +1433,20 @@ pub fn rescaling(scaling: battuta::derive::Rescaling) -> String {
     )
 }
 
+/// Describe the separate sequences in a Format 2 Take (#99).
+pub fn independent_sequences(info: &battuta::Info) {
+    table(&[
+        vec!["format".to_string(), info.format.to_string()],
+        vec!["tracks".to_string(), info.tracks.to_string()],
+        vec!["ppq".to_string(), info.ppq.to_string()],
+        vec![
+            "length".to_string(),
+            format!("up to {} ticks in a track", info.length_ticks),
+        ],
+    ]);
+    println!("Each track is an independent sequence. No shared timeline is computed.");
+}
+
 pub fn incomplete_take(fact: &battuta::take::Truncated) -> String {
     let mut causes = Vec::new();
     if let Some(missing) = fact.missing_tracks {
