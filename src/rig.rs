@@ -84,6 +84,17 @@ pub struct Audition {
     pub rig: PathBuf,
 }
 
+/// The playback and render paths both require a shared timeline (#99).
+pub(crate) fn take_for_rig(path: &Path) -> Result<Take> {
+    let take = Take::read(path)?;
+    if take.smf()?.header.format == midly::Format::Sequential {
+        return Err(Error::NoSharedTimeline {
+            path: path.to_path_buf(),
+        });
+    }
+    Ok(take)
+}
+
 /// The whole of `mid play`: resolve the Rig, hand the Take to FluidSynth, and
 /// disclose which Rig was used.
 ///
@@ -108,14 +119,9 @@ pub fn play(
     rig: Option<PathBuf>,
     disclose: &mut dyn FnMut(&Rig),
 ) -> Result<Audition> {
-    // The passage is cut before the Rig is resolved. A Bar range that cannot be
-    // honoured is a mistake in the command rather than in the machine, and it
-    // is refused in the words `inspect --bars` refuses it in whether or not a
-    // Rig happens to be configured here. Nothing about how a Rig is resolved or
-    // disclosed changes: for a whole Take there is still nothing before it.
-    let passage = bars
-        .map(|bars| Take::read(take)?.passage(bars))
-        .transpose()?;
+    // The Take's format and the requested passage are decided before the Rig.
+    let parsed = take_for_rig(take)?;
+    let passage = bars.map(|bars| parsed.passage(bars)).transpose()?;
     let rig = Rig::resolve(rig)?;
 
     // Written out only now that there is something to play it through, and

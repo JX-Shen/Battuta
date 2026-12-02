@@ -648,3 +648,47 @@ fn rejects_an_invalid_tempo_query_tick_before_printing_a_report() {
             .stdout("");
     }
 }
+
+#[test]
+fn independent_sequences_have_no_shared_tempo_or_bars() {
+    use midly::{Format, Header, MetaMessage, Smf, Timing, TrackEvent, TrackEventKind};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("independent.mid");
+    let event = |delta: u32, message| TrackEvent {
+        delta: delta.into(),
+        kind: TrackEventKind::Meta(message),
+    };
+    Smf {
+        header: Header::new(Format::Sequential, Timing::Metrical(480.into())),
+        tracks: [500_000, 625_000]
+            .map(|tempo: u32| {
+                vec![
+                    event(0, MetaMessage::Tempo(tempo.into())),
+                    event(0, MetaMessage::TimeSignature(4, 2, 24, 8)),
+                    event(480, MetaMessage::EndOfTrack),
+                ]
+            })
+            .to_vec(),
+    }
+    .save(&path)
+    .unwrap();
+
+    let path = path.to_str().unwrap();
+    let human = common::human_output(&["info", path]);
+    assert!(
+        human.contains("independent sequence") && human.contains("No shared timeline"),
+        "{human}"
+    );
+    let json: serde_json::Value =
+        serde_json::from_str(&common::json_output(&["info", path, "--json"])).unwrap();
+    assert_eq!(json["format"], 2);
+    assert_eq!(json["timeline"], "independent_sequences");
+    assert_eq!(json.get("tempo"), Some(&serde_json::Value::Null));
+    assert!(json["tempo_stated_from"].is_null());
+    assert!(json["length_bars"].is_null());
+
+    let at: serde_json::Value =
+        serde_json::from_str(&common::json_output(&["info", path, "--json", "--at", "0"])).unwrap();
+    assert_eq!(at, json);
+}

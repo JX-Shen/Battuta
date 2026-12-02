@@ -47,6 +47,11 @@ pub enum Error {
     NotMetrical { path: PathBuf },
 
     #[error(
+        "{path} uses MIDI format 2, whose tracks are independent sequences without a shared timeline"
+    )]
+    NoSharedTimeline { path: PathBuf },
+
+    #[error(
         "{path} states a time signature whose denominator is 2^{power}, which is not a note value"
     )]
     UnreadableTimeSignature { path: PathBuf, power: u8 },

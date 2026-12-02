@@ -13,8 +13,7 @@
 use crate::bars::BarRange;
 use crate::edit::same_file;
 use crate::error::{Error, Result};
-use crate::rig::Rig;
-use crate::take::Take;
+use crate::rig::{take_for_rig, Rig};
 use crate::temporary::{TemporaryFile, TemporaryTake};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -82,9 +81,8 @@ pub fn render(
     // The passage is cut before the Rig is resolved, as `play` cuts it, so a
     // Bar range that cannot be honoured is refused in the same words whether or
     // not a Rig is configured here.
-    let passage = bars
-        .map(|bars| Take::read(take)?.passage(bars))
-        .transpose()?;
+    let parsed = take_for_rig(take)?;
+    let passage = bars.map(|bars| parsed.passage(bars)).transpose()?;
     let rig = Rig::resolve(rig)?;
     if same_file(&rig.soundfont, output) {
         return Err(Error::RenderOverInput {

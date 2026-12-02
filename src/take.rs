@@ -76,7 +76,8 @@ pub struct Info {
     /// Ticks per quarter note.
     pub ppq: u16,
     /// The reading at the earliest stated Tempo Tick, or Unstated — #42.
-    pub tempo: Reading<Tempo>,
+    /// Absent for format 2, whose sequences have no shared Tempo (#99).
+    pub tempo: Option<Reading<Tempo>>,
     /// The Tick `tempo` is first stated at, absent when it never is. Before it
     /// the Take states no tempo, whatever `tempo` reads — #65.
     pub tempo_stated_from: Option<u32>,
@@ -518,26 +519,33 @@ impl Take {
             length_ticks = length_ticks.max(tick);
         }
 
-        let (length_bars, no_bars) = match self.bar_ticks(ppq) {
-            Ok(bar_ticks) => (Some(crate::bars::bar_count(length_ticks, bar_ticks)), None),
-            Err(refused) => (
-                None,
-                Some(match refused {
-                    Error::NoTimeSignature { .. } => NoBars::NoTimeSignature,
-                    Error::TimeSignatureStartsLate { .. } => NoBars::TimeSignatureStartsLate,
-                    Error::TimeSignatureChanges { .. } => NoBars::TimeSignatureChanges,
-                    Error::TimeSignatureWithNoBeats { .. } => NoBars::TimeSignatureWithNoBeats,
-                    Error::BarNotWholeTicks { .. } => NoBars::BarNotWholeTicks,
-                    // Not a reason about Bars: the Take was refused above already.
-                    other => return Err(other),
-                }),
-            ),
+        let independent_sequences = smf.header.format == Format::Sequential;
+        let (length_bars, no_bars) = if independent_sequences {
+            (None, None)
+        } else {
+            match self.bar_ticks(ppq) {
+                Ok(bar_ticks) => (Some(crate::bars::bar_count(length_ticks, bar_ticks)), None),
+                Err(refused) => (
+                    None,
+                    Some(match refused {
+                        Error::NoTimeSignature { .. } => NoBars::NoTimeSignature,
+                        Error::TimeSignatureStartsLate { .. } => NoBars::TimeSignatureStartsLate,
+                        Error::TimeSignatureChanges { .. } => NoBars::TimeSignatureChanges,
+                        Error::TimeSignatureWithNoBeats { .. } => NoBars::TimeSignatureWithNoBeats,
+                        Error::BarNotWholeTicks { .. } => NoBars::BarNotWholeTicks,
+                        // Not a reason about Bars: the Take was refused above already.
+                        other => return Err(other),
+                    }),
+                ),
+            }
         };
-
-        let stated_tempos = self.stated_tempos()?;
+        let (stated_tempos, time_signatures) = if independent_sequences {
+            (Vec::new(), Vec::new())
+        } else {
+            (self.stated_tempos()?, self.time_signatures()?)
+        };
         let tempo_stated_from = stated_tempos.first().map(|first| first.tick);
         let tempos = tempo_timeline(&stated_tempos);
-        let time_signatures = self.time_signatures()?;
 
         Ok(Info {
             format: match smf.header.format {
@@ -547,9 +555,11 @@ impl Take {
             },
             tracks: smf.tracks.len(),
             ppq,
-            tempo: tempos
-                .at(tempo_stated_from.unwrap_or(0))
-                .map(Tempo::from_micros_per_quarter),
+            tempo: (!independent_sequences).then(|| {
+                tempos
+                    .at(tempo_stated_from.unwrap_or(0))
+                    .map(Tempo::from_micros_per_quarter)
+            }),
             tempo_stated_from,
             tempo_changes: tempos.changes(),
             time_signature: time_signatures.first().map(|&(_, ts)| ts),

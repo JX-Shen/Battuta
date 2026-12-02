@@ -614,3 +614,48 @@ fn an_interrupt_takes_both_temporary_files_with_it() {
     assert!(!passage.exists(), "the passage was left behind");
     assert_eq!(listing(&out), Vec::<String>::new());
 }
+
+#[test]
+fn independent_sequences_are_refused_before_the_rig_is_started() {
+    let dir = tempfile::tempdir().unwrap();
+    let take = dir.path().join("independent.mid");
+    let mut bytes = std::fs::read(FIXTURE).unwrap();
+    bytes[8..10].copy_from_slice(&[0, 2]);
+    std::fs::write(&take, bytes).unwrap();
+    let existing = dir.path().join("existing.wav");
+    let original = b"previous output";
+    std::fs::write(&existing, original).unwrap();
+
+    use std::os::unix::fs::PermissionsExt;
+    let ran = dir.path().join("ran");
+    let synth = dir.path().join("fluidsynth");
+    std::fs::write(&synth, "#!/bin/sh\nprintf ran > \"$MARKER\"\nexit 0\n").unwrap();
+    std::fs::set_permissions(&synth, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let rig = common::fake_soundfont(&dir.path().join("chosen.sf2"));
+
+    for name in ["render", "play"] {
+        let mut command = mid();
+        command
+            .arg(name)
+            .arg(&take)
+            .arg("--rig")
+            .arg(&rig)
+            .env("PATH", dir.path())
+            .env("MARKER", &ran);
+        if name == "render" {
+            command.arg("-o").arg(&existing);
+        }
+        let result = command.output().unwrap();
+        assert!(
+            !result.status.success(),
+            "{name} accepted independent sequences"
+        );
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            stderr.contains("independent") && stderr.contains("format 2"),
+            "{stderr}"
+        );
+        assert!(!ran.exists(), "{name} invoked FluidSynth");
+        assert_eq!(std::fs::read(&existing).unwrap(), original);
+    }
+}
