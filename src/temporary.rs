@@ -300,9 +300,15 @@ impl Synthesiser {
             }
             slot = Some(index);
             let previous = mask.0;
-            // SAFETY: only pthread_sigmask is called in the forked child.
+            // SAFETY: the forked child calls only async-signal-safe syscalls.
             unsafe {
-                command.pre_exec(move || StopSignals::set(&previous, ptr::null_mut()));
+                command.pre_exec(move || {
+                    // A signal can already be pending here. Give it the
+                    // disposition it would have after exec before unblocking
+                    // it, since the child cannot clean up the parent's registry.
+                    StopSignals::reset_handlers_in_child()?;
+                    StopSignals::restore(&previous)
+                });
             }
             blocked = Some(mask);
         }
@@ -421,9 +427,32 @@ impl StopSignals {
         }
     }
 
-    fn set(mask: &libc::sigset_t, previous: *mut libc::sigset_t) -> io::Result<()> {
-        // SAFETY: callers provide a mask and either null or writable storage.
-        let error = unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, mask, previous) };
+    fn reset_handlers_in_child() -> io::Result<()> {
+        // SAFETY: every sigaction has valid storage. All stop signals are
+        // blocked on this thread until its inherited mask is restored.
+        unsafe {
+            for signal in STOP_SIGNALS {
+                let mut disposition: libc::sigaction = std::mem::zeroed();
+                if libc::sigaction(signal, ptr::null(), &mut disposition) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if disposition.sa_sigaction != remove_and_die as *const () as libc::sighandler_t {
+                    continue;
+                }
+                disposition.sa_sigaction = libc::SIG_DFL;
+                disposition.sa_flags = 0;
+                libc::sigemptyset(&mut disposition.sa_mask);
+                if libc::sigaction(signal, &disposition, ptr::null_mut()) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn restore(mask: &libc::sigset_t) -> io::Result<()> {
+        // SAFETY: mask is valid and no previous mask is requested.
+        let error = unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, mask, ptr::null_mut()) };
         if error == 0 {
             Ok(())
         } else {
@@ -434,7 +463,7 @@ impl StopSignals {
 
 impl Drop for StopSignals {
     fn drop(&mut self) {
-        let _ = Self::set(&self.0, ptr::null_mut());
+        let _ = Self::restore(&self.0);
     }
 }
 
@@ -453,17 +482,26 @@ fn stop_synthesisers() {
                 .compare_exchange(pid, 0, Ordering::SeqCst, Ordering::SeqCst)
                 .is_ok()
             {
-                // SAFETY: this slot now belongs to the handler alone. The
-                // child PID cannot be recycled before its owner waits for it.
-                unsafe {
-                    libc::kill(pid, libc::SIGKILL);
-                    while libc::waitpid(pid, ptr::null_mut(), 0) < 0
-                        && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
-                    {
-                    }
+                // Reap an already exited child without sending it a signal.
+                // A PID that is no longer a child is never signalled here.
+                if reap_child(pid, libc::WNOHANG) == 0 {
+                    // SAFETY: the child is still ours to reap, and the
+                    // handler now owns its registration.
+                    unsafe { libc::kill(pid, libc::SIGKILL) };
+                    reap_child(pid, 0);
                 }
                 break;
             }
+        }
+    }
+}
+
+fn reap_child(pid: libc::pid_t, flags: libc::c_int) -> libc::pid_t {
+    loop {
+        // SAFETY: pid is a child PID and the exit status is discarded.
+        let result = unsafe { libc::waitpid(pid, ptr::null_mut(), flags) };
+        if result >= 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return result;
         }
     }
 }
