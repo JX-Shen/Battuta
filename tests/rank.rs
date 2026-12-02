@@ -818,11 +818,602 @@ fn rank_reuses_note_matching_and_does_not_match_unrelated_statements() {
     let inferred = battuta::diff::diff(&read(&before), &read(&after), None).unwrap();
     assert_eq!(inferred.rank_disagreements.len(), 1);
     let relation = &inferred.rank_disagreements[0].relations[0];
-    assert_eq!(relation.before_note.to_string(), "t1:c0:p60:s0:n0");
-    assert_eq!(relation.after_note.to_string(), "t1:c0:p64:s0:n0");
+    let battuta::rank::RankRelationChange::StatementNote {
+        before_note,
+        after_note,
+        ..
+    } = relation
+    else {
+        panic!("the program is ranked against a strike");
+    };
+    assert_eq!(before_note.to_string(), "t1:c0:p60:s0:n0");
+    assert_eq!(after_note.to_string(), "t1:c0:p64:s0:n0");
     let human = diff(&before, &after);
     assert!(human.contains("t1:c0:p60:s0:n0 -> t1:c0:p64:s0:n0"));
     let unmatched = battuta::diff::diff(&read(&before), &read(&changed_state), None).unwrap();
     assert!(unmatched.rank_disagreements.is_empty());
     assert!(!unmatched.programs.is_empty());
+}
+
+#[test]
+fn same_tick_cuts_disagree_with_a_strike_only_on_its_channel() {
+    use common::{build_state_tracks, control_change, release_on, strike_on};
+
+    let dir = tempfile::tempdir().unwrap();
+    for controller in [120, 123, 7] {
+        for strike_channel in [0, 1] {
+            let cut = control_change(0, controller, if controller == 7 { 40 } else { 0 });
+            let strike = strike_on(strike_channel, 0, 60);
+            let release = release_on(strike_channel, 480, 60);
+            let before = build_state_tracks(
+                &dir.path().join("before.mid"),
+                &[vec![cut, strike, release]],
+            );
+            let after =
+                build_state_tracks(&dir.path().join("after.mid"), &[vec![strike, cut, release]]);
+            let causal = controller != 7 && strike_channel == 0;
+            for (source, target) in [(&before, &after), (&after, &before)] {
+                let diff = diff_json(source, target);
+                let sites = diff["rank_disagreements"].as_array().unwrap();
+                assert_eq!(
+                    sites.len(),
+                    usize::from(causal),
+                    "CC{controller} and strike on channel {strike_channel}: {diff}"
+                );
+                if causal {
+                    assert_eq!(sites[0]["tick"], 0);
+                    assert_eq!(sites[0]["channel"], 0);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn derive_does_not_return_an_empty_edit_set_for_a_cut_order_swap() {
+    use common::{build_state_tracks, control_change, release, strike};
+    use serde_json::{json, Value};
+
+    let dir = tempfile::tempdir().unwrap();
+    for number in [120, 123] {
+        let cut = control_change(0, number, 0);
+        let strike = strike(0, 60);
+        let release = release(480, 60);
+        let before = build_state_tracks(
+            &dir.path().join("before.mid"),
+            &[vec![cut, strike, release]],
+        );
+        let after =
+            build_state_tracks(&dir.path().join("after.mid"), &[vec![strike, cut, release]]);
+        let edits = dir.path().join("edits.json");
+        for (source, target) in [(&before, &after), (&after, &before)] {
+            let assertion = common::mid()
+                .arg("derive")
+                .args([source, target])
+                .arg("-o")
+                .arg(&edits)
+                .arg("--json")
+                .assert()
+                .failure();
+            let report: Value = serde_json::from_slice(&assertion.get_output().stdout).unwrap();
+            assert_eq!(
+                report["refusal"],
+                json!([{"kind": "event_order", "track": 0, "tick": 0}])
+            );
+            assert!(!edits.exists());
+        }
+    }
+}
+
+#[test]
+fn a_sostenuto_pedal_captures_the_strike_only_if_the_strike_came_first() {
+    use common::{build_state_tracks, control_change, release, strike};
+
+    let dir = tempfile::tempdir().unwrap();
+    let pedal = control_change(0, 66, 127);
+    let onset = strike(0, 60);
+    let tail = [release(480, 60), control_change(1440, 66, 0)];
+    let before = build_state_tracks(
+        &dir.path().join("before.mid"),
+        &[[&[pedal, onset], &tail[..]].concat()],
+    );
+    let after = build_state_tracks(
+        &dir.path().join("after.mid"),
+        &[[&[onset, pedal], &tail[..]].concat()],
+    );
+    assert_rank_swap(&before, &after, 0);
+}
+
+fn assert_rank_swap(before: &std::path::Path, after: &std::path::Path, tick: u32) {
+    use serde_json::{json, Value};
+
+    let edits = before.with_file_name("edits.json");
+    for (source, target) in [(before, after), (after, before)] {
+        let diff = diff_json(source, target);
+        let sites = diff["rank_disagreements"].as_array().unwrap();
+        assert_eq!(sites.len(), 1, "{diff}");
+        assert_eq!(sites[0]["tick"], tick);
+        assert_eq!(sites[0]["channel"], 0);
+
+        let outcome = common::mid()
+            .arg("derive")
+            .args([source, target])
+            .arg("-o")
+            .arg(&edits)
+            .arg("--json")
+            .assert()
+            .failure();
+        let report: Value = serde_json::from_slice(&outcome.get_output().stdout).unwrap();
+        assert_eq!(
+            report["refusal"],
+            json!([{"kind": "event_order", "track": 0, "tick": tick}])
+        );
+        assert!(!edits.exists());
+    }
+}
+
+#[test]
+fn the_bank_selected_when_the_program_changes_is_a_rank_relation() {
+    use common::{build_state_tracks, control_change, program_change};
+
+    let dir = tempfile::tempdir().unwrap();
+    for number in [0, 32] {
+        let bank = control_change(0, number, 8);
+        let program = program_change(0, 4);
+        let before = build_state_tracks(&dir.path().join("before.mid"), &[vec![bank, program]]);
+        let after = build_state_tracks(&dir.path().join("after.mid"), &[vec![program, bank]]);
+        assert_rank_swap(&before, &after, 0);
+        let report = diff_json(&before, &after);
+        let site = &report["rank_disagreements"][0];
+        assert_eq!(site["pair"], "bank_select_before_program");
+        assert_eq!(site["before_is_correct"], true);
+        assert_eq!(site["after_is_correct"], false);
+        let relation = &site["relations"][0];
+        assert_eq!(relation["statement"]["controller"], number);
+        assert_eq!(relation["statement"]["value"], 8);
+        assert!(relation["other_statement"].get("controller").is_none());
+        assert_eq!(relation["other_statement"]["value"], 4);
+        assert_eq!(relation["before_statement_first"], true);
+        assert_eq!(relation["after_statement_first"], false);
+    }
+}
+
+#[test]
+fn parameter_selection_orders_with_every_data_entry_spelling() {
+    use common::{build_state_tracks, control_change};
+
+    let dir = tempfile::tempdir().unwrap();
+    for selection in [98, 99, 100, 101] {
+        for data in [6, 38, 96, 97] {
+            let address = control_change(0, selection, 0);
+            let value = control_change(0, data, 0);
+            let before =
+                build_state_tracks(&dir.path().join("before.mid"), &[vec![address, value]]);
+            let after = build_state_tracks(&dir.path().join("after.mid"), &[vec![value, address]]);
+            assert_rank_swap(&before, &after, 0);
+        }
+    }
+}
+
+#[test]
+fn all_notes_off_reads_the_damper_and_changes_which_notes_sostenuto_can_capture() {
+    use common::{build_state_tracks, control_change, release, strike};
+
+    let dir = tempfile::tempdir().unwrap();
+    for pedal in [64, 66] {
+        let cut = control_change(480, 123, 0);
+        let down = control_change(480, pedal, 127);
+        let onset = strike(0, 60);
+        let tail = [release(1200, 60), control_change(1440, pedal, 0)];
+        let before = build_state_tracks(
+            &dir.path().join("before.mid"),
+            &[[&[onset, cut, down], &tail[..]].concat()],
+        );
+        let after = build_state_tracks(
+            &dir.path().join("after.mid"),
+            &[[&[onset, down, cut], &tail[..]].concat()],
+        );
+        assert_rank_swap(&before, &after, 480);
+    }
+}
+
+#[test]
+fn a_release_reads_whether_the_sostenuto_pedal_captured_the_note() {
+    use common::{build_state_tracks, control_change, release, strike};
+
+    let dir = tempfile::tempdir().unwrap();
+    let onset = strike(0, 60);
+    let lift = release(480, 60);
+    let down = control_change(480, 66, 127);
+    let up = control_change(1440, 66, 0);
+    let before = build_state_tracks(
+        &dir.path().join("before.mid"),
+        &[vec![onset, lift, down, up]],
+    );
+    let after = build_state_tracks(
+        &dir.path().join("after.mid"),
+        &[vec![onset, down, lift, up]],
+    );
+    assert_rank_swap(&before, &after, 480);
+}
+
+#[test]
+fn combine_refuses_an_opposite_bank_order_that_the_source_edit_set_did_not_write() {
+    use common::{build_state_tracks, control_change, event_stream, program_change};
+
+    let dir = tempfile::tempdir().unwrap();
+    let bank = control_change(0, 0, 8);
+    let program = program_change(0, 4);
+    let before = build_state_tracks(&dir.path().join("before.mid"), &[vec![bank, program]]);
+    let opposite = build_state_tracks(&dir.path().join("opposite.mid"), &[vec![program, bank]]);
+    let edits = common::empty_edit_set(dir.path());
+    let combined = dir.path().join("combined.mid");
+    let combine = |other: &std::path::Path| {
+        common::mid()
+            .arg("combine")
+            .arg(&before)
+            .arg("--side")
+            .args([&before, &edits])
+            .arg("--side")
+            .args([other, &edits])
+            .arg("-o")
+            .arg(&combined)
+            .arg("--json")
+            .assert()
+    };
+    combine(&before).success();
+    assert_eq!(event_stream(&combined), event_stream(&before));
+
+    let refusal = combine(&opposite).failure();
+    let report: serde_json::Value = serde_json::from_slice(&refusal.get_output().stdout).unwrap();
+    assert_eq!(report["refusal"]["kind"], "source_evidence_mismatch");
+    assert_eq!(event_stream(&combined), event_stream(&before));
+}
+
+#[test]
+fn a_controller_reset_orders_only_with_values_it_changes_under_rp015() {
+    use common::{build_state_tracks, control_change};
+
+    let dir = tempfile::tempdir().unwrap();
+    for (controller, value, differs) in [
+        (1, 127, true),
+        (11, 0, true),
+        (64, 127, true),
+        (65, 127, true),
+        (66, 127, true),
+        (67, 127, true),
+        (98, 0, true),
+        (99, 0, true),
+        (100, 0, true),
+        (101, 0, true),
+        (1, 0, false),
+        (11, 127, false),
+        (64, 0, false),
+        (66, 0, false),
+        (0, 8, false),
+        (32, 8, false),
+        (7, 45, false),
+        (10, 45, false),
+        (70, 45, false),
+        (91, 45, false),
+        (21, 45, false),
+    ] {
+        let reset = control_change(480, 121, 0);
+        let statement = control_change(480, controller, value);
+        let before = build_state_tracks(&dir.path().join("before.mid"), &[vec![reset, statement]]);
+        let after = build_state_tracks(&dir.path().join("after.mid"), &[vec![statement, reset]]);
+        for (source, target) in [(&before, &after), (&after, &before)] {
+            let report = diff_json(source, target);
+            let sites = report["rank_disagreements"].as_array().unwrap();
+            assert_eq!(
+                sites.len(),
+                usize::from(differs),
+                "CC{controller}={value}: {report}"
+            );
+            if differs {
+                assert_eq!(sites[0]["tick"], 480);
+                assert_derive_replays_or_locates_order(source, target, 480);
+            }
+        }
+    }
+}
+
+#[test]
+fn controller_reset_and_each_release_order_converge_before_the_tick_ends() {
+    use common::{build_state_tracks, control_change, release, strike};
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let before_tick = [control_change(0, 64, 127), strike(0, 60)];
+    let reset = control_change(480, 121, 0);
+    for (release, tail) in [
+        (release(480, 60), vec![]),
+        (control_change(480, 123, 0), vec![release(1440, 60)]),
+    ] {
+        let before = build_state_tracks(
+            &dir.path().join("before.mid"),
+            &[[&before_tick[..], &[release, reset], &tail[..]].concat()],
+        );
+        let after = build_state_tracks(
+            &dir.path().join("after.mid"),
+            &[[&before_tick[..], &[reset, release], &tail[..]].concat()],
+        );
+        assert_eq!(diff_json(&before, &after)["rank_disagreements"], json!([]));
+        assert_eq!(diff_json(&after, &before)["rank_disagreements"], json!([]));
+    }
+}
+
+#[test]
+fn controller_reset_orders_with_data_that_reads_the_parameter_selection() {
+    use common::{build_state_tracks, control_change};
+
+    let dir = tempfile::tempdir().unwrap();
+    let rpn_msb = control_change(0, 101, 0);
+    let rpn_lsb = control_change(0, 100, 0);
+    for controller in [6, 38, 96, 97] {
+        let reset = control_change(480, 121, 0);
+        let data = control_change(480, controller, 12);
+        let before = build_state_tracks(
+            &dir.path().join("before.mid"),
+            &[vec![rpn_msb, rpn_lsb, reset, data]],
+        );
+        let after = build_state_tracks(
+            &dir.path().join("after.mid"),
+            &[vec![rpn_msb, rpn_lsb, data, reset]],
+        );
+        for (source, target) in [(&before, &after), (&after, &before)] {
+            let report = diff_json(source, target);
+            let sites = report["rank_disagreements"].as_array().unwrap();
+            assert_eq!(sites.len(), 1, "CC{controller}: {report}");
+            assert_eq!(sites[0]["tick"], 480);
+            assert_derive_replays_or_locates_order(source, target, 480);
+        }
+    }
+}
+
+#[test]
+fn program_zero_can_change_the_preset_of_a_same_tick_strike() {
+    use common::{build_state_tracks, program_change, release, strike};
+
+    let dir = tempfile::tempdir().unwrap();
+    let current = program_change(0, 8);
+    let next = program_change(480, 0);
+    let onset = strike(480, 60);
+    let lift = release(960, 60);
+    let before = build_state_tracks(
+        &dir.path().join("before.mid"),
+        &[vec![current, next, onset, lift]],
+    );
+    let after = build_state_tracks(
+        &dir.path().join("after.mid"),
+        &[vec![current, onset, next, lift]],
+    );
+    let report = diff_json(&before, &after);
+    assert_eq!(report["rank_disagreements"][0]["tick"], 480);
+    assert_eq!(
+        report["rank_disagreements"][0]["pair"],
+        "program_before_strike"
+    );
+}
+
+#[test]
+fn a_controller_reset_centres_bend_and_clears_both_pressure_messages() {
+    use common::{build_state_tracks, control_change, pitch_bend, release, strike};
+    use midly::{
+        num::{u4, u7},
+        MidiMessage, TrackEventKind,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let reset = control_change(480, 121, 0);
+    let pressure = |message| {
+        (
+            480,
+            TrackEventKind::Midi {
+                channel: u4::new(0),
+                message,
+            },
+        )
+    };
+    for (message, kind, expected_value) in [
+        (pitch_bend(480, 8191), "bend", 8191),
+        (
+            pressure(MidiMessage::ChannelAftertouch { vel: u7::new(127) }),
+            "channel_pressure",
+            127,
+        ),
+        (
+            pressure(MidiMessage::Aftertouch {
+                key: u7::new(60),
+                vel: u7::new(127),
+            }),
+            "polyphonic_pressure",
+            127,
+        ),
+        (pitch_bend(480, 0), "bend", 0),
+        (
+            pressure(MidiMessage::ChannelAftertouch { vel: u7::new(0) }),
+            "channel_pressure",
+            0,
+        ),
+    ] {
+        let prefix = strike(0, 60);
+        let suffix = release(1440, 60);
+        let before = build_state_tracks(
+            &dir.path().join("before.mid"),
+            &[vec![prefix, reset, message, suffix]],
+        );
+        let after = build_state_tracks(
+            &dir.path().join("after.mid"),
+            &[vec![prefix, message, reset, suffix]],
+        );
+        let report = diff_json(&before, &after);
+        let sites = report["rank_disagreements"].as_array().unwrap();
+        assert_eq!(
+            sites.len(),
+            usize::from(expected_value != 0),
+            "{kind}: {report}"
+        );
+        if expected_value != 0 {
+            let second = &sites[0]["relations"][0]["other_statement"];
+            assert_eq!(second["kind"], kind);
+            assert_eq!(second["value"], expected_value);
+            assert_derive_replays_or_locates_order(&before, &after, 480);
+            assert_derive_replays_or_locates_order(&after, &before, 480);
+        }
+    }
+}
+
+#[test]
+fn entry_and_increment_address_the_same_parameter_component_under_rp018() {
+    use common::{build_state_tracks, control_change};
+
+    let dir = tempfile::tempdir().unwrap();
+    for (parameter, data, value) in [(0, 38, 20), (2, 6, 66), (2, 6, 126)] {
+        let msb = control_change(0, 101, 0);
+        let lsb = control_change(0, 100, parameter);
+        let entry = control_change(480, data, value);
+        let increment = control_change(480, 96, 0);
+        let before = build_state_tracks(
+            &dir.path().join("before.mid"),
+            &[vec![msb, lsb, entry, increment]],
+        );
+        let after = build_state_tracks(
+            &dir.path().join("after.mid"),
+            &[vec![msb, lsb, increment, entry]],
+        );
+        assert_rank_swap(&before, &after, 480);
+    }
+}
+
+#[test]
+fn the_last_of_two_parameter_families_selected_at_a_tick_changes_what_data_targets() {
+    use common::{build_state_tracks, control_change};
+
+    let dir = tempfile::tempdir().unwrap();
+    let prefix = [
+        control_change(0, 101, 0),
+        control_change(0, 100, 0),
+        control_change(120, 99, 0),
+        control_change(120, 98, 0),
+    ];
+    let registered = control_change(480, 100, 0);
+    let assignable = control_change(480, 98, 0);
+    let data = control_change(960, 6, 12);
+    let before = build_state_tracks(
+        &dir.path().join("before.mid"),
+        &[[&prefix[..], &[registered, assignable, data]].concat()],
+    );
+    let after = build_state_tracks(
+        &dir.path().join("after.mid"),
+        &[[&prefix[..], &[assignable, registered, data]].concat()],
+    );
+    assert_rank_swap(&before, &after, 480);
+}
+
+fn assert_derive_replays_or_locates_order(
+    before: &std::path::Path,
+    after: &std::path::Path,
+    tick: u32,
+) {
+    use common::{event_stream, mid};
+    use serde_json::Value;
+
+    let temp = tempfile::tempdir().unwrap();
+    let edits = temp.path().join("edits.json");
+    let output = mid()
+        .arg("derive")
+        .args([before, after])
+        .arg("-o")
+        .arg(&edits)
+        .arg("--json")
+        .output()
+        .unwrap();
+    if output.status.success() {
+        let replay = temp.path().join("replay.mid");
+        mid()
+            .arg("apply")
+            .arg(before)
+            .arg(&edits)
+            .arg("-o")
+            .arg(&replay)
+            .assert()
+            .success();
+        assert_eq!(event_stream(&replay), event_stream(after));
+    } else {
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(
+            report["refusal"].as_array().unwrap().iter().any(|site| {
+                site["track"] == 0
+                    && site["tick"] == tick
+                    && matches!(site["kind"].as_str(), Some("event_order" | "controller"))
+            }),
+            "{report}"
+        );
+        assert!(!edits.exists());
+    }
+}
+
+#[test]
+fn same_address_reordering_is_reported_as_the_value_left_in_force() {
+    use common::{build_state_tracks, control_change};
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let a = control_change(0, 11, 20);
+    let b = control_change(0, 11, 40);
+    let before = build_state_tracks(&dir.path().join("before.mid"), &[vec![a, b]]);
+    let after = build_state_tracks(&dir.path().join("after.mid"), &[vec![b, a]]);
+    let report = diff_json(&before, &after);
+    assert_eq!(report["rank_disagreements"], json!([]));
+    assert_eq!(report["controllers"][0]["before"]["at_start"], 40);
+    assert_eq!(report["controllers"][0]["after"]["at_start"], 20);
+}
+
+#[test]
+fn releasing_sostenuto_does_not_state_a_transfer_to_the_damper() {
+    use common::{build_state_tracks, control_change, program_change, release, strike};
+    use midly::{Format, Smf};
+    use serde_json::{json, Value};
+
+    let dir = tempfile::tempdir().unwrap();
+    let damper = control_change(480, 64, 127);
+    let sostenuto = control_change(480, 66, 0);
+    let format_zero = |name, pair: &[(u32, midly::TrackEventKind<'static>)]| {
+        let path = build_state_tracks(
+            &dir.path().join(name),
+            &[[
+                &[
+                    program_change(0, 19),
+                    strike(0, 60),
+                    control_change(120, 66, 127),
+                    release(240, 60),
+                ],
+                pair,
+                &[control_change(1440, 64, 0)],
+            ]
+            .concat()],
+        );
+        let bytes = std::fs::read(&path).unwrap();
+        let mut smf = Smf::parse(&bytes).unwrap();
+        smf.header.format = Format::SingleTrack;
+        smf.save(&path).unwrap();
+        path
+    };
+
+    let before = format_zero("before.mid", &[damper, sostenuto][..]);
+    let after = format_zero("after.mid", &[sostenuto, damper][..]);
+    for (source, target) in [(&before, &after), (&after, &before)] {
+        assert_eq!(diff_json(source, target)["rank_disagreements"], json!([]));
+        let edits = dir.path().join("edits.json");
+        common::mid()
+            .arg("derive")
+            .args([source, target])
+            .arg("-o")
+            .arg(&edits)
+            .assert()
+            .success();
+        let result: Value = serde_json::from_slice(&std::fs::read(edits).unwrap()).unwrap();
+        assert_eq!(result, json!({"edits": []}));
+    }
 }

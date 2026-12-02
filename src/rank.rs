@@ -6,8 +6,7 @@
 //! meets a Program before the notes it governs and the other meets it after.
 //! Nothing in `mid diff` could see that before this.
 //!
-//! A pair matters when one event changes something the other reads at its
-//! own instant. The MIDI messages' effects are recorded in one place (#98).
+//! A pair matters when swapping it changes what the Tick leaves behind. The MIDI messages' effects are recorded in one place (#98).
 //!
 //! Reading an order is not rewriting one. ADR-0008 refused normalising a Take's
 //! event order on read and still refuses it: this reads what the file says and
@@ -22,13 +21,15 @@ use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-/// The MIDI controller number of the damper pedal.
 const DAMPER: u8 = 64;
+const SOSTENUTO: u8 = 66;
+const ALL_SOUND_OFF: u8 = 120;
+const ALL_NOTES_OFF: u8 = 123;
 
 /// A pair of events at one Tick whose order the rule makes a claim about.
 ///
-/// Named for the order the rule calls correct, so that a reader who has the
-/// name has the rule. Both are ADR-0008's own, in its own words.
+/// Named for the two participants, and for the placement convention where
+/// one exists (ADR-0008).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive] // #107
@@ -40,11 +41,58 @@ pub enum RankedPairKind {
     /// damper is met last: the foot comes down as the hand lifts, and does not
     /// catch what has just ended.
     DamperAfterRelease,
+    /// An All Sound Off and a strike at the same Tick. #98.
+    AllSoundOffAndStrike,
+    /// An All Notes Off and a strike at the same Tick. #98.
+    AllNotesOffAndStrike,
+    /// A sostenuto pedal switched on and a strike at the same Tick. #98.
+    SostenutoAndStrike,
+    /// Bank Select and the Program that reads it. #98.
+    BankSelectBeforeProgram,
+    /// Parameter selection and the data message that reads it. #98.
+    ParameterSelectBeforeData,
+    /// Damper and an All Notes Off at the same Tick. #98.
+    DamperAndAllNotesOff,
+    /// Sostenuto and an All Notes Off at the same Tick. #98.
+    SostenutoAndAllNotesOff,
+    /// Sostenuto and a release at the same Tick. #98.
+    SostenutoAndRelease,
+    /// A reset and parameter data directed by its pointer. #98.
+    ControllerResetAndData,
+    /// A reset and a Bend. #98.
+    ControllerResetAndBend,
+    /// A reset and channel or polyphonic pressure. #98.
+    ControllerResetAndPressure,
+    /// A reset and a Controller statement for which its order matters. #98.
+    ControllerResetOrder,
+    /// Controller statements whose order changes the resulting state. #98.
+    ControllerOrder,
 }
 
 impl RankedPairKind {
-    fn governing_first(self) -> bool {
-        self == Self::ProgramBeforeStrike
+    pub(crate) fn placement_order(self) -> Option<bool> {
+        match self {
+            Self::ProgramBeforeStrike
+            | Self::BankSelectBeforeProgram
+            | Self::ParameterSelectBeforeData => Some(true),
+            Self::DamperAfterRelease => Some(false),
+            Self::AllSoundOffAndStrike
+            | Self::AllNotesOffAndStrike
+            | Self::SostenutoAndStrike
+            | Self::DamperAndAllNotesOff
+            | Self::SostenutoAndAllNotesOff
+            | Self::SostenutoAndRelease
+            | Self::ControllerResetAndData
+            | Self::ControllerResetAndBend
+            | Self::ControllerResetAndPressure
+            | Self::ControllerResetOrder
+            | Self::ControllerOrder => None,
+        }
+    }
+
+    /// Whether this pair has a placement convention to report.
+    pub fn has_placement_convention(self) -> bool {
+        self.placement_order().is_some()
     }
 
     /// What to call this where it is reported. `mid` owns the English
@@ -53,6 +101,19 @@ impl RankedPairKind {
         match self {
             RankedPairKind::ProgramBeforeStrike => "program before its notes",
             RankedPairKind::DamperAfterRelease => "damper after its releases",
+            RankedPairKind::AllSoundOffAndStrike => "all sound off and strike",
+            RankedPairKind::AllNotesOffAndStrike => "all notes off and strike",
+            RankedPairKind::SostenutoAndStrike => "sostenuto and strike",
+            RankedPairKind::BankSelectBeforeProgram => "bank select before program",
+            RankedPairKind::ParameterSelectBeforeData => "parameter select before data",
+            RankedPairKind::DamperAndAllNotesOff => "damper and all notes off",
+            RankedPairKind::SostenutoAndAllNotesOff => "sostenuto and all notes off",
+            RankedPairKind::SostenutoAndRelease => "sostenuto and release",
+            RankedPairKind::ControllerResetAndData => "controller reset and parameter data",
+            RankedPairKind::ControllerResetAndBend => "controller reset and bend",
+            RankedPairKind::ControllerResetAndPressure => "controller reset and pressure",
+            RankedPairKind::ControllerResetOrder => "controller reset and statement",
+            RankedPairKind::ControllerOrder => "controller order",
         }
     }
 
@@ -62,6 +123,19 @@ impl RankedPairKind {
         match self {
             RankedPairKind::ProgramBeforeStrike => "program change",
             RankedPairKind::DamperAfterRelease => "damper",
+            RankedPairKind::AllSoundOffAndStrike => "all sound off",
+            RankedPairKind::AllNotesOffAndStrike => "all notes off",
+            RankedPairKind::SostenutoAndStrike
+            | RankedPairKind::SostenutoAndAllNotesOff
+            | RankedPairKind::SostenutoAndRelease => "sostenuto",
+            RankedPairKind::BankSelectBeforeProgram => "bank select",
+            RankedPairKind::ParameterSelectBeforeData => "parameter select",
+            RankedPairKind::DamperAndAllNotesOff => "damper",
+            RankedPairKind::ControllerResetAndData
+            | RankedPairKind::ControllerResetAndBend
+            | RankedPairKind::ControllerResetAndPressure
+            | RankedPairKind::ControllerResetOrder => "controller reset",
+            RankedPairKind::ControllerOrder => "controller statement",
         }
     }
 
@@ -69,15 +143,25 @@ impl RankedPairKind {
     /// refusal can put a channel after: "strikes of channel 0".
     pub(crate) fn governed_named(self) -> &'static str {
         match self {
-            RankedPairKind::ProgramBeforeStrike => "strikes",
-            RankedPairKind::DamperAfterRelease => "releases",
+            Self::ProgramBeforeStrike
+            | Self::AllSoundOffAndStrike
+            | Self::AllNotesOffAndStrike
+            | Self::SostenutoAndStrike => "strikes",
+            Self::DamperAfterRelease | Self::SostenutoAndRelease => "releases",
+            Self::BankSelectBeforeProgram => "program changes",
+            Self::ParameterSelectBeforeData | Self::ControllerResetAndData => "data messages",
+            Self::ControllerResetAndBend => "bends",
+            Self::ControllerResetAndPressure => "pressure statements",
+            Self::ControllerResetOrder | Self::ControllerOrder => "controller statements",
+            Self::DamperAndAllNotesOff | Self::SostenutoAndAllNotesOff => "all notes off messages",
         }
     }
 }
 
 /// One Tick where the two Takes carry a ranked pair in different orders.
 ///
-/// The booleans summarise the whole site; both may be false. `relations`
+/// The booleans summarise the whole site and are both false where the pair
+/// has no placement convention. `relations`
 /// identifies the corresponding pairs whose relative direction changed. #33.
 ///
 /// A Tick and a channel and no track. A Rank runs within one track (ADR-0008),
@@ -103,11 +187,29 @@ pub struct RankedStatement {
     /// Take names that track for itself. See #61.
     pub before_track_names: Arc<[String]>,
     pub after_track_names: Arc<[String]>,
-    /// Program number or CC64 value, as selected by the enclosing pair kind.
-    pub value: u8,
+    /// The statement's value in the units selected by the enclosing pair.
+    pub value: i16,
+    /// The Control Change number, including Channel Mode, in a statement pair.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub controller: Option<u8>,
+    /// The statement kind when the pair can contain several message forms.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<RankedStatementKind>,
+    /// Key of a polyphonic pressure statement, when applicable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<u8>,
     /// Zero-based occurrence among statements with this track and value at
     /// the enclosing site, counted in their written order.
     pub occurrence: usize,
+}
+
+/// The non-Controller message forms in a Rank statement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RankedStatementKind {
+    Bend,
+    ChannelPressure,
+    PolyphonicPressure,
 }
 
 /// What a statement corresponds across the two Takes by: its track's number,
@@ -115,19 +217,32 @@ pub struct RankedStatement {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Statement {
     track: usize,
-    value: u8,
+    controller: Option<u8>,
+    kind: Option<RankedStatementKind>,
+    key: Option<u8>,
+    value: i16,
     occurrence: usize,
 }
 
-/// One corresponding state/note relation whose direction changed. #33.
+/// One corresponding relation whose direction changed. The enclosing pair
+/// determines which of the two forms is present. See #33 and #98.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct RankRelationChange {
-    pub statement: RankedStatement,
-    pub before_note: NoteId,
-    pub after_note: NoteId,
-    /// Whether the state precedes the strike or release named by the pair.
-    pub before_state_first: bool,
-    pub after_state_first: bool,
+#[serde(untagged)]
+#[non_exhaustive]
+pub enum RankRelationChange {
+    StatementNote {
+        statement: RankedStatement,
+        before_note: NoteId,
+        after_note: NoteId,
+        before_state_first: bool,
+        after_state_first: bool,
+    },
+    Statements {
+        statement: RankedStatement,
+        other_statement: RankedStatement,
+        before_statement_first: bool,
+        after_statement_first: bool,
+    },
 }
 
 /// One Tick where the comparison could not be made, because a Take writes the
@@ -149,67 +264,447 @@ pub struct UnrankedSite {
     pub in_after: bool,
 }
 
-/// Channel state that one message changes and another reads at its instant.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum State {
-    Preset,
+/// An address and its MIDI operation. Equal addresses are already compared
+/// by value. Keeping them together also avoids comparing every two strikes.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Part {
+    ResetControllers,
+    BankSelect(u8),
+    Program,
+    ParameterSelect(u8),
+    ParameterData(u8),
+    Controller(u8),
     Damper,
+    Sostenuto,
+    Bend,
+    ChannelPressure,
+    PolyPressure(u8),
+    AllSoundOff,
+    AllNotesOff,
+    Strike,
+    Release,
 }
 
-impl State {
-    fn pair(self) -> RankedPairKind {
+/// Values expressly reset by RP-015. Unlisted Controller behaviour is left
+/// to the receiver. The selector bytes belong to the parameter pointer.
+const RESET_CONTROLLERS: [(u8, u8); 10] = [
+    (1, 0),
+    (11, 127),
+    (DAMPER, 0),
+    (65, 0),
+    (SOSTENUTO, 0),
+    (67, 0),
+    (98, 127),
+    (99, 127),
+    (100, 127),
+    (101, 127),
+];
+
+impl Part {
+    fn of(message: &MidiMessage) -> Option<Self> {
+        Some(match *message {
+            MidiMessage::ProgramChange { .. } => Self::Program,
+            _ if is_strike(message) => Self::Strike,
+            MidiMessage::NoteOff { .. } | MidiMessage::NoteOn { .. } => Self::Release,
+            MidiMessage::Controller { controller, .. } => {
+                return Self::controller(controller.as_int())
+            }
+            MidiMessage::PitchBend { .. } => Self::Bend,
+            MidiMessage::ChannelAftertouch { .. } => Self::ChannelPressure,
+            MidiMessage::Aftertouch { key, .. } => Self::PolyPressure(key.as_int()),
+        })
+    }
+
+    fn controller(number: u8) -> Option<Self> {
+        Some(match number {
+            0 | 32 => Self::BankSelect(number),
+            98..=101 => Self::ParameterSelect(number),
+            6 | 38 | 96 | 97 => Self::ParameterData(number),
+            DAMPER => Self::Damper,
+            SOSTENUTO => Self::Sostenuto,
+            ALL_SOUND_OFF => Self::AllSoundOff,
+            ALL_NOTES_OFF => Self::AllNotesOff,
+            crate::controller::RESET_ALL_CONTROLLERS => Self::ResetControllers,
+            _ if RESET_CONTROLLERS.iter().any(|&(reset, _)| reset == number) => {
+                Self::Controller(number)
+            }
+            _ => return None,
+        })
+    }
+
+    /// A coarse filter for disjoint effects. Intersecting footprints are only
+    /// candidates: the resulting states decide whether the messages commute.
+    fn footprint(self) -> u8 {
+        const BANK: u8 = 1;
+        const PRESET: u8 = 2;
+        const PARAMETER: u8 = 4;
+        const VOICES: u8 = 8;
+        const CONTROLLERS: u8 = 16;
+        const BEND: u8 = 32;
+        const PRESSURE: u8 = 64;
         match self {
-            Self::Preset => RankedPairKind::ProgramBeforeStrike,
-            Self::Damper => RankedPairKind::DamperAfterRelease,
+            Self::BankSelect(_) => BANK,
+            Self::Program => BANK | PRESET,
+            Self::ParameterSelect(_) | Self::ParameterData(_) => PARAMETER,
+            Self::Strike => PRESET | VOICES,
+            Self::Damper | Self::Sostenuto => VOICES | CONTROLLERS,
+            Self::Release | Self::AllSoundOff | Self::AllNotesOff => VOICES,
+            Self::Controller(_) => CONTROLLERS,
+            Self::Bend => BEND,
+            Self::ChannelPressure | Self::PolyPressure(_) => PRESSURE,
+            Self::ResetControllers => PARAMETER | VOICES | CONTROLLERS | BEND | PRESSURE,
         }
+    }
+
+    fn could_order(self, other: Self) -> bool {
+        self != other && self.footprint() & other.footprint() != 0
+            // Different keys are independent. MIDI leaves duplicate strikes
+            // on a held key and their voice assignment to the receiver.
+            && !matches!((self, other), (Self::Strike, Self::Release))
+    }
+
+    /// The names keep the published pair identities. Only the result of the
+    /// two executions admits a pair, including those with a general label.
+    fn named_pair(self, other: Self) -> RankedPairKind {
+        use RankedPairKind::*;
+        match (self, other) {
+            (Self::BankSelect(_), Self::Program) => BankSelectBeforeProgram,
+            (Self::ParameterSelect(_), Self::ParameterData(_)) => ParameterSelectBeforeData,
+            (Self::Program, Self::Strike) => ProgramBeforeStrike,
+            (Self::Damper, Self::Release) => DamperAfterRelease,
+            (Self::AllSoundOff, Self::Strike) => AllSoundOffAndStrike,
+            (Self::AllNotesOff, Self::Strike) => AllNotesOffAndStrike,
+            (Self::Sostenuto, Self::Strike) => SostenutoAndStrike,
+            (Self::Damper, Self::AllNotesOff) => DamperAndAllNotesOff,
+            (Self::Sostenuto, Self::AllNotesOff) => SostenutoAndAllNotesOff,
+            (Self::Sostenuto, Self::Release) => SostenutoAndRelease,
+            (Self::ResetControllers, Self::ParameterData(_)) => ControllerResetAndData,
+            (Self::ResetControllers, Self::Bend) => ControllerResetAndBend,
+            (Self::ResetControllers, Self::ChannelPressure | Self::PolyPressure(_)) => {
+                ControllerResetAndPressure
+            }
+            (_, Self::ResetControllers) | (Self::ResetControllers, _) => ControllerResetOrder,
+            _ => ControllerOrder,
+        }
+    }
+
+    fn pair(self, first: MidiMessage, other: Self, second: MidiMessage) -> Option<RankedPairKind> {
+        (self.could_order(other) && !commute(first, second)).then(|| self.named_pair(other))
     }
 }
 
-struct Effects {
-    changes: &'static [State],
-    reads: &'static [State],
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Parameter {
+    registered: bool,
+    number: [u8; 2],
 }
 
-impl Effects {
-    fn participants(&self) -> impl Iterator<Item = (RankedPairKind, bool)> + '_ {
-        self.changes
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Preset {
+    bank: [u8; 2],
+    program: u8,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Voice {
+    key: u8,
+    preset: Preset,
+    sostenuto: bool,
+    damper: bool,
+    releasing: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Channel {
+    bank: [u8; 2],
+    preset: Preset,
+    selectors: [[u8; 2]; 2],
+    selected: Option<usize>,
+    parameters: BTreeMap<Parameter, [u8; 2]>,
+    initial_parameter: [u8; 2],
+    controls: [u8; 68],
+    bend: i16,
+    channel_pressure: u8,
+    key_pressure: [u8; 128],
+    held: [bool; 128],
+    voices: Vec<Voice>,
+}
+
+impl Channel {
+    /// A state against which a pair can be distinguished. Two bank values
+    /// distinguish a write from an existing bank. The pointer can select
+    /// either family and a fine or coarse registered parameter. A release can
+    /// find its key held, and either pedal state may precede the pair.
+    fn witness(
+        first: MidiMessage,
+        second: MidiMessage,
+        family: usize,
+        coarse: bool,
+        initial_parameter: [u8; 2],
+        key_held: bool,
+    ) -> Self {
+        let bank = [family as u8; 2];
+        let preset = Preset {
+            bank,
+            program: family as u8,
+        };
+        let key = [first, second]
             .iter()
-            .map(|state| (state.pair(), true))
-            .chain(self.reads.iter().map(|state| (state.pair(), false)))
+            .find_map(|message| match message {
+                MidiMessage::NoteOff { key, .. } => Some(key.as_int()),
+                MidiMessage::NoteOn { key, vel } if vel.as_int() == 0 => Some(key.as_int()),
+                _ => None,
+            })
+            .unwrap_or_else(|| {
+                [first, second]
+                    .iter()
+                    .find_map(|message| match message {
+                        MidiMessage::NoteOn { key, .. } => Some((key.as_int() + 1) & 127),
+                        _ => None,
+                    })
+                    .unwrap_or(60)
+            });
+        let mut held = [false; 128];
+        held[usize::from(key)] = key_held;
+        let mut controls = [0; 68];
+        controls[usize::from(DAMPER)] = if family == 0 { 0 } else { 127 };
+        controls[usize::from(SOSTENUTO)] = if key_held { 0 } else { 127 };
+        Self {
+            bank,
+            preset,
+            selectors: [[0, if coarse { 2 } else { 0 }]; 2],
+            selected: Some(family),
+            parameters: BTreeMap::new(),
+            initial_parameter,
+            controls,
+            bend: 0,
+            channel_pressure: 0,
+            key_pressure: [0; 128],
+            held,
+            voices: vec![Voice {
+                key,
+                preset,
+                sostenuto: !key_held,
+                damper: false,
+                releasing: false,
+            }],
+        }
+    }
+
+    /// MIDI 1.0 Detailed Specification 4.2.1 pp. 10–18, 25 and A-5.
+    /// RP-015 specifies the reset; RP-018 specifies parameter increments.
+    fn receive(&mut self, message: MidiMessage) -> Option<()> {
+        match message {
+            MidiMessage::ProgramChange { program } => {
+                self.preset = Preset {
+                    bank: self.bank,
+                    program: program.as_int(),
+                };
+            }
+            MidiMessage::NoteOn { key, vel } if vel.as_int() != 0 => {
+                self.held[usize::from(key.as_int())] = true;
+                self.voices.push(Voice {
+                    key: key.as_int(),
+                    preset: self.preset,
+                    sostenuto: false,
+                    damper: false,
+                    releasing: false,
+                });
+            }
+            MidiMessage::NoteOn { key, .. } | MidiMessage::NoteOff { key, .. } => {
+                self.release_keys(Some(key.as_int()));
+            }
+            MidiMessage::Controller { controller, value } => {
+                let (number, value) = (controller.as_int(), value.as_int());
+                match Part::controller(number)? {
+                    Part::BankSelect(_) => self.bank[usize::from(number == 32)] = value,
+                    Part::ParameterSelect(_) => self.select(number, value),
+                    Part::ParameterData(_) => self.data(number, value)?,
+                    Part::Damper | Part::Sostenuto | Part::Controller(_) => {
+                        self.control(number, value)
+                    }
+                    Part::AllNotesOff => self.release_keys(None),
+                    Part::AllSoundOff => self.voices.clear(),
+                    Part::ResetControllers => {
+                        for (number, value) in RESET_CONTROLLERS {
+                            if number < 98 {
+                                self.control(number, value);
+                            } else {
+                                self.select(number, value);
+                            }
+                        }
+                        self.bend = 0;
+                        self.channel_pressure = 0;
+                        self.key_pressure.fill(0);
+                    }
+                    _ => unreachable!("Controller has a non-Controller operation"),
+                }
+            }
+            MidiMessage::PitchBend { bend } => self.bend = bend.as_int(),
+            MidiMessage::ChannelAftertouch { vel } => self.channel_pressure = vel.as_int(),
+            MidiMessage::Aftertouch { key, vel } => {
+                self.key_pressure[usize::from(key.as_int())] = vel.as_int()
+            }
+        }
+        Some(())
+    }
+
+    fn release_keys(&mut self, key: Option<u8>) {
+        let damper_down = self.controls[usize::from(DAMPER)] >= 64;
+        for voice in &mut self.voices {
+            if self.held[usize::from(voice.key)] && key.is_none_or(|key| key == voice.key) {
+                // A-5 gives the damper priority over releases received with
+                // it down. It does not assign it notes already released.
+                voice.damper = damper_down;
+            }
+        }
+        if let Some(key) = key {
+            self.held[usize::from(key)] = false;
+        } else {
+            self.held.fill(false);
+        }
+        self.release_unheld();
+    }
+
+    fn release_unheld(&mut self) {
+        for voice in &mut self.voices {
+            if !self.held[usize::from(voice.key)] && !voice.damper && !voice.sostenuto {
+                voice.releasing = true;
+            }
+        }
+    }
+
+    fn control(&mut self, number: u8, value: u8) {
+        let previous = std::mem::replace(&mut self.controls[usize::from(number)], value);
+        match number {
+            DAMPER if value < 64 => {
+                for voice in &mut self.voices {
+                    voice.damper = false;
+                }
+                self.release_unheld();
+            }
+            SOSTENUTO if value < 64 => {
+                for voice in &mut self.voices {
+                    voice.sostenuto = false;
+                }
+                self.release_unheld();
+            }
+            SOSTENUTO if previous < 64 => {
+                for voice in &mut self.voices {
+                    voice.sostenuto = self.held[usize::from(voice.key)];
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn select(&mut self, number: u8, value: u8) {
+        let family = usize::from(number < 100);
+        self.selectors[family][usize::from(number % 2 == 0)] = value;
+        self.selected = (self.selectors[family] != [127; 2]).then_some(family);
+    }
+
+    fn data(&mut self, number: u8, value: u8) -> Option<()> {
+        let Some(family) = self.selected else {
+            return Some(());
+        };
+        let parameter = Parameter {
+            registered: family == 0,
+            number: self.selectors[family],
+        };
+        let original = self.initial_parameter;
+        let mut data = self.parameters.get(&parameter).copied().unwrap_or(original);
+        match number {
+            6 => {
+                data[0] = value;
+            }
+            38 => {
+                if !parameter.registered || !matches!(parameter.number, [0, 2..=4]) {
+                    data[1] = value;
+                }
+            }
+            96 | 97 => {
+                if !parameter.registered {
+                    // RP-018 leaves the amount and component to the receiver.
+                    // It cannot cancel a known effect on a different address.
+                    return Some(());
+                }
+                let step = if number == 96 { 1 } else { -1 };
+                match parameter.number {
+                    [0, 1] => {
+                        let combined = u16::from(data[0]) * 128 + u16::from(data[1]);
+                        let updated = combined.checked_add_signed(step).filter(|&v| v < 16384)?;
+                        data = [(updated >> 7) as u8, (updated & 127) as u8];
+                    }
+                    [0, 2..=4] => {
+                        data[0] = data[0]
+                            .checked_add_signed(step as i8)
+                            .filter(|&v| v <= 127)?;
+                    }
+                    [0, 0] => {
+                        data[1] = data[1]
+                            .checked_add_signed(step as i8)
+                            .filter(|&v| v < 100)?;
+                    }
+                    _ => {
+                        data[1] = data[1]
+                            .checked_add_signed(step as i8)
+                            .filter(|&v| v <= 127)?;
+                    }
+                }
+            }
+            _ => unreachable!("not a parameter data message"),
+        }
+        if data == original {
+            self.parameters.remove(&parameter);
+        } else {
+            self.parameters.insert(parameter, data);
+        }
+        Some(())
     }
 }
 
-fn effects(message: &MidiMessage) -> Effects {
-    let (changes, reads): (&[_], &[_]) = match message {
-        MidiMessage::ProgramChange { .. } => (&[State::Preset], &[]),
-        _ if is_strike(message) => (&[], &[State::Preset]),
-        MidiMessage::NoteOff { .. } | MidiMessage::NoteOn { .. } => (&[], &[State::Damper]),
-        MidiMessage::Controller { controller, .. } if controller.as_int() == DAMPER => {
-            (&[State::Damper], &[])
-        }
-        _ => (&[], &[]),
-    };
-    Effects { changes, reads }
+/// Execute both orders from the same state. Equality requires every channel
+/// field and voice the two operations can leave behind to agree.
+fn commute(first: MidiMessage, second: MidiMessage) -> bool {
+    [0, 1].into_iter().all(|family| {
+        [false, true].into_iter().all(|coarse| {
+            [[2, 20], [12, 40]].into_iter().all(|initial_parameter| {
+                [true, false].into_iter().all(|key_held| {
+                    let mut left = Channel::witness(
+                        first,
+                        second,
+                        family,
+                        coarse,
+                        initial_parameter,
+                        key_held,
+                    );
+                    let mut right = left.clone();
+                    let left_known = left.receive(first).and_then(|()| left.receive(second));
+                    let right_known = right.receive(second).and_then(|()| right.receive(first));
+                    left_known.is_none() || right_known.is_none() || left == right
+                })
+            })
+        })
+    })
 }
 
 pub(crate) fn participates(message: &MidiMessage) -> bool {
-    effects(message).participants().next().is_some()
+    Part::of(message).is_some()
 }
 
 pub(crate) fn is_strike(message: &MidiMessage) -> bool {
     matches!(message, MidiMessage::NoteOn { vel, .. } if vel.as_int() > 0)
 }
 
-/// The dependency from the first message to the second, if the second reads
-/// something the first changes. The caller supplies the site.
+/// What these messages claim, with the first message as the named statement.
+/// The caller supplies the channel and Tick.
 pub(crate) fn governs(message: &MidiMessage, other: &MidiMessage) -> Option<RankedPairKind> {
-    let first = effects(message);
-    let second = effects(other);
-    first
-        .changes
-        .iter()
-        .find(|state| second.reads.contains(state))
-        .map(|state| state.pair())
+    let (first, second) = (Part::of(message)?, Part::of(other)?);
+    if first >= second {
+        return None;
+    }
+    first.pair(*message, second, *other)
 }
 
 /// Which causal pair two events at one Tick on one channel form (ADR-0008).
@@ -221,6 +716,32 @@ pub(crate) fn ranked_pair(
         return None;
     }
     governs(message, other).or_else(|| governs(other, message))
+}
+
+/// Group by address first, so large same-Tick chords only compare candidate
+/// kinds. Use the full message when comparing the resulting states.
+type Participants<T> = BTreeMap<(u8, Part), Vec<(MidiMessage, T)>>;
+
+fn pairs<T>(groups: &Participants<T>, mut found: impl FnMut(u8, RankedPairKind, &T, &T)) {
+    use std::ops::Bound::{Excluded, Included};
+
+    for (&(channel, part), first) in groups {
+        for (&(_, other), second) in groups.range((
+            Excluded((channel, part)),
+            Included((channel, Part::Release)),
+        )) {
+            if !part.could_order(other) {
+                continue;
+            }
+            for &(first_message, ref a) in first {
+                for &(second_message, ref b) in second {
+                    if let Some(pair) = part.pair(first_message, other, second_message) {
+                        found(channel, pair, a, b);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// An event's occurrence at one track, Tick and address.
@@ -252,147 +773,76 @@ fn participant_address(message: MidiMessage) -> MidiMessage {
             controller,
             value: u7::new(0),
         },
-        _ => message,
+        MidiMessage::PitchBend { .. } => MidiMessage::PitchBend {
+            bend: midly::PitchBend::from_int(0),
+        },
+        MidiMessage::ChannelAftertouch { .. } => MidiMessage::ChannelAftertouch { vel: u7::new(0) },
+        MidiMessage::Aftertouch { key, .. } => MidiMessage::Aftertouch {
+            key,
+            vel: u7::new(0),
+        },
     }
 }
 
-type Departure = (RankedEvent, RankedEvent);
+type Departure = (RankedPairKind, RankedEvent, RankedEvent);
 
-/// Counter-rule relations, with the governing event first in each result.
-/// Count occurrences so carrying one duplicate does not license a new pair.
+/// Counter-rule relations. Pairs with no placement convention use the written
+/// direction for checking replay, without making that direction a convention.
 pub(crate) fn departures(
     events: &[TrackEventKind<'_>],
 ) -> (HashSet<RankedEvent>, HashSet<Departure>) {
     let mut occurrences = HashMap::new();
-    let mut earlier = HashMap::<_, Vec<_>>::new();
+    let mut groups = BTreeMap::new();
     let mut departures = HashSet::new();
     let mut ranked = HashSet::new();
-    for event in events {
+    for (at, event) in events.iter().enumerate() {
         let TrackEventKind::Midi { channel, message } = *event else {
             continue;
         };
-        let effects = effects(&message);
-        if effects.participants().next().is_none() {
+        let Some(part) = Part::of(&message) else {
             continue;
-        }
+        };
         let channel = channel.as_int();
-        let message = participant_address(message);
-        let occurrence = occurrences.entry((channel, message)).or_insert(0);
+        let address = participant_address(message);
+        let occurrence = occurrences.entry((channel, address)).or_insert(0);
         let current = RankedEvent {
             channel,
-            message,
+            message: address,
             occurrence: *occurrence,
         };
         *occurrence += 1;
         ranked.insert(current);
-
-        for (pair, governing) in effects.participants() {
-            // Only an earlier event that the rule wants second can depart.
-            if governing == pair.governing_first() {
-                if let Some(opposite) = earlier.get(&(channel, pair, !governing)) {
-                    for &previous in opposite {
-                        let relation = if governing {
-                            (current, previous)
-                        } else {
-                            (previous, current)
-                        };
-                        departures.insert(relation);
-                    }
-                }
-            }
-            earlier
-                .entry((channel, pair, governing))
-                .or_default()
-                .push(current);
-        }
+        groups
+            .entry((channel, part))
+            .or_insert_with(Vec::new)
+            .push((message, (at, current)));
     }
+    pairs(&groups, |_, pair, &(at, event), &(other_at, other)| {
+        if (at < other_at) != pair.placement_order().unwrap_or(true) {
+            departures.insert((pair, event, other));
+        }
+    });
     (ranked, departures)
 }
 
-/// What one Take says about one pair at one Tick.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Reading {
-    /// The pair is on one track and in the order the rule calls correct.
-    Follows,
-    /// The pair is on one track and in the other order.
-    Departs,
-    /// The pair is split across two tracks. The file states no order, and none
-    /// this rule can give it.
-    Unranked,
-}
-
-/// Where each half of a pair falls in its own track's event list.
-///
-/// Positions within one track, which is what a Rank is: a track's event list is
-/// the order a synthesiser meets them in. Never compared across tracks, because
-/// two tracks share no Rank.
-#[derive(Default)]
-struct Sightings {
-    /// (track, position in that track) of each governing event — the program
-    /// change, or the damper.
-    governing: Vec<(usize, usize)>,
-    /// (track, position) of each event the governing one is ranked against —
-    /// the strikes, or the releases.
-    governed: Vec<(usize, usize)>,
-    statements: Vec<(Statement, usize)>,
-    notes: Vec<(usize, usize)>,
-}
-
-impl Sightings {
-    /// What this Tick and channel says about the pair, or `None` where it does
-    /// not carry one.
-    ///
-    /// A pair needs both halves. A Tick that states a Program and strikes
-    /// nothing on that channel makes no ordering claim at all, and neither does
-    /// a chord with no Program above it — so those are silence rather than a
-    /// verdict.
-    fn read(&self, governing_first: bool) -> Option<Reading> {
-        if self.governing.is_empty() || self.governed.is_empty() {
-            return None;
-        }
-        let tracks: Vec<usize> = self
-            .governing
-            .iter()
-            .chain(self.governed.iter())
-            .map(|&(track, _)| track)
-            .collect();
-        if tracks.iter().any(|track| *track != tracks[0]) {
-            return Some(Reading::Unranked);
-        }
-        // The whole of one side against the whole of the other: a Take that
-        // states a Program twice at a Tick has both of them before the strikes
-        // when it follows the rule, and one of them after when it does not.
-        let follows = if governing_first {
-            self.governing.iter().map(|&(_, at)| at).max()
-                < self.governed.iter().map(|&(_, at)| at).min()
-        } else {
-            self.governing.iter().map(|&(_, at)| at).min()
-                > self.governed.iter().map(|&(_, at)| at).max()
-        };
-        Some(if follows {
-            Reading::Follows
-        } else {
-            Reading::Departs
-        })
-    }
-}
-
 /// Every ordering claim one Take makes, keyed by the site it makes it at.
-///
-/// A `BTreeMap` so that the sites come out in the order a reader meets them —
-/// earliest Tick first — for the reason every other listing this project prints
-/// is in the order the music happens.
 type Claims = BTreeMap<(u32, u8, RankedPairKind), Claim>;
 
 struct Claim {
-    reading: Reading,
-    /// Statement and index in the already matched note list -> state first.
-    relations: BTreeMap<(Statement, usize), bool>,
+    unranked: bool,
+    follows_convention: bool,
+    /// The two participants -> whether the first participant preceded the other.
+    relations: BTreeMap<(Participant, Participant), bool>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Participant {
+    Statement(Statement),
+    Note(Option<usize>),
 }
 
 fn claims(take: &Take, notes: &[Note]) -> Result<Claims> {
     let smf = take.smf()?;
-    let mut seen: BTreeMap<(u32, u8, RankedPairKind), Sightings> = BTreeMap::new();
     let note_events: BTreeMap<_, _> = notes
         .iter()
         .enumerate()
@@ -404,6 +854,7 @@ fn claims(take: &Take, notes: &[Note]) -> Result<Claims> {
         })
         .collect();
     let mut occurrences = BTreeMap::new();
+    let mut sites = BTreeMap::new();
     for (track, events) in smf.tracks.iter().enumerate() {
         let mut tick = 0u32;
         for (at, event) in events.iter().enumerate() {
@@ -411,53 +862,88 @@ fn claims(take: &Take, notes: &[Note]) -> Result<Claims> {
             let TrackEventKind::Midi { channel, message } = event.kind else {
                 continue;
             };
+            let Some(part) = Part::of(&message) else {
+                continue;
+            };
             let channel = channel.as_int();
-            for (pair, governing) in effects(&message).participants() {
-                let sightings = seen.entry((tick, channel, pair)).or_default();
-                if governing {
-                    sightings.governing.push((track, at));
-                    let value = match message {
-                        MidiMessage::ProgramChange { program } => program.as_int(),
-                        MidiMessage::Controller { value, .. } => value.as_int(),
-                        _ => unreachable!("governing roles are Program and damper"),
+            let participant = match message {
+                MidiMessage::NoteOn { .. } | MidiMessage::NoteOff { .. } => {
+                    Participant::Note(note_events.get(&(track, at)).copied())
+                }
+                _ => {
+                    let (controller, kind, key, value) = match message {
+                        MidiMessage::ProgramChange { program } => {
+                            (None, None, None, i16::from(program.as_int()))
+                        }
+                        MidiMessage::Controller { controller, value } => (
+                            Some(controller.as_int()),
+                            None,
+                            None,
+                            i16::from(value.as_int()),
+                        ),
+                        MidiMessage::PitchBend { bend } => {
+                            (None, Some(RankedStatementKind::Bend), None, bend.as_int())
+                        }
+                        MidiMessage::ChannelAftertouch { vel } => (
+                            None,
+                            Some(RankedStatementKind::ChannelPressure),
+                            None,
+                            i16::from(vel.as_int()),
+                        ),
+                        MidiMessage::Aftertouch { key, vel } => (
+                            None,
+                            Some(RankedStatementKind::PolyphonicPressure),
+                            Some(key.as_int()),
+                            i16::from(vel.as_int()),
+                        ),
+                        _ => unreachable!("notes were already handled"),
                     };
                     let occurrence = occurrences
-                        .entry((tick, channel, pair, track, value))
+                        .entry((tick, channel, track, controller, kind, key, value))
                         .or_insert(0);
-                    sightings.statements.push((
-                        Statement {
-                            track,
-                            value,
-                            occurrence: *occurrence,
-                        },
-                        at,
-                    ));
+                    let statement = Statement {
+                        track,
+                        controller,
+                        kind,
+                        key,
+                        value,
+                        occurrence: *occurrence,
+                    };
                     *occurrence += 1;
-                } else {
-                    sightings.governed.push((track, at));
-                    if let Some(&index) = note_events.get(&(track, at)) {
-                        sightings.notes.push((index, at));
-                    }
+                    Participant::Statement(statement)
                 }
-            }
+            };
+            sites
+                .entry(tick)
+                .or_insert_with(BTreeMap::new)
+                .entry((channel, part))
+                .or_insert_with(Vec::new)
+                .push((message, (track, at, participant)));
         }
     }
-    Ok(seen
-        .into_iter()
-        .filter_map(|(site, sightings)| {
-            let governing_first = site.2.governing_first();
-            let reading = sightings.read(governing_first)?;
-            let mut relations = BTreeMap::new();
-            if reading != Reading::Unranked {
-                for &(statement, state_at) in &sightings.statements {
-                    for &(note, note_at) in &sightings.notes {
-                        relations.insert((statement, note), state_at < note_at);
-                    }
+    let mut claims = BTreeMap::new();
+    for (tick, groups) in sites {
+        pairs(
+            &groups,
+            |channel, pair, &(track, at, state), &(other_track, other_at, note)| {
+                let claim = claims
+                    .entry((tick, channel, pair))
+                    .or_insert_with(|| Claim {
+                        unranked: false,
+                        follows_convention: pair.has_placement_convention(),
+                        relations: BTreeMap::new(),
+                    });
+                if track != other_track {
+                    claim.unranked = true;
+                    return;
                 }
-            }
-            Some((site, Claim { reading, relations }))
-        })
-        .collect())
+                let first = at < other_at;
+                claim.follows_convention &= pair.placement_order() == Some(first);
+                claim.relations.insert((state, note), first);
+            },
+        );
+    }
+    Ok(claims)
 }
 
 /// Where the two Takes place a ranked pair in different orders, and where
@@ -474,7 +960,27 @@ pub(crate) fn rank_differences(
 ) -> Result<(Vec<RankDisagreement>, Vec<UnrankedSite>)> {
     let before_claims = claims(before, before_notes)?;
     let after_claims = claims(after, after_notes)?;
-    let named = |take: &Take, track: usize| take.names_of(track);
+    let matched = |participant| match participant {
+        Participant::Note(Some(index)) => matched_to[index].map(|at| Participant::Note(Some(at))),
+        Participant::Note(None) => None,
+        Participant::Statement(_) => Some(participant),
+    };
+    let describe = |statement: Statement, show_controller: bool| -> Result<RankedStatement> {
+        Ok(RankedStatement {
+            track: statement.track,
+            before_track_names: before.names_of(statement.track)?,
+            after_track_names: after.names_of(statement.track)?,
+            value: statement.value,
+            controller: if show_controller {
+                statement.controller
+            } else {
+                None
+            },
+            kind: statement.kind,
+            key: statement.key,
+            occurrence: statement.occurrence,
+        })
+    };
     let mut disagreements = Vec::new();
     let mut sites = Vec::new();
     let all_sites: BTreeSet<_> = before_claims
@@ -486,8 +992,8 @@ pub(crate) fn rank_differences(
         let mine = before_claims.get(&site);
         let theirs = after_claims.get(&site);
         let (tick, channel, pair) = site;
-        let in_before = mine.is_some_and(|claim| claim.reading == Reading::Unranked);
-        let in_after = theirs.is_some_and(|claim| claim.reading == Reading::Unranked);
+        let in_before = mine.is_some_and(|claim| claim.unranked);
+        let in_after = theirs.is_some_and(|claim| claim.unranked);
         if in_before || in_after {
             sites.push(UnrankedSite {
                 tick,
@@ -502,36 +1008,47 @@ pub(crate) fn rank_differences(
             continue;
         };
         let mut relations = Vec::new();
-        for (&(statement, note), &before_state_first) in &mine.relations {
-            let Some(after_note) = matched_to[note] else {
+        for (&(first, second), &before_first) in &mine.relations {
+            let Some((after_first, after_second)) = matched(first).zip(matched(second)) else {
                 continue;
             };
-            let Some(&after_state_first) = theirs.relations.get(&(statement, after_note)) else {
+            let Some(&after_first_in_order) = theirs.relations.get(&(after_first, after_second))
+            else {
                 continue;
             };
-            if before_state_first != after_state_first {
-                relations.push(RankRelationChange {
-                    statement: RankedStatement {
-                        track: statement.track,
-                        before_track_names: named(before, statement.track)?,
-                        after_track_names: named(after, statement.track)?,
-                        value: statement.value,
-                        occurrence: statement.occurrence,
-                    },
+            if before_first == after_first_in_order {
+                continue;
+            }
+            relations.push(match (first, second, after_second) {
+                (
+                    Participant::Statement(statement),
+                    Participant::Note(Some(note)),
+                    Participant::Note(Some(after_note)),
+                ) => RankRelationChange::StatementNote {
+                    statement: describe(statement, false)?,
                     before_note: before_notes[note].id.clone(),
                     after_note: after_notes[after_note].id.clone(),
-                    before_state_first,
-                    after_state_first,
-                });
-            }
+                    before_state_first: before_first,
+                    after_state_first: after_first_in_order,
+                },
+                (Participant::Statement(statement), Participant::Statement(other_statement), _) => {
+                    RankRelationChange::Statements {
+                        statement: describe(statement, true)?,
+                        other_statement: describe(other_statement, true)?,
+                        before_statement_first: before_first,
+                        after_statement_first: after_first_in_order,
+                    }
+                }
+                _ => unreachable!("Rank relations start with a statement"),
+            });
         }
         if !relations.is_empty() {
             disagreements.push(RankDisagreement {
                 tick,
                 channel,
                 pair,
-                before_is_correct: mine.reading == Reading::Follows,
-                after_is_correct: theirs.reading == Reading::Follows,
+                before_is_correct: mine.follows_convention,
+                after_is_correct: theirs.follows_convention,
                 relations,
             });
         }

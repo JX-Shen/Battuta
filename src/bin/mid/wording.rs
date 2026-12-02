@@ -264,62 +264,120 @@ pub fn channel(channel: u8) -> String {
 /// project writes obeys; a Take that arrived the other way round is the author's
 /// (ADR-0003), and `mid` reports the disagreement rather than grading it.
 pub fn rank_difference(difference: &battuta::RankDisagreement) -> String {
-    let mut text = match (difference.before_is_correct, difference.after_is_correct) {
-        (true, false) => "before follows the rule, after does not",
-        (false, true) => "after follows the rule, before does not",
-        (false, false) => "neither follows the rule",
-        (true, true) => "both follow the rule",
+    let mut text = if difference.pair.has_placement_convention() {
+        match (difference.before_is_correct, difference.after_is_correct) {
+            (true, false) => "before follows the rule, after does not",
+            (false, true) => "after follows the rule, before does not",
+            (false, false) => "neither follows the rule",
+            (true, true) => "both follow the rule",
+        }
+    } else {
+        "no placement convention"
     }
     .to_string();
+    use battuta::rank::RankRelationChange;
+    use battuta::RankedPairKind;
+
     for relation in &difference.relations {
-        let state = match difference.pair {
-            battuta::RankedPairKind::ProgramBeforeStrike => "program",
-            battuta::RankedPairKind::DamperAfterRelease => "CC64",
-            _ => "state",
-        };
-        let event = match difference.pair {
-            battuta::RankedPairKind::ProgramBeforeStrike => "strike",
-            battuta::RankedPairKind::DamperAfterRelease => "release",
-            _ => "event",
-        };
-        let direction = |state_first| {
-            if state_first {
-                "state before note"
-            } else {
-                "state after note"
+        match relation {
+            RankRelationChange::StatementNote {
+                statement,
+                before_note,
+                after_note,
+                before_state_first,
+                after_state_first,
+            } => {
+                let (state, event) = match difference.pair {
+                    RankedPairKind::ProgramBeforeStrike => ("program", "strike"),
+                    RankedPairKind::DamperAfterRelease => ("CC64", "release"),
+                    RankedPairKind::AllSoundOffAndStrike => ("CC120", "strike"),
+                    RankedPairKind::AllNotesOffAndStrike => ("CC123", "strike"),
+                    RankedPairKind::SostenutoAndStrike => ("CC66", "strike"),
+                    RankedPairKind::SostenutoAndRelease => ("CC66", "release"),
+                    _ => unreachable!("this pair has two statements"),
+                };
+                let direction = |state_first| {
+                    if state_first {
+                        "state before note"
+                    } else {
+                        "state after note"
+                    }
+                };
+                let note = if before_note == after_note {
+                    before_note.to_string()
+                } else {
+                    format!("{before_note} -> {after_note}")
+                };
+                let statement = rank_statement(statement, state);
+                text.push_str(&format!(
+                    "; {statement} vs {event} {note}: {} -> {}",
+                    direction(*before_state_first),
+                    direction(*after_state_first),
+                ));
             }
-        };
-        let note = if relation.before_note == relation.after_note {
-            relation.before_note.to_string()
-        } else {
-            format!("{} -> {}", relation.before_note, relation.after_note)
-        };
-        // One track, named by each Take for itself; both names where they
-        // differ, and `unnamed` for a side naming nothing, here only (#61).
-        let statement = &relation.statement;
-        let named = if statement.before_track_names == statement.after_track_names {
-            track(statement.track, &statement.before_track_names)
-        } else {
-            let names = |names: &[String]| match names {
-                [] => "unnamed".to_string(),
-                names => quoted(names),
-            };
-            format!(
-                "track {} {} -> {}",
-                statement.track,
-                names(&statement.before_track_names),
-                names(&statement.after_track_names)
-            )
-        };
-        text.push_str(&format!(
-            "; {named} {state} {} occurrence {} vs {event} {note}: {} -> {}",
-            relation.statement.value,
-            relation.statement.occurrence,
-            direction(relation.before_state_first),
-            direction(relation.after_state_first),
-        ));
+            RankRelationChange::Statements {
+                statement,
+                other_statement,
+                before_statement_first,
+                after_statement_first,
+            } => {
+                use battuta::rank::RankedStatementKind;
+                let describe = |stated: &battuta::rank::RankedStatement| {
+                    let label = match (stated.controller, stated.kind, stated.key) {
+                        (Some(number), _, _) => format!("CC{number}"),
+                        (_, Some(RankedStatementKind::Bend), _) => "bend".to_string(),
+                        (_, Some(RankedStatementKind::ChannelPressure), _) => {
+                            "channel pressure".to_string()
+                        }
+                        (_, Some(RankedStatementKind::PolyphonicPressure), Some(key)) => {
+                            format!("polyphonic pressure for key {key}")
+                        }
+                        _ => "program".to_string(),
+                    };
+                    rank_statement(stated, &label)
+                };
+                let first = describe(statement);
+                let second = describe(other_statement);
+                let direction = |statement_first| {
+                    if statement_first {
+                        "first before second"
+                    } else {
+                        "second before first"
+                    }
+                };
+                text.push_str(&format!(
+                    "; {first} vs {second}: {} -> {}",
+                    direction(*before_statement_first),
+                    direction(*after_statement_first),
+                ));
+            }
+            _ => unreachable!("unknown Rank relation in this version"),
+        }
     }
     text
+}
+
+fn rank_statement(statement: &battuta::rank::RankedStatement, label: &str) -> String {
+    // One track, named by each Take for itself; both names where they
+    // differ, and `unnamed` for a side naming nothing, here only (#61).
+    let named = if statement.before_track_names == statement.after_track_names {
+        track(statement.track, &statement.before_track_names)
+    } else {
+        let names = |names: &[String]| match names {
+            [] => "unnamed".to_string(),
+            names => quoted(names),
+        };
+        format!(
+            "track {} {} -> {}",
+            statement.track,
+            names(&statement.before_track_names),
+            names(&statement.after_track_names)
+        )
+    };
+    format!(
+        "{named} {label} {} occurrence {}",
+        statement.value, statement.occurrence
+    )
 }
 
 /// Which of the two Takes leaves a site with no order to read.

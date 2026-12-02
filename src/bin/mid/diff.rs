@@ -65,17 +65,17 @@ use std::path::PathBuf;
 /// Controller its channel held reads as reset until the Take states it again,
 /// and a reset differs from every value and from `unstated`, while two resets
 /// agree wherever each was sent. A side says a reset where it happens — `100 ->
-/// reset at bar 3 beat 1+120 (Reset All Controllers)` — and never a value for
-/// it, because what a reset returns a Controller to is the synthesiser's. A
+/// reset at bar 3 beat 1+120 (Reset All Controllers)`. This continuing-state
+/// reading gives the reset's location without substituting a Controller value. A
 /// side's extremes and resets are said in the order they happen, and an extreme
 /// reached after a reset is named `peak` or `lowest` rather than `up to` or
 /// `down to`: the value the side began on is no longer in force there. In
 /// `--json` each side also carries `reset_at_start`, the Tick of the reset in
 /// force where the span begins (`at_start` is then null), and `resets`, the
 /// Ticks of those inside the span; a side with either and a null `at_end` ends
-/// the span reset. The reset event itself is still a channel mode message not
-/// compared, and is named as one where the Takes differ in it: what a reset does
-/// beyond the Controllers a Take had set is not compared.
+/// the span reset. Added or removed reset messages are disclosed under
+/// `not_compared`. The Rank comparison below can report a change in order
+/// between a reset and another event at the same Tick.
 ///
 /// What a row does not state is the shape: how many times a Take rose or fell
 /// between those values. For that, run `mid inspect --bars` over the span on
@@ -103,17 +103,19 @@ use std::path::PathBuf;
 /// after the chord it governs, so that chord sounds on the instrument the Take
 /// had before.
 ///
-/// Only a pair one event of which governs the other is compared — a Program and
-/// the strikes at its Tick, a damper and the releases at its Tick. Two note-ons
-/// of a chord are not such a pair: neither governs the other, so the order they
-/// are written in is no claim about the music and reordering them is not a
-/// difference.
-/// Each Rank disagreement also identifies the state statements and matched
-/// notes whose relative direction changed. The site summaries may both say
-/// neither follows the rule: different mixed orders can still disagree.
-/// JSON carries these details in `rank_disagreements[].relations`. Statements
-/// correspond by track, value and same-value occurrence at the site; notes use
-/// the matching described above. Unmatched relations are not ordering changes.
+/// Rank comparison reports where swapping events changes the state or sound
+/// left when the Tick is done. Two strikes of a chord do not affect what either
+/// reads. A Program reads the Bank Select, a strike reads the Program, and a
+/// cut acts on the notes it finds.
+///
+/// Each Rank disagreement identifies the corresponding events whose relative
+/// direction changed. Different mixed orders may both depart from a placement
+/// convention. For a pair with no convention, both correctness flags are false.
+/// In JSON, the pair determines the shape of `rank_disagreements[].relations`:
+/// each entry has a statement and a matched note, or two statements. A
+/// statement corresponds by track, address, value and same-value occurrence
+/// at the site. Notes use the matching described above. Unmatched relations
+/// are not ordering changes.
 ///
 /// Where a Take writes such a pair across two tracks, the file states no order
 /// at all and the comparison cannot be made. Those sites are reported as

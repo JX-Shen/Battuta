@@ -9,7 +9,7 @@ use crate::controller::{FIRST_CHANNEL_MODE, RESET_ALL_CONTROLLERS};
 use crate::edit::{apply_checked, same_file, Edit, EditSet};
 use crate::error::{Error, Result};
 use crate::note::{match_notes, Note};
-use crate::rank::departures;
+use crate::rank::{departures, RankedPairKind};
 use crate::take::{write_atomically, Take};
 use crate::track::{stated_by, valued, ChannelState, Statement};
 use crate::uncompared::{uncompared, Uncompared};
@@ -828,15 +828,23 @@ fn rank_changes(
             );
             let (_, old) = departures(&before);
             let (target_events, new) = departures(&after);
-            if !new.is_subset(&old) {
+            if new
+                .difference(&old)
+                .any(|(pair, _, _)| pair.has_placement_convention())
+            {
                 refusals.push(UnreachableDifference::at(
                     UnreachableKind::EventOrder,
                     track,
                     tick,
                 ));
             }
-            for &(governing, governed) in old.difference(&new) {
-                if !target_events.contains(&governing) || !target_events.contains(&governed) {
+            for &(pair, governing, governed) in old.difference(&new) {
+                if !matches!(
+                    pair,
+                    RankedPairKind::ProgramBeforeStrike | RankedPairKind::DamperAfterRelease
+                ) || !target_events.contains(&governing)
+                    || !target_events.contains(&governed)
+                {
                     continue;
                 }
                 let event = TrackEventKind::Midi {
@@ -983,8 +991,18 @@ fn differences_at<'a>(
     let before = common_events(before, common.clone());
     let after = common_events(after, common);
     if before != after {
-        differences.extend(channel_order_differences(&before, &after));
-        if departures(&before).1 != departures(&after).1 {
+        let channel_differences = channel_order_differences(&before, &after);
+        let controller_order_reported = channel_differences.contains(&UnreachableKind::Controller);
+        differences.extend(channel_differences);
+        let (_, before_orders) = departures(&before);
+        let (_, after_orders) = departures(&after);
+        if before_orders
+            .symmetric_difference(&after_orders)
+            .any(|(pair, _, _)| {
+                // The Controller refusal already reports this value difference.
+                *pair != RankedPairKind::ControllerResetOrder || !controller_order_reported
+            })
+        {
             differences.push(UnreachableKind::EventOrder);
         }
     }
