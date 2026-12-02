@@ -8,7 +8,7 @@
 
 use crate::bars::{BarRange, TickSpan};
 use crate::error::{Error, Result};
-use crate::rank::{role, RankedPairKind, Role};
+use crate::rank;
 use crate::take::Take;
 use crate::track::with_delta_times;
 use crate::unranked::State;
@@ -54,12 +54,12 @@ impl Take {
 
 /// One event the passage puts at its first Tick, and the Tick it held before.
 ///
-/// Carries both the ranked-pair role and the state address/value. Passage
+/// Carries both the MIDI message and the state address/value. Passage
 /// safety also checks relations outside the pairs compared by diff. See #34.
 struct Landing {
     track: usize,
     channel: Option<u8>,
-    role: Option<Role>,
+    message: Option<MidiMessage>,
     /// State kind, Controller number where applicable, and value in its own units.
     state: Option<(State, Option<u8>, i32)>,
     /// The Tick this event held in the Take the passage was cut from.
@@ -106,18 +106,20 @@ fn keeps_the_orders_the_take_stated(landings: &[Landing]) -> Result<()> {
             if state.from == other.from {
                 continue;
             }
-            if let (Some(left), Some(right)) = (state.role, other.role) {
-                if left.governing && !right.governing && left.pair == right.pair {
-                    return Err(Error::PassageWouldLoseAnOrder {
-                        stating: state.track,
-                        sounding: other.track,
-                        from: state.from,
-                        at: other.from,
-                        channel: state.channel.expect("a ranked channel event"),
-                        state: left.pair.governing_named(),
-                        against: left.pair.governed_named(),
-                    });
-                }
+            if let Some(pair) = state
+                .message
+                .zip(other.message)
+                .and_then(|(left, right)| rank::governs(&left, &right))
+            {
+                return Err(Error::PassageWouldLoseAnOrder {
+                    stating: state.track,
+                    sounding: other.track,
+                    from: state.from,
+                    at: other.from,
+                    channel: state.channel.expect("a ranked channel event"),
+                    state: pair.governing_named(),
+                    against: pair.governed_named(),
+                });
             }
             if let Some((State::Controller, Some(controller), _)) = state.state {
                 if other.reset {
@@ -160,9 +162,7 @@ fn keeps_the_orders_the_take_stated(landings: &[Landing]) -> Result<()> {
                     });
                 }
             }
-            if other.role.is_some_and(|role| {
-                !role.governing && role.pair == RankedPairKind::ProgramBeforeStrike
-            }) {
+            if other.message.as_ref().is_some_and(rank::is_strike) {
                 return Err(Error::PassageWouldLoseAnOrder {
                     stating: state.track,
                     sounding: other.track,
@@ -206,7 +206,7 @@ fn restricted<'a>(
         if at != 0 {
             return;
         }
-        let (channel, role, state) = match kind {
+        let (channel, message, state) = match kind {
             TrackEventKind::Meta(MetaMessage::Tempo(value)) => (
                 None,
                 None,
@@ -229,18 +229,18 @@ fn restricted<'a>(
                     }
                     _ => None,
                 };
-                (Some(channel.as_int()), role(message), state)
+                (Some(channel.as_int()), Some(*message), state)
             }
             _ => return,
         };
         let reset = matches!(kind, TrackEventKind::Midi {
             message: MidiMessage::Controller { controller, .. }, ..
         } if controller.as_int() == crate::controller::RESET_ALL_CONTROLLERS);
-        if role.is_some() || state.is_some() || reset {
+        if message.as_ref().is_some_and(rank::participates) || state.is_some() || reset {
             landings.push(Landing {
                 track: index_of_track,
                 channel,
-                role,
+                message,
                 state,
                 from,
                 reset,

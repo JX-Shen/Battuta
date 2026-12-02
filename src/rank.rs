@@ -6,14 +6,8 @@
 //! meets a Program before the notes it governs and the other meets it after.
 //! Nothing in `mid diff` could see that before this.
 //!
-//! Only a pair the rule ranks is compared. ADR-0008 names two, and each is a
-//! case notation had already settled before MIDI flattened it: a Program is met
-//! before the notes struck at its Tick, because a note has to sound on the
-//! instrument the Take now names; a damper is met after the notes released at
-//! its Tick, because that is what a pianist's `Ped.` under a beat means. Two
-//! note-ons of different pitches at one Tick are not such a pair — neither
-//! governs the other, their written order is no claim about the music, and
-//! comparing it would report the byte order of a chord.
+//! A pair matters when one event changes something the other reads at its
+//! own instant. The MIDI messages' effects are recorded in one place (#98).
 //!
 //! Reading an order is not rewriting one. ADR-0008 refused normalising a Take's
 //! event order on read and still refuses it: this reads what the file says and
@@ -155,56 +149,78 @@ pub struct UnrankedSite {
     pub in_after: bool,
 }
 
-/// Which half of which ranked pair an event is.
-///
-/// The one place an event kind is turned into an ordering claim, because two
-/// readers ask it: this module, comparing two Takes, and `passage`, refusing to
-/// prepare one that would lose an order it had. A second copy of this match is
-/// a second answer to "is a damper a governing event", and they would not stay
-/// the same answer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Role {
-    pub(crate) pair: RankedPairKind,
-    /// Whether this is the event that governs the other — the Program, or the
-    /// damper — rather than one of the events it is ranked against.
-    pub(crate) governing: bool,
+/// Channel state that one message changes and another reads at its instant.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum State {
+    Preset,
+    Damper,
 }
 
-/// What ordering claim, if any, an event takes part in.
-pub(crate) fn role(message: &MidiMessage) -> Option<Role> {
-    let (pair, governing) = match message {
-        MidiMessage::ProgramChange { .. } => (RankedPairKind::ProgramBeforeStrike, true),
-        // A note-on above velocity zero is a strike; at velocity zero it is the
-        // format's other spelling of a release, and counting it as a strike is
-        // the mistake the placement rule avoids one layer down.
-        MidiMessage::NoteOn { vel, .. } if vel.as_int() > 0 => {
-            (RankedPairKind::ProgramBeforeStrike, false)
+impl State {
+    fn pair(self) -> RankedPairKind {
+        match self {
+            Self::Preset => RankedPairKind::ProgramBeforeStrike,
+            Self::Damper => RankedPairKind::DamperAfterRelease,
         }
-        MidiMessage::NoteOff { .. } | MidiMessage::NoteOn { .. } => {
-            (RankedPairKind::DamperAfterRelease, false)
-        }
+    }
+}
+
+struct Effects {
+    changes: &'static [State],
+    reads: &'static [State],
+}
+
+impl Effects {
+    fn participants(&self) -> impl Iterator<Item = (RankedPairKind, bool)> + '_ {
+        self.changes
+            .iter()
+            .map(|state| (state.pair(), true))
+            .chain(self.reads.iter().map(|state| (state.pair(), false)))
+    }
+}
+
+fn effects(message: &MidiMessage) -> Effects {
+    let (changes, reads): (&[_], &[_]) = match message {
+        MidiMessage::ProgramChange { .. } => (&[State::Preset], &[]),
+        _ if is_strike(message) => (&[], &[State::Preset]),
+        MidiMessage::NoteOff { .. } | MidiMessage::NoteOn { .. } => (&[], &[State::Damper]),
         MidiMessage::Controller { controller, .. } if controller.as_int() == DAMPER => {
-            (RankedPairKind::DamperAfterRelease, true)
+            (&[State::Damper], &[])
         }
-        _ => return None,
+        _ => (&[], &[]),
     };
-    Some(Role { pair, governing })
+    Effects { changes, reads }
 }
 
-/// Which ranked pair two events at one Tick form, if any: one of them governs
-/// the other, on one channel.
-///
-/// The question `claims` asks of each event, asked of two at once, so that a
-/// combination deciding whether an order it found contradicted is a claim asks
-/// exactly what a comparison asks (ADR-0008, as amended under #51). There is no
-/// second list: an event kind becomes an ordering claim in `role` or nowhere.
+pub(crate) fn participates(message: &MidiMessage) -> bool {
+    effects(message).participants().next().is_some()
+}
+
+pub(crate) fn is_strike(message: &MidiMessage) -> bool {
+    matches!(message, MidiMessage::NoteOn { vel, .. } if vel.as_int() > 0)
+}
+
+/// The dependency from the first message to the second, if the second reads
+/// something the first changes. The caller supplies the site.
+pub(crate) fn governs(message: &MidiMessage, other: &MidiMessage) -> Option<RankedPairKind> {
+    let first = effects(message);
+    let second = effects(other);
+    first
+        .changes
+        .iter()
+        .find(|state| second.reads.contains(state))
+        .map(|state| state.pair())
+}
+
+/// Which causal pair two events at one Tick on one channel form (ADR-0008).
 pub(crate) fn ranked_pair(
     (channel, message): (u8, &MidiMessage),
     (other_channel, other): (u8, &MidiMessage),
 ) -> Option<RankedPairKind> {
-    let (mine, theirs) = (role(message)?, role(other)?);
-    (channel == other_channel && mine.pair == theirs.pair && mine.governing != theirs.governing)
-        .then_some(mine.pair)
+    if channel != other_channel {
+        return None;
+    }
+    governs(message, other).or_else(|| governs(other, message))
 }
 
 /// An event's occurrence at one track, Tick and address.
@@ -255,9 +271,10 @@ pub(crate) fn departures(
         let TrackEventKind::Midi { channel, message } = *event else {
             continue;
         };
-        let Some(role) = role(&message) else {
+        let effects = effects(&message);
+        if effects.participants().next().is_none() {
             continue;
-        };
+        }
         let channel = channel.as_int();
         let message = participant_address(message);
         let occurrence = occurrences.entry((channel, message)).or_insert(0);
@@ -269,24 +286,25 @@ pub(crate) fn departures(
         *occurrence += 1;
         ranked.insert(current);
 
-        // The opposite half can only violate the rule if it precedes this
-        // event and the rule wants this half first.
-        if role.governing == role.pair.governing_first() {
-            if let Some(opposite) = earlier.get(&(channel, role.pair, !role.governing)) {
-                for &previous in opposite {
-                    let pair = if role.governing {
-                        (current, previous)
-                    } else {
-                        (previous, current)
-                    };
-                    departures.insert(pair);
+        for (pair, governing) in effects.participants() {
+            // Only an earlier event that the rule wants second can depart.
+            if governing == pair.governing_first() {
+                if let Some(opposite) = earlier.get(&(channel, pair, !governing)) {
+                    for &previous in opposite {
+                        let relation = if governing {
+                            (current, previous)
+                        } else {
+                            (previous, current)
+                        };
+                        departures.insert(relation);
+                    }
                 }
             }
+            earlier
+                .entry((channel, pair, governing))
+                .or_default()
+                .push(current);
         }
-        earlier
-            .entry((channel, role.pair, role.governing))
-            .or_default()
-            .push(current);
     }
     (ranked, departures)
 }
@@ -394,33 +412,32 @@ fn claims(take: &Take, notes: &[Note]) -> Result<Claims> {
                 continue;
             };
             let channel = channel.as_int();
-            let Some(Role { pair, governing }) = role(&message) else {
-                continue;
-            };
-            let sightings = seen.entry((tick, channel, pair)).or_default();
-            if governing {
-                sightings.governing.push((track, at));
-                let value = match message {
-                    MidiMessage::ProgramChange { program } => program.as_int(),
-                    MidiMessage::Controller { value, .. } => value.as_int(),
-                    _ => unreachable!("governing roles are Program and damper"),
-                };
-                let occurrence = occurrences
-                    .entry((tick, channel, pair, track, value))
-                    .or_insert(0);
-                sightings.statements.push((
-                    Statement {
-                        track,
-                        value,
-                        occurrence: *occurrence,
-                    },
-                    at,
-                ));
-                *occurrence += 1;
-            } else {
-                sightings.governed.push((track, at));
-                if let Some(&index) = note_events.get(&(track, at)) {
-                    sightings.notes.push((index, at));
+            for (pair, governing) in effects(&message).participants() {
+                let sightings = seen.entry((tick, channel, pair)).or_default();
+                if governing {
+                    sightings.governing.push((track, at));
+                    let value = match message {
+                        MidiMessage::ProgramChange { program } => program.as_int(),
+                        MidiMessage::Controller { value, .. } => value.as_int(),
+                        _ => unreachable!("governing roles are Program and damper"),
+                    };
+                    let occurrence = occurrences
+                        .entry((tick, channel, pair, track, value))
+                        .or_insert(0);
+                    sightings.statements.push((
+                        Statement {
+                            track,
+                            value,
+                            occurrence: *occurrence,
+                        },
+                        at,
+                    ));
+                    *occurrence += 1;
+                } else {
+                    sightings.governed.push((track, at));
+                    if let Some(&index) = note_events.get(&(track, at)) {
+                        sightings.notes.push((index, at));
+                    }
                 }
             }
         }
