@@ -139,17 +139,30 @@ counter-example is the table this record already refused, arriving one row
 at a time. So the list is replaced by the criterion it was an instance of.
 
 **Two events at one Tick, on one track and one channel, are a causal pair
-when one of them changes something the other reads at its own instant.** A
-strike reads which instrument the channel is on, and a Program changes it. A
-release reads whether the damper is down, and a damper changes it. What each
-message changes and what it reads is a fact MIDI states, not a judgement this
-project makes, and it is recorded as one fact per message, cited to the
-specification; every reader of Rank — comparison, derivation, combination,
-placement — takes its pairs from that criterion and none keeps a list. A
-message whose effect is continuous rather than read at an instant does not
-form a pair by being near one: two orders with no time between them leave
-nothing for that effect to act on. What a Rig makes audible is evidence that
-a pair is causal, never the test, because the Rig is not the Piece.
+when swapping them changes what the Tick leaves behind: the channel's state,
+or what is sounding, once the Tick is done.** The pair does not commute. A
+Program and a strike do not: swapped, the note sounds on another instrument.
+A damper and a release do not: swapped, the note is held or it is not. What
+each message does to a channel is a fact MIDI states, not a judgement this
+project makes; it is recorded once per message, cited to the specification,
+and whether two messages commute is computed from those facts. Every reader
+of Rank — comparison, derivation, combination, placement — takes its pairs
+from that computation, and none keeps a list. Where the specification leaves
+the outcome to the receiver, the file states no dependency and there is no
+pair. A message whose effect is continuous rather than taken at an instant
+does not form a pair with one that only meets it there: a strike and a
+volume change swapped at one Tick leave the same note at the same volume.
+What a Rig makes audible is evidence that a pair is causal, never the test,
+because the Rig is not the Piece.
+
+The first wording of this amendment, written the same day, said a pair was
+causal when one event changes something the other reads at its own instant.
+Before release it was found both too wide and too narrow. Reset All
+Controllers against All Notes Off, or against a release, fits that wording,
+yet both orders converge by the end of the Tick. Reset All Controllers
+against a damper statement fits nothing in it, since both write and neither
+reads, yet the damper is left in different states. Reading and writing was
+the common case of commutation, not its definition.
 
 This is not the refused table of event kinds. That table gave each kind its
 own placement; this one records what each kind does, and placement is still
