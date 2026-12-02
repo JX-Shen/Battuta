@@ -390,7 +390,7 @@ pub enum Error {
 
     #[error(
         "on track {track}, at tick {tick}, the strike of pitch {pitch} on channel {channel} \
-         meets CC{controller} ({cut}). The cut can silence the strike or the strike can follow \
+         meets CC{controller}. The cut can silence the strike or the strike can follow \
          the cut; the Edit Set cannot choose an order."
     )]
     StrikeAtCut {
@@ -399,7 +399,16 @@ pub enum Error {
         channel: u8,
         pitch: u8,
         controller: u8,
-        cut: &'static str,
+    },
+
+    #[error("on track {track}, at tick {tick}, the strike of pitch {pitch} on channel {channel} cannot keep its carried Rank against {against:?} ({pair:?})")]
+    CarriedStrikeOrder {
+        track: usize,
+        tick: u32,
+        channel: u8,
+        pitch: u8,
+        against: midly::MidiMessage,
+        pair: crate::rank::RankedPairKind,
     },
 
     #[error(
@@ -516,6 +525,15 @@ pub enum Error {
         state: String,
     },
 
+    #[error("causal events on tracks {stating} and {against} at tick {tick}, channel {channel}, have no Rank between them ({pair:?})")]
+    CausalPairUnranked {
+        tick: u32,
+        channel: u8,
+        stating: usize,
+        against: usize,
+        pair: crate::rank::RankedPairKind,
+    },
+
     #[error(
         "at tick {tick}, after this Edit Set, track {stating} states a {state} for channel {channel} \
          with value {asked}, while track {stated} states the same thing there and says {carried}. \
@@ -603,12 +621,7 @@ pub enum Error {
     )]
     CombineOverInput(PathBuf),
 
-    #[error(
-        "side {side} ({take}) cannot be checked: its Edit Set does not apply to the common Take. \
-         {source} An Alternative is checked by replaying the Edit Set that made it on the Take it \
-         was made from, so this is not the Edit Set, or not the common Take, it was made with. \
-         Nothing has been written."
-    )]
+    #[error("side {side} ({take}) failed replay on the common Take: {source}")]
     SourceReplayFailed {
         side: usize,
         take: PathBuf,

@@ -198,7 +198,7 @@ fn refusal(error: &battuta::Error) -> Value {
         Error::SourceReplayFailed { side, source, .. } => json!({
             "kind": "source_replay_failed",
             "side": side,
-            "detail": source.to_string(),
+            "detail": crate::wording::error_detail(source),
         }),
         Error::SourceEvidenceMismatch { side, .. } => json!({
             "kind": "source_evidence_mismatch",

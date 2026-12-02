@@ -20,7 +20,7 @@
 
 use crate::error::Result;
 use crate::take::Take;
-use midly::{MetaMessage, MidiMessage, TrackEventKind};
+use midly::{Format, MetaMessage, MidiMessage, TrackEventKind};
 use std::sync::Arc;
 
 /// One place a Take leaves unordered, and what it is unordered against.
@@ -87,6 +87,8 @@ pub enum Against {
     /// Another statement of its own address, holding a different value. The
     /// channel ends up on one value or the other, depending on the player.
     Value,
+    /// A pair whose relative Rank changes what the Tick leaves behind (#98).
+    RankedPair(crate::rank::RankedPairKind),
 }
 
 /// One channel-state event, as this reading collects them.
@@ -229,6 +231,58 @@ impl Take {
                     against(other.track, Against::Value);
                 }
             }
+        }
+
+        if smf.header.format == Format::Parallel && smf.tracks.len() > 1 {
+            let events = smf.tracks.iter().enumerate().flat_map(|(track, events)| {
+                events.iter().scan(0u32, move |tick, event| {
+                    *tick += event.delta.as_int();
+                    Some((track, *tick, event.kind, ()))
+                })
+            });
+            crate::rank::cross_track_pairs(
+                events,
+                |(), ()| true,
+                |tick, channel, pair, first, second| {
+                    // The existing Notes row already names this precise pair.
+                    if pair == crate::RankedPairKind::ProgramBeforeStrike {
+                        return;
+                    }
+                    let (state, controller) = match first.1 {
+                        MidiMessage::Controller { controller, .. } => {
+                            (State::Controller, Some(controller.as_int()))
+                        }
+                        MidiMessage::ProgramChange { .. } => (State::Program, None),
+                        _ => unreachable!(
+                            "the addressed member of a causal pair states channel state"
+                        ),
+                    };
+                    let row = Unranked {
+                        tick,
+                        channel: Some(channel),
+                        controller,
+                        track: first.0,
+                        track_names: names[first.0].clone(),
+                        against_track: second.0,
+                        against_track_names: names[second.0].clone(),
+                        against: Against::RankedPair(pair),
+                        state,
+                    };
+                    if crate::rank::is_strike(&second.1) {
+                        found.retain(|legacy| {
+                            !(legacy.against == Against::Notes
+                                && legacy.track == row.track
+                                && legacy.against_track == row.against_track
+                                && legacy.tick == row.tick
+                                && legacy.channel == row.channel
+                                && legacy.controller == row.controller)
+                        });
+                    }
+                    if !found.contains(&row) {
+                        found.push(row);
+                    }
+                },
+            );
         }
 
         if let Some(span) = span {

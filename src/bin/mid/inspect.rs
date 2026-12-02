@@ -59,6 +59,9 @@ use std::path::PathBuf;
 /// null is a Reset All Controllers: that track's last word at that Tick is a
 /// reset, printed `reset from track N`. `unranked_tempos` lists Tempo conflicts
 /// affecting the passage, including those inherited from earlier statements.
+/// In a Format 1 Take, `unranked` also lists causal pairs across tracks, such
+/// as a Bank Select and Program. A row that needs to distinguish the causal
+/// relation writes `against` as an object with `ranked_pair`.
 ///
 /// The Program and Controller blocks answer even when the answer is nothing,
 /// because a reader can name one and ask. Nothing addresses a bend, so a Take

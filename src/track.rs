@@ -36,12 +36,14 @@ use crate::error::{Error, Result};
 use crate::rank::{self, RankedPairKind};
 use midly::num::{u24, u28, u7};
 use midly::{MetaMessage, MidiMessage, TrackEvent, TrackEventKind};
+use std::collections::BTreeSet;
 
 /// One event of a track, found by its index and placed by its Tick and Rank.
 struct Slot<'a> {
     tick: u32,
     /// Input site retained while this operation moves or removes the slot (#78).
     source_tick: Option<u32>,
+    source_kind: TrackEventKind<'a>,
     kind: TrackEventKind<'a>,
     /// Where this event falls among the events sharing its Tick — which of
     /// them a synthesiser meets first. Starts spaced by `RANK_SPACING` from an
@@ -82,10 +84,10 @@ const RANK_SPACING: i64 = 1 << 16;
 /// it is. See #24.
 #[derive(Clone, Copy)]
 pub(crate) enum Placement {
-    /// Starts a note. Placed after every event already at its Tick: occurrence
-    /// indices are counted in note-on order, so a note arriving where others of
-    /// its track, channel and pitch already begin has to arrive behind them and
-    /// take the next index rather than one of theirs. See ADR-0002.
+    /// Starts a note. A strike new to a Tick goes after every event there; a
+    /// returning strike preserves its carried Rank and takes the next
+    /// occurrence index if it changes to a pitch already struck there.
+    /// See ADR-0002 and #98.
     Strike,
     /// Ends a note, by either spelling: a note-off, or a note-on at velocity
     /// zero. Placed before every event already at its Tick — a release landing
@@ -203,6 +205,7 @@ impl<'a> Rewrite<'a> {
             slots.push(Slot {
                 tick,
                 source_tick: Some(tick),
+                source_kind: event.kind,
                 kind: event.kind,
                 rank: slots.len() as i64 * RANK_SPACING,
                 alive: true,
@@ -230,6 +233,7 @@ impl<'a> Rewrite<'a> {
         self.slots.push(Slot {
             tick,
             source_tick: None,
+            source_kind: kind,
             kind,
             rank: 0,
             alive: true,
@@ -455,6 +459,19 @@ impl<'a> Rewrite<'a> {
         })
     }
 
+    /// The still-live events read by Rank, with whether an Edit wrote them.
+    pub(crate) fn ranked_events(
+        &self,
+    ) -> impl Iterator<Item = (u32, TrackEventKind<'a>, bool)> + '_ {
+        self.slots.iter().filter(|slot| slot.alive).map(|slot| {
+            (
+                slot.tick,
+                slot.kind,
+                slot.source_tick != Some(slot.tick) || slot.source_kind != slot.kind,
+            )
+        })
+    }
+
     /// Every strike the track still holds, as the cross-track check reads them.
     pub(crate) fn struck_notes(&self) -> impl Iterator<Item = Struck> + '_ {
         self.slots
@@ -505,6 +522,9 @@ impl<'a> Rewrite<'a> {
     /// room for.
     pub(crate) fn place_again(&mut self, index: usize, placement: Placement) {
         let rank = match placement {
+            Placement::Strike if self.slots[index].source_tick == Some(self.slots[index].tick) => {
+                self.strike_at_source(index)
+            }
             Placement::Strike => self.after_everything(index),
             Placement::Release => self.before_everything(index),
             Placement::State(statement) => self.before_the_readers(index, statement),
@@ -519,6 +539,124 @@ impl<'a> Rewrite<'a> {
         };
         self.slots[index].rank = rank;
         self.placed(index);
+    }
+
+    /// A strike still at its source Tick keeps its original Rank when it can.
+    /// A new pitch may give it a new occurrence at an already-held address.
+    fn strike_at_source(&self, index: usize) -> i64 {
+        let slot = &self.slots[index];
+        let original = index as i64 * RANK_SPACING;
+        let channel = striking_channel(&slot.kind).expect("a strike has a channel");
+        let pitch = key(&slot.kind);
+        let carried_address = key(&slot.source_kind) == pitch;
+        let mut after = None;
+        let mut before = None;
+        let mut occupied = BTreeSet::new();
+        for (other_index, other) in self.sharing_indexed(index) {
+            occupied.insert(other.rank);
+            let TrackEventKind::Midi {
+                channel: on,
+                message,
+            } = other.kind
+            else {
+                continue;
+            };
+            if on.as_int() != channel {
+                continue;
+            }
+            let carried_tick = other.source_tick == Some(slot.tick);
+            let direction = if rank::is_strike(&message) && key(&other.kind) == pitch {
+                // Residents keep their occurrence; an arriving address follows
+                // the strikes that already have it.
+                let other_resident = carried_tick && key(&other.source_kind) == pitch;
+                Some(!carried_address || (other_resident && other_index < index))
+            } else if carried_tick && midi_rank_pair(&slot.kind, &other.kind).is_some() {
+                Some(other_index < index)
+            } else {
+                None
+            };
+            match direction {
+                Some(true) => {
+                    after = Some(after.map_or(other.rank, |rank: i64| rank.max(other.rank)))
+                }
+                Some(false) => {
+                    before = Some(before.map_or(other.rank, |rank: i64| rank.min(other.rank)))
+                }
+                None => (),
+            }
+        }
+        let low = after.map_or(i64::MIN, |rank| rank + 1);
+        let high = before.map_or(i64::MAX, |rank| rank - 1);
+        if low <= high {
+            let preferred = original.clamp(low, high);
+            let mut rank = preferred;
+            while rank <= high && occupied.contains(&rank) {
+                rank += 1;
+            }
+            if rank <= high {
+                return rank;
+            }
+            let mut rank = preferred - 1;
+            while rank >= low && occupied.contains(&rank) {
+                rank -= 1;
+            }
+            if rank >= low {
+                return rank;
+            }
+        }
+        // Leave placement valid for the next Edit. Only the completed Edit
+        // Set decides whether the conflicting counterpart remains here.
+        self.after_everything(index)
+    }
+
+    /// A re-placed strike that finishes where it began keeps its carried order with
+    /// surviving causal counterparts. Read original order from slot index,
+    /// even if either event was placed again in the meantime (#98).
+    pub(crate) fn keep_carried_strike_order(
+        &self,
+        track: usize,
+        conflict: &mut impl FnMut(Error) -> Result<()>,
+    ) -> Result<()> {
+        for (index, slot) in self.slots.iter().enumerate() {
+            if !slot.alive || slot.placed.is_none() || slot.source_tick != Some(slot.tick) {
+                continue;
+            }
+            let TrackEventKind::Midi {
+                channel,
+                message: strike @ MidiMessage::NoteOn { key, .. },
+            } = slot.kind
+            else {
+                continue;
+            };
+            if !rank::is_strike(&strike) {
+                continue;
+            }
+            for (other_index, other) in self.sharing_indexed(index) {
+                if other.source_tick != Some(slot.tick)
+                    || (index < other_index) == (slot.rank < other.rank)
+                {
+                    continue;
+                }
+                let Some(pair) = midi_rank_pair(&slot.kind, &other.kind) else {
+                    continue;
+                };
+                let TrackEventKind::Midi {
+                    message: against, ..
+                } = other.kind
+                else {
+                    unreachable!("a causal pair has two MIDI messages");
+                };
+                conflict(Error::CarriedStrikeOrder {
+                    track,
+                    tick: slot.tick,
+                    channel: channel.as_int(),
+                    pitch: key.as_int(),
+                    against,
+                    pair,
+                })?;
+            }
+        }
+        Ok(())
     }
 
     fn placed(&mut self, index: usize) {
@@ -548,12 +686,15 @@ impl<'a> Rewrite<'a> {
     /// the placed slot's own — an argument that cannot disagree with its
     /// sibling and would be a defect if it ever did. See #41.
     fn sharing(&self, placing: usize) -> impl Iterator<Item = &Slot<'a>> + '_ {
+        self.sharing_indexed(placing).map(|(_, slot)| slot)
+    }
+
+    fn sharing_indexed(&self, placing: usize) -> impl Iterator<Item = (usize, &Slot<'a>)> + '_ {
         let tick = self.slots[placing].tick;
         self.slots
             .iter()
             .enumerate()
             .filter(move |(index, slot)| *index != placing && slot.alive && slot.tick == tick)
-            .map(|(_, slot)| slot)
     }
 
     /// Behind every event already at the Tick.
@@ -806,18 +947,16 @@ impl<'a> Rewrite<'a> {
             };
             let pair =
                 rank::ranked_pair((channel.as_int(), &strike), (other_channel.as_int(), &cut));
-            if let Some(
-                pair
-                @ (RankedPairKind::AllSoundOffAndStrike | RankedPairKind::AllNotesOffAndStrike),
-            ) = pair
-            {
+            if matches!(
+                pair,
+                Some(RankedPairKind::AllSoundOffAndStrike | RankedPairKind::AllNotesOffAndStrike)
+            ) {
                 return Err(Error::StrikeAtCut {
                     track,
                     tick: slot.tick,
                     channel: channel.as_int(),
                     pitch: key.as_int(),
                     controller: controller.as_int(),
-                    cut: pair.governing_named(),
                 });
             }
         }
@@ -969,6 +1108,23 @@ fn key(kind: &TrackEventKind) -> Option<u8> {
     }
 }
 
+fn midi_rank_pair(first: &TrackEventKind, second: &TrackEventKind) -> Option<RankedPairKind> {
+    let (
+        TrackEventKind::Midi { channel, message },
+        TrackEventKind::Midi {
+            channel: other_channel,
+            message: other,
+        },
+    ) = (*first, *second)
+    else {
+        return None;
+    };
+    rank::ranked_pair(
+        (channel.as_int(), &message),
+        (other_channel.as_int(), &other),
+    )
+}
+
 /// The preparation dependency for two state statements of the same channel.
 fn prepares(first: &TrackEventKind, second: &TrackEventKind) -> Option<RankedPairKind> {
     let (
@@ -984,12 +1140,7 @@ fn prepares(first: &TrackEventKind, second: &TrackEventKind) -> Option<RankedPai
     if channel != other_channel {
         return None;
     }
-    rank::governs(&message, &other).filter(|pair| {
-        matches!(
-            pair,
-            RankedPairKind::BankSelectBeforeProgram | RankedPairKind::ParameterSelectBeforeData
-        )
-    })
+    rank::governs(&message, &other).filter(|pair| pair.is_preparation())
 }
 
 fn strikes(kind: &TrackEventKind, channel: u8) -> bool {

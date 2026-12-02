@@ -406,6 +406,7 @@ fn replay_refusal(
                     Error::ReleaseBehindItsStrike { .. }
                         | Error::StateBehindItsStrikes { .. }
                         | Error::PreparationBehindItsReader { .. }
+                        | Error::CarriedStrikeOrder { .. }
                         | Error::StatesOutOfOrder { .. }
                         | Error::NoteEventsLost(_)
                 ))
@@ -510,6 +511,12 @@ fn replay_blocker(error: &Error, notes: &[Note]) -> Option<(UnreachableDifferenc
             channel,
             ..
         } => (UnreachableKind::Unranked, *stating, *tick, Some(*channel)),
+        Error::CausalPairUnranked {
+            stating,
+            tick,
+            channel,
+            ..
+        } => (UnreachableKind::Unranked, *stating, *tick, Some(*channel)),
         Error::TemposUnranked { track, tick, .. } => {
             (UnreachableKind::Unranked, *track, *tick, None)
         }
@@ -532,6 +539,12 @@ fn replay_blocker(error: &Error, notes: &[Note]) -> Option<(UnreachableDifferenc
             ..
         }
         | Error::StrikeAtCut {
+            track,
+            tick,
+            channel,
+            ..
+        }
+        | Error::CarriedStrikeOrder {
             track,
             tick,
             channel,

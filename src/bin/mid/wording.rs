@@ -1199,6 +1199,9 @@ pub fn unranked(readings: &Readings, row: &battuta::Unranked) -> String {
     let against = match row.against {
         battuta::Against::Notes => format!("notes of that channel on {against_track}"),
         battuta::Against::Value => format!("a different value for it on {against_track}"),
+        battuta::Against::RankedPair(pair) => {
+            format!("{} on {against_track}", ranked_against(pair))
+        }
         _ => format!("an event on {against_track}"),
     };
     let on = track(row.track, &row.track_names);
@@ -1475,11 +1478,78 @@ pub fn incomplete_take(fact: &battuta::take::Truncated) -> String {
     line
 }
 
+fn ranked_against(pair: battuta::RankedPairKind) -> &'static str {
+    use battuta::RankedPairKind::*;
+    match pair {
+        ProgramBeforeStrike | AllSoundOffAndStrike | AllNotesOffAndStrike | SostenutoAndStrike => {
+            "strikes of that channel"
+        }
+        DamperAfterRelease | SostenutoAndRelease => "releases of that channel",
+        BankSelectBeforeProgram => "a program change",
+        ParameterSelectBeforeData | ControllerResetAndData => "a parameter data message",
+        ControllerResetAndBend => "a bend",
+        ControllerResetAndPressure => "a pressure statement",
+        ControllerResetOrder | ControllerOrder => "another controller statement",
+        DamperAndAllNotesOff | SostenutoAndAllNotesOff => "an all notes off message",
+        _ => "a causal event",
+    }
+}
+
+pub fn error_detail(error: &battuta::Error) -> String {
+    use battuta::Error;
+    match error {
+        Error::StrikeAtCut {
+            track,
+            tick,
+            channel,
+            pitch,
+            controller,
+        } => {
+            let cut = match controller {
+                120 => "all sound off",
+                123 => "all notes off",
+                _ => "cut",
+            };
+            format!(
+                "on track {track}, at tick {tick}, the strike of pitch {pitch} on channel {channel} \
+                 meets CC{controller} ({cut}). The cut can silence the strike or the strike can follow \
+                 the cut; the Edit Set cannot choose an order."
+            )
+        }
+        Error::SourceReplayFailed { side, take, source } => format!(
+            "side {side} ({}) cannot be checked: its Edit Set does not apply to the common Take. \
+             {} An Alternative is checked by replaying the Edit Set that made it on the Take it \
+             was made from, so this is not the Edit Set, or not the common Take, it was made with. \
+             Nothing has been written.",
+            take.display(),
+            error_detail(source),
+        ),
+        _ => error.to_string(),
+    }
+}
+
 pub fn error(error: &battuta::Error) -> String {
     use battuta::derive::PpqTickRefusal;
     use battuta::Error;
 
     match error {
+        Error::CarriedStrikeOrder { track, tick, channel, pitch, against, pair } => {
+            let counterpart = match against {
+                midly::MidiMessage::ProgramChange { program } => format!("program change to {}", program.as_int()),
+                midly::MidiMessage::Controller { controller, value } => format!("CC{} value {}", controller.as_int(), value.as_int()),
+                _ => pair.named().to_string(),
+            };
+            format!(
+                "mid: on track {track}, at tick {tick}, the strike of pitch {pitch} on channel {channel} \
+                 cannot keep its carried Rank against {counterpart}. Nothing has been written."
+            )
+        }
+        Error::CausalPairUnranked { tick, channel, stating, against, pair } => format!(
+            "mid: at tick {tick}, this Edit Set leaves {} across tracks {stating} and {against} on channel {channel}. \
+             The file states no order between them. Nothing has been written.\n\n\
+             If you know what you are doing here, name the site: --allow-unranked t{stating}:c{channel}:s{tick}",
+            pair.named(),
+        ),
         Error::TruncatedTake { path, truncated } => {
             format!(
                 "mid: {} is an {}",
@@ -1510,7 +1580,7 @@ pub fn error(error: &battuta::Error) -> String {
                 rescaling.after_ppq, rescaling.before_ppq, rescaling.factor
             )
         }
-        _ => format!("mid: {error}"),
+        _ => format!("mid: {}", error_detail(error)),
     }
 }
 

@@ -128,14 +128,16 @@ use std::path::PathBuf;
 /// note held too long. `mid` never writes that ordering itself and only ever
 /// carries one in.
 ///
-/// A note an Edit adds, moves or transposes is placed after every event already
-/// at its Tick. So a note landing where another of the same track, channel and
-/// pitch already starts takes the next occurrence index, and the note that was
-/// there keeps the name it had.
+/// A strike added or moved to another Tick goes after the events already there.
+/// A strike that finishes at its original Tick keeps its Rank relative to
+/// the causal events it shared that Tick with. When an Edit changes its pitch
+/// and notes of that pitch already start there, it must also follow their
+/// strikes to preserve their occurrence indices. If both orders cannot hold,
+/// the Edit Set is refused.
 ///
-/// An added or moved strike sharing its Tick, track and channel with All
-/// Sound Off (CC120) or All Notes Off (CC123) is refused. The refusal names both
-/// events because either written order may be intentional.
+/// A strike newly arriving at a Tick shared with All Sound Off (CC120) or
+/// All Notes Off (CC123) on its track and channel is refused. The refusal names
+/// both events because either written order may be intentional.
 ///
 /// A resize moves a note's release and nothing else, and a release is placed
 /// before the events already at its Tick. So a note shortened or lengthened onto
@@ -166,7 +168,9 @@ use std::path::PathBuf;
 ///     re-reading the Take would give each of them the other's length.
 ///   * an Edit leaving a channel-state event on one track and, at its Tick, a
 ///     strike of that channel or a different value for its own address on
-///     another. A Rank runs within a track. Two tracks have none between them
+///     another, or an Edit newly placing a causal pair across tracks, such as
+///     Bank Select on one track and the Program that uses it on another.
+///     A Rank runs within a track. Two tracks have none between them
 ///     and the format does not say which a player merges first, so the file
 ///     would not state what the music is. See below.
 ///

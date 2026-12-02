@@ -5,9 +5,9 @@ use crate::reading::{Candidate, Reading, Timeline};
 use crate::take::Take;
 use crate::track::{ChannelState, Placement, Rewrite, Statement};
 use midly::num::{u24, u4, u7};
-use midly::{MetaMessage, MidiMessage, TrackEventKind};
+use midly::{Format, MetaMessage, MidiMessage, TrackEventKind};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 /// A batch of Edits, applied together. The on-disk form is `edits.json`.
@@ -513,8 +513,11 @@ pub(crate) fn apply_checked(
             }
         }
     }
+    for (number, track) in tracks.iter().enumerate() {
+        track.keep_carried_strike_order(number, conflict)?;
+    }
     let expected = stay_distinct(&tracks, &sounding, conflict)?;
-    stay_rankable(&tracks, allowed, conflict)?;
+    stay_rankable(&tracks, smf.header.format, allowed, conflict)?;
     for (number, track) in tracks.iter().enumerate() {
         track.stay_placed(number, conflict)?;
     }
@@ -782,6 +785,7 @@ impl std::str::FromStr for Site {
 /// carried sites remain the author's (ADR-0003); inspection reports them. See #26.
 fn stay_rankable(
     tracks: &[Rewrite],
+    format: Format,
     allowed: &[Site],
     conflict: &mut impl FnMut(Error) -> Result<()>,
 ) -> Result<()> {
@@ -792,6 +796,36 @@ fn stay_rankable(
             tick,
         })
     };
+
+    let mut causal = BTreeSet::new();
+    if format == Format::Parallel && tracks.len() > 1 {
+        let events = tracks.iter().enumerate().flat_map(|(track, events)| {
+            events
+                .ranked_events()
+                .map(move |(tick, kind, written)| (track, tick, kind, written))
+        });
+        crate::rank::cross_track_pairs(
+            events,
+            |first, second| first || second,
+            |tick, channel, pair, first, second| {
+                // The legacy Program/strike refusal already names these events.
+                if pair != crate::RankedPairKind::ProgramBeforeStrike {
+                    causal.insert((tick, channel, first.0, second.0, pair));
+                }
+            },
+        );
+    }
+    for (tick, channel, stating, against, pair) in causal {
+        if !named(stating, channel, tick) {
+            conflict(Error::CausalPairUnranked {
+                tick,
+                channel,
+                stating,
+                against,
+                pair,
+            })?;
+        }
+    }
 
     // Continuing values are reduced by the same reader as inspection (#42,
     // #78). Strike ordering below is a separate relation (ADR-0008).
@@ -1008,8 +1042,10 @@ fn change_note(track: &mut Rewrite, change: Change, note: &Note) -> Result<()> {
                     delta_ticks,
                     landed,
                 })?;
-                track.set_tick(index, tick);
-                track.place_again(index, placement);
+                if tick != track.tick(index) {
+                    track.set_tick(index, tick);
+                    track.place_again(index, placement);
+                }
             }
         }
 

@@ -1418,25 +1418,21 @@ fn releasing_sostenuto_does_not_state_a_transfer_to_the_damper() {
     }
 }
 
-#[test]
-fn bank_selection_insertion_and_replacement_follow_their_own_rank_rules() {
-    use common::{
-        build_state_tracks, control_change, event_stream, program_change, release, strike,
-    };
-    use serde_json::{json, Value};
+fn bank_edit() -> serde_json::Value {
+    serde_json::json!({"kind": "set_controller", "track": 0, "channel": 0,
+                       "tick": 0, "controller": 0, "value": 8})
+}
 
-    let dir = tempfile::tempdir().unwrap();
+fn bank_rank_cases(
+    dir: &std::path::Path,
+) -> [(&'static str, std::path::PathBuf, std::path::PathBuf); 3] {
+    use common::{build_state_tracks, control_change, program_change, release, strike};
+
     let program = program_change(0, 4);
-    let onset = strike(0, 60);
-    let lift = release(480, 60);
+    let tail = [strike(0, 60), release(480, 60)];
     let previous = control_change(0, 0, 0);
     let chosen = control_change(0, 0, 8);
-    let set_bank = json!({"kind": "set_controller", "track": 0, "channel": 0,
-                          "tick": 0, "controller": 0, "value": 8});
-    let edit = common::edit_set(dir.path(), "set-bank", &set_bank.to_string());
-    let expected_edit = json!({"edits": [set_bank]});
-
-    for (case, source, expected) in [
+    [
         ("insert", vec![program], vec![chosen, program]),
         (
             "replace-before",
@@ -1448,15 +1444,25 @@ fn bank_selection_insertion_and_replacement_follow_their_own_rank_rules() {
             vec![program, previous],
             vec![program, chosen],
         ),
-    ] {
+    ]
+    .map(|(case, source, expected)| {
         let before = build_state_tracks(
-            &dir.path().join(format!("{case}-before.mid")),
-            &[[source.as_slice(), &[onset, lift]].concat()],
+            &dir.join(format!("{case}-before.mid")),
+            &[[source.as_slice(), &tail].concat()],
         );
         let target = build_state_tracks(
-            &dir.path().join(format!("{case}-expected.mid")),
-            &[[expected.as_slice(), &[onset, lift]].concat()],
+            &dir.join(format!("{case}-target.mid")),
+            &[[expected.as_slice(), &tail].concat()],
         );
+        (case, before, target)
+    })
+}
+
+#[test]
+fn apply_inserts_bank_selection_before_program_and_replaces_it_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let edit = common::edit_set(dir.path(), "set-bank", &bank_edit().to_string());
+    for (case, before, target) in bank_rank_cases(dir.path()) {
         let after = dir.path().join(format!("{case}-after.mid"));
         common::mid()
             .arg("apply")
@@ -1465,28 +1471,85 @@ fn bank_selection_insertion_and_replacement_follow_their_own_rank_rules() {
             .arg(&after)
             .assert()
             .success();
-        assert_eq!(event_stream(&after), event_stream(&target), "{case}");
-        let report = diff_json(&before, &after);
+        assert_eq!(
+            common::event_stream(&after),
+            common::event_stream(&target),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn diff_reports_bank_value_changes_when_existing_rank_is_kept() {
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    for (case, before, target) in bank_rank_cases(dir.path()) {
+        let report = diff_json(&before, &target);
         assert_eq!(report["rank_disagreements"], json!([]), "{case}");
         assert_eq!(report["controllers"].as_array().unwrap().len(), 1, "{case}");
+    }
+    let (correct, reversed) = opposed_bank_orders(dir.path());
+    for (source, target) in [(&correct, &reversed), (&reversed, &correct)] {
+        let diff = diff_json(source, target);
+        let sites = diff["rank_disagreements"].as_array().unwrap();
+        assert_eq!(sites.len(), 1, "{diff}");
+        assert_eq!(sites[0]["tick"], 0);
+        assert_eq!(sites[0]["channel"], 0);
+    }
+}
 
+fn opposed_bank_orders(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
+    use common::{build_state_tracks, control_change, program_change, release, strike};
+
+    let bank = control_change(0, 0, 8);
+    let program = program_change(0, 4);
+    let tail = [strike(0, 60), release(480, 60)];
+    let build = |name, pair: [_; 2]| {
+        build_state_tracks(&dir.join(name), &[[pair.as_slice(), &tail].concat()])
+    };
+    (
+        build("bank-first.mid", [bank, program]),
+        build("program-first.mid", [program, bank]),
+    )
+}
+
+#[test]
+fn derive_finds_the_bank_edit_and_refuses_to_reorder_bank_and_program() {
+    use serde_json::{json, Value};
+
+    let dir = tempfile::tempdir().unwrap();
+    let expected = json!({"edits": [bank_edit()]});
+    for (case, before, target) in bank_rank_cases(dir.path()) {
         let derived = dir.path().join(format!("{case}-derived.json"));
         common::mid()
             .arg("derive")
-            .args([&before, &after])
+            .args([&before, &target])
             .arg("-o")
             .arg(&derived)
             .assert()
             .success();
         let result: Value = serde_json::from_slice(&std::fs::read(derived).unwrap()).unwrap();
-        assert_eq!(result, expected_edit, "{case}");
+        assert_eq!(result, expected, "{case}");
     }
-
-    let old = build_state_tracks(
-        &dir.path().join("old.mid"),
-        &[vec![program, chosen, onset, lift]],
-    );
-    assert_rank_swap(&dir.path().join("insert-after.mid"), &old, 0);
+    let (correct, reversed) = opposed_bank_orders(dir.path());
+    let edits = dir.path().join("no-edits.json");
+    for (source, target) in [(&correct, &reversed), (&reversed, &correct)] {
+        let outcome = common::mid()
+            .arg("derive")
+            .args([source, target])
+            .arg("-o")
+            .arg(&edits)
+            .arg("--json")
+            .assert()
+            .failure();
+        let report: Value = serde_json::from_slice(&outcome.get_output().stdout).unwrap();
+        assert_eq!(
+            report["refusal"],
+            json!([{"kind": "event_order", "track": 0, "tick": 0}])
+        );
+        assert!(!edits.exists());
+    }
 }
 
 #[test]
@@ -1585,4 +1648,140 @@ fn adding_or_moving_a_strike_onto_a_cut_refuses_and_names_the_pair() {
                                        "pitch": 64, "start": 120, "duration": 240, "velocity": 64});
         common::apply_state_case(&before, &different_channel.to_string(), &[], true);
     }
+}
+
+#[test]
+fn apply_requires_the_addressed_opt_in_to_write_bank_across_tracks_from_program() {
+    use common::{build_state_tracks, control_change, event_stream, program_change};
+
+    let dir = tempfile::tempdir().unwrap();
+    let program = program_change(0, 4);
+    let bank = control_change(0, 0, 8);
+    let source = build_state_tracks(&dir.path().join("before.mid"), &[vec![], vec![program]]);
+    let expected = build_state_tracks(
+        &dir.path().join("expected.mid"),
+        &[vec![bank], vec![program]],
+    );
+    let edits = common::edit_set(dir.path(), "cross-track-bank", &bank_edit().to_string());
+    let after = dir.path().join("after.mid");
+    let apply = || {
+        let mut command = common::mid();
+        command
+            .arg("apply")
+            .args([&source, &edits])
+            .arg("-o")
+            .arg(&after);
+        command
+    };
+    apply()
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("--allow-unranked t0:c0:s0"));
+    assert!(!after.exists());
+    apply()
+        .args(["--allow-unranked", "t0:c0:s0"])
+        .assert()
+        .success();
+    assert_eq!(event_stream(&after), event_stream(&expected));
+
+    let empty = common::edit_set(dir.path(), "empty", "");
+    let carried = dir.path().join("carried.mid");
+    common::mid()
+        .arg("apply")
+        .args([&expected, &empty])
+        .arg("-o")
+        .arg(&carried)
+        .assert()
+        .success();
+    assert_eq!(event_stream(&carried), event_stream(&expected));
+}
+
+#[test]
+fn inspect_reports_bank_and_program_across_tracks() {
+    use common::{build_state_tracks, control_change, program_change};
+    use serde_json::{json, Value};
+
+    let dir = tempfile::tempdir().unwrap();
+    let take = build_state_tracks(
+        &dir.path().join("unranked-bank.mid"),
+        &[vec![control_change(0, 0, 8)], vec![program_change(0, 4)]],
+    );
+    let listing: Value = serde_json::from_str(&common::inspect_json(&take)).unwrap();
+    assert_eq!(
+        listing["unranked"],
+        json!([{
+            "tick": 0, "channel": 0, "controller": 0, "track": 0, "track_names": [],
+            "against_track": 1, "against_track_names": [], "against": {"ranked_pair": "bank_select_before_program"}, "state": "controller"
+        }])
+    );
+}
+
+#[test]
+fn a_strike_that_finishes_at_its_source_tick_keeps_carried_rank() {
+    use common::{
+        build_state_tracks, control_change, event_stream, program_change, release, strike,
+    };
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let id = "t0:c0:p60:s120:n0";
+    let move_by = |delta_ticks| json!({"kind": "move_note", "id": id, "delta_ticks": delta_ticks});
+    let transpose = json!({"kind": "transpose_note", "id": id, "semitones": 1});
+    for (name, event) in [
+        ("cut", control_change(120, 120, 0)),
+        ("program", program_change(120, 4)),
+    ] {
+        let before = build_state_tracks(
+            &dir.path().join(format!("{name}-before.mid")),
+            &[vec![strike(120, 60), event, release(480, 60)]],
+        );
+        let transposed = build_state_tracks(
+            &dir.path().join(format!("{name}-transposed.mid")),
+            &[vec![strike(120, 61), event, release(480, 61)]],
+        );
+        for (edit, expected) in [
+            (move_by(0).to_string(), &before),
+            (format!("{}, {}", move_by(10), move_by(-10)), &before),
+            (transpose.to_string(), &transposed),
+        ] {
+            let actual = common::apply_state_case(&before, &edit, &[], true);
+            assert_eq!(
+                event_stream(&actual),
+                event_stream(expected),
+                "{name} {edit}"
+            );
+        }
+    }
+}
+
+#[test]
+fn apply_refuses_when_a_transposed_strike_cannot_keep_carried_rank_and_occurrence_order() {
+    use common::{build_state_tracks, program_change, release, strike};
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let before = build_state_tracks(
+        &dir.path().join("conflict.mid"),
+        &[vec![
+            strike(120, 60),
+            program_change(120, 4),
+            strike(120, 61),
+            release(240, 60),
+            release(360, 61),
+        ]],
+    );
+    let edit = json!({"kind": "transpose_note", "id": "t0:c0:p60:s120:n0", "semitones": 1});
+    let edits = common::edit_set(dir.path(), "transpose", &edit.to_string());
+    let after = dir.path().join("never.mid");
+    common::mid()
+        .arg("apply")
+        .args([&before, &edits])
+        .arg("-o")
+        .arg(&after)
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("strike of pitch 61"))
+        .stderr(predicates::str::contains("program change to 4"))
+        .stderr(predicates::str::contains("carried Rank"));
+    assert!(!after.exists());
 }

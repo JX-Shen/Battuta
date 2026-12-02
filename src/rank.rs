@@ -71,23 +71,20 @@ pub enum RankedPairKind {
 
 impl RankedPairKind {
     pub(crate) fn placement_order(self) -> Option<bool> {
-        match self {
-            Self::ProgramBeforeStrike
-            | Self::BankSelectBeforeProgram
-            | Self::ParameterSelectBeforeData => Some(true),
-            Self::DamperAfterRelease => Some(false),
-            Self::AllSoundOffAndStrike
-            | Self::AllNotesOffAndStrike
-            | Self::SostenutoAndStrike
-            | Self::DamperAndAllNotesOff
-            | Self::SostenutoAndAllNotesOff
-            | Self::SostenutoAndRelease
-            | Self::ControllerResetAndData
-            | Self::ControllerResetAndBend
-            | Self::ControllerResetAndPressure
-            | Self::ControllerResetOrder
-            | Self::ControllerOrder => None,
+        if self.is_preparation() || self == Self::ProgramBeforeStrike {
+            Some(true)
+        } else if self == Self::DamperAfterRelease {
+            Some(false)
+        } else {
+            None
         }
+    }
+
+    pub(crate) fn is_preparation(self) -> bool {
+        matches!(
+            self,
+            Self::BankSelectBeforeProgram | Self::ParameterSelectBeforeData
+        )
     }
 
     /// Whether this pair has a placement convention to report.
@@ -722,7 +719,11 @@ pub(crate) fn ranked_pair(
 /// kinds. Use the full message when comparing the resulting states.
 type Participants<T> = BTreeMap<(u8, Part), Vec<(MidiMessage, T)>>;
 
-fn pairs<T>(groups: &Participants<T>, mut found: impl FnMut(u8, RankedPairKind, &T, &T)) {
+fn pairs<T>(
+    groups: &Participants<T>,
+    eligible: impl Fn(&T, &T) -> bool,
+    mut found: impl FnMut(u8, RankedPairKind, &T, &T),
+) {
     use std::ops::Bound::{Excluded, Included};
 
     for (&(channel, part), first) in groups {
@@ -735,12 +736,45 @@ fn pairs<T>(groups: &Participants<T>, mut found: impl FnMut(u8, RankedPairKind, 
             }
             for &(first_message, ref a) in first {
                 for &(second_message, ref b) in second {
+                    if !eligible(a, b) {
+                        continue;
+                    }
                     if let Some(pair) = part.pair(first_message, other, second_message) {
                         found(channel, pair, a, b);
                     }
                 }
             }
         }
+    }
+}
+
+/// Causal pairs the Take writes across tracks. The first participant is the
+/// addressed statement, whichever of the two an Edit wrote.
+pub(crate) fn cross_track_pairs<'a, T: Copy>(
+    events: impl Iterator<Item = (usize, u32, TrackEventKind<'a>, T)>,
+    relevant: impl Fn(T, T) -> bool,
+    mut report: impl FnMut(u32, u8, RankedPairKind, (usize, MidiMessage, T), (usize, MidiMessage, T)),
+) {
+    let mut sites = BTreeMap::new();
+    for (track, tick, kind, fact) in events {
+        let TrackEventKind::Midi { channel, message } = kind else {
+            continue;
+        };
+        if let Some(part) = Part::of(&message) {
+            sites
+                .entry(tick)
+                .or_insert_with(BTreeMap::new)
+                .entry((channel.as_int(), part))
+                .or_insert_with(Vec::new)
+                .push((message, (track, message, fact)));
+        }
+    }
+    for (tick, groups) in sites {
+        pairs(
+            &groups,
+            |first, second| first.0 != second.0 && relevant(first.2, second.2),
+            |channel, pair, &first, &second| report(tick, channel, pair, first, second),
+        );
     }
 }
 
@@ -825,11 +859,15 @@ pub(crate) fn departures(
             .or_insert_with(Vec::new)
             .push((message, (at, current)));
     }
-    pairs(&groups, |_, pair, &(at, event), &(other_at, other)| {
-        if (at < other_at) != pair.placement_order().unwrap_or(true) {
-            departures.insert((pair, event, other));
-        }
-    });
+    pairs(
+        &groups,
+        |_, _| true,
+        |_, pair, &(at, event), &(other_at, other)| {
+            if (at < other_at) != pair.placement_order().unwrap_or(true) {
+                departures.insert((pair, event, other));
+            }
+        },
+    );
     (ranked, departures)
 }
 
@@ -933,6 +971,7 @@ fn claims(take: &Take, notes: &[Note]) -> Result<Claims> {
     for (tick, groups) in sites {
         pairs(
             &groups,
+            |_, _| true,
             |channel, pair, &(track, at, state), &(other_track, other_at, note)| {
                 let claim = claims
                     .entry((tick, channel, pair))
