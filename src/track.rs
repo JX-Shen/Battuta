@@ -184,6 +184,14 @@ impl Statement {
     }
 }
 
+/// Input provenance for deciding whether a cross-track causal pair is new.
+#[derive(Clone, Copy)]
+pub(crate) struct EventOrigin<'a> {
+    pub(crate) tick: Option<u32>,
+    pub(crate) kind: TrackEventKind<'a>,
+    pub(crate) changed: bool,
+}
+
 /// A track opened up so a whole Edit Set can be applied to it.
 pub(crate) struct Rewrite<'a> {
     slots: Vec<Slot<'a>>,
@@ -459,15 +467,19 @@ impl<'a> Rewrite<'a> {
         })
     }
 
-    /// The still-live events read by Rank, with whether an Edit wrote them.
+    /// The still-live events read by Rank, with the input site and message.
     pub(crate) fn ranked_events(
         &self,
-    ) -> impl Iterator<Item = (u32, TrackEventKind<'a>, bool)> + '_ {
+    ) -> impl Iterator<Item = (u32, TrackEventKind<'a>, EventOrigin<'a>)> + '_ {
         self.slots.iter().filter(|slot| slot.alive).map(|slot| {
             (
                 slot.tick,
                 slot.kind,
-                slot.source_tick != Some(slot.tick) || slot.source_kind != slot.kind,
+                EventOrigin {
+                    tick: slot.source_tick,
+                    kind: slot.source_kind,
+                    changed: slot.source_tick != Some(slot.tick) || slot.source_kind != slot.kind,
+                },
             )
         })
     }
@@ -523,7 +535,7 @@ impl<'a> Rewrite<'a> {
     pub(crate) fn place_again(&mut self, index: usize, placement: Placement) {
         let rank = match placement {
             Placement::Strike if self.slots[index].source_tick == Some(self.slots[index].tick) => {
-                self.strike_at_source(index)
+                self.strike_at_source(index, self.writes)
             }
             Placement::Strike => self.after_everything(index),
             Placement::Release => self.before_everything(index),
@@ -543,7 +555,7 @@ impl<'a> Rewrite<'a> {
 
     /// A strike still at its source Tick keeps its original Rank when it can.
     /// A new pitch may give it a new occurrence at an already-held address.
-    fn strike_at_source(&self, index: usize) -> i64 {
+    fn strike_at_source(&self, index: usize, written: usize) -> i64 {
         let slot = &self.slots[index];
         let original = index as i64 * RANK_SPACING;
         let channel = striking_channel(&slot.kind).expect("a strike has a channel");
@@ -569,8 +581,12 @@ impl<'a> Rewrite<'a> {
                 // Residents keep their occurrence; an arriving address follows
                 // the strikes that already have it.
                 let other_resident = carried_tick && key(&other.source_kind) == pitch;
-                Some(!carried_address || (other_resident && other_index < index))
-            } else if carried_tick && midi_rank_pair(&slot.kind, &other.kind).is_some() {
+                Some(if carried_address {
+                    other_resident && other_index < index
+                } else {
+                    other_resident || other.placed.is_none_or(|placed| placed < written)
+                })
+            } else if carried_tick && rank::midi_rank_pair(&slot.kind, &other.kind).is_some() {
                 Some(other_index < index)
             } else {
                 None
@@ -609,6 +625,29 @@ impl<'a> Rewrite<'a> {
         self.after_everything(index)
     }
 
+    /// An earlier Edit may have met an occupied address or a causal counterpart
+    /// that a later Edit moved. Resolve the returning strikes against what the
+    /// complete Edit Set leaves at their Tick.
+    pub(crate) fn restore_carried_strike_ranks(&mut self) {
+        let mut placed: Vec<_> = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter_map(|(index, slot)| {
+                (slot.alive
+                    && slot.source_tick == Some(slot.tick)
+                    && striking_channel(&slot.kind).is_some())
+                .then_some(slot.placed)
+                .flatten()
+                .map(|written| (written, index))
+            })
+            .collect();
+        placed.sort_unstable();
+        for (written, index) in placed {
+            self.slots[index].rank = self.strike_at_source(index, written);
+        }
+    }
+
     /// A re-placed strike that finishes where it began keeps its carried order with
     /// surviving causal counterparts. Read original order from slot index,
     /// even if either event was placed again in the meantime (#98).
@@ -637,7 +676,7 @@ impl<'a> Rewrite<'a> {
                 {
                     continue;
                 }
-                let Some(pair) = midi_rank_pair(&slot.kind, &other.kind) else {
+                let Some(pair) = rank::midi_rank_pair(&slot.kind, &other.kind) else {
                     continue;
                 };
                 let TrackEventKind::Midi {
@@ -1106,23 +1145,6 @@ fn key(kind: &TrackEventKind) -> Option<u8> {
         } => Some(key.as_int()),
         _ => None,
     }
-}
-
-fn midi_rank_pair(first: &TrackEventKind, second: &TrackEventKind) -> Option<RankedPairKind> {
-    let (
-        TrackEventKind::Midi { channel, message },
-        TrackEventKind::Midi {
-            channel: other_channel,
-            message: other,
-        },
-    ) = (*first, *second)
-    else {
-        return None;
-    };
-    rank::ranked_pair(
-        (channel.as_int(), &message),
-        (other_channel.as_int(), &other),
-    )
 }
 
 /// The preparation dependency for two state statements of the same channel.

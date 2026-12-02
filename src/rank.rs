@@ -715,6 +715,26 @@ pub(crate) fn ranked_pair(
     governs(message, other).or_else(|| governs(other, message))
 }
 
+pub(crate) fn midi_rank_pair(
+    first: &TrackEventKind,
+    second: &TrackEventKind,
+) -> Option<RankedPairKind> {
+    let (
+        TrackEventKind::Midi { channel, message },
+        TrackEventKind::Midi {
+            channel: other_channel,
+            message: other,
+        },
+    ) = (*first, *second)
+    else {
+        return None;
+    };
+    ranked_pair(
+        (channel.as_int(), &message),
+        (other_channel.as_int(), &other),
+    )
+}
+
 /// Group by address first, so large same-Tick chords only compare candidate
 /// kinds. Use the full message when comparing the resulting states.
 type Participants<T> = BTreeMap<(u8, Part), Vec<(MidiMessage, T)>>;

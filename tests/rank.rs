@@ -1785,3 +1785,69 @@ fn apply_refuses_when_a_transposed_strike_cannot_keep_carried_rank_and_occurrenc
         .stderr(predicates::str::contains("carried Rank"));
     assert!(!after.exists());
 }
+
+#[test]
+fn apply_changes_bank_value_in_an_inherited_cross_track_relation() {
+    use common::{build_state_tracks, control_change, event_stream, program_change};
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let program = program_change(0, 4);
+    let before = build_state_tracks(
+        &dir.path().join("before.mid"),
+        &[vec![program], vec![control_change(0, 0, 8)]],
+    );
+    let target = build_state_tracks(
+        &dir.path().join("target.mid"),
+        &[vec![program], vec![control_change(0, 0, 9)]],
+    );
+    let edit = json!({"kind": "set_controller", "track": 1, "channel": 0, "tick": 0, "controller": 0, "value": 9});
+    let after = common::apply_state_case(&before, &edit.to_string(), &[], true);
+    assert_eq!(event_stream(&after), event_stream(&target));
+}
+
+#[test]
+fn apply_resolves_carried_strikes_after_a_later_edit_vacates_the_pitch() {
+    use common::{build_state_tracks, control_change, event_stream, release, strike};
+    use midly::{Format, Smf};
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name, events| {
+        let path = build_state_tracks(&dir.path().join(name), &[events]);
+        let bytes = std::fs::read(&path).unwrap();
+        let mut smf = Smf::parse(&bytes).unwrap();
+        smf.header.format = Format::SingleTrack;
+        smf.save(&path).unwrap();
+        path
+    };
+    let cut = control_change(0, 120, 0);
+    let before = write(
+        "before.mid",
+        vec![
+            strike(0, 60),
+            cut,
+            strike(0, 61),
+            release(60, 60),
+            release(60, 61),
+        ],
+    );
+    let target = write(
+        "target.mid",
+        vec![
+            strike(0, 61),
+            cut,
+            strike(0, 62),
+            release(60, 62),
+            release(60, 61),
+        ],
+    );
+    let transpose = |id| json!({"kind": "transpose_note", "id": id, "semitones": 1});
+    let edits = format!(
+        "{}, {}",
+        transpose("t0:c0:p60:s0:n0"),
+        transpose("t0:c0:p61:s0:n0")
+    );
+    let after = common::apply_state_case(&before, &edits, &[], true);
+    assert_eq!(event_stream(&after), event_stream(&target));
+}

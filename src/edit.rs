@@ -513,7 +513,8 @@ pub(crate) fn apply_checked(
             }
         }
     }
-    for (number, track) in tracks.iter().enumerate() {
+    for (number, track) in tracks.iter_mut().enumerate() {
+        track.restore_carried_strike_ranks();
         track.keep_carried_strike_order(number, conflict)?;
     }
     let expected = stay_distinct(&tracks, &sounding, conflict)?;
@@ -806,10 +807,25 @@ fn stay_rankable(
         });
         crate::rank::cross_track_pairs(
             events,
-            |first, second| first || second,
+            |first, second| first.changed || second.changed,
             |tick, channel, pair, first, second| {
-                // The legacy Program/strike refusal already names these events.
-                if pair != crate::RankedPairKind::ProgramBeforeStrike {
+                use crate::RankedPairKind;
+                let (from, against) = (first.2, second.2);
+                let carried = from.tick == Some(tick)
+                    && against.tick == Some(tick)
+                    && crate::rank::midi_rank_pair(&from.kind, &against.kind) == Some(pair);
+                // Program/strike already has a refusal below. For a reset
+                // against a Controller value, that check reads the final
+                // batch and addresses the affected Controller's site (#79).
+                let controller_against_reset = matches!(
+                    (pair, second.1),
+                    (RankedPairKind::ControllerResetOrder, MidiMessage::Controller { controller, .. })
+                        if controller.as_int() < FIRST_CHANNEL_MODE
+                );
+                if !carried
+                    && pair != RankedPairKind::ProgramBeforeStrike
+                    && !controller_against_reset
+                {
                     causal.insert((tick, channel, first.0, second.0, pair));
                 }
             },
