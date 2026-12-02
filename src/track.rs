@@ -33,6 +33,7 @@
 //! in an Edit Set is resolved before the first Edit lands.
 
 use crate::error::{Error, Result};
+use crate::rank::{self, RankedPairKind};
 use midly::num::{u24, u28, u7};
 use midly::{MetaMessage, MidiMessage, TrackEvent, TrackEventKind};
 
@@ -59,6 +60,8 @@ struct Slot<'a> {
     /// has touched: ADR-0003 keeps those exactly where they were, and
     /// `stay_placed` asserts nothing about them. See #27.
     written: Option<usize>,
+    /// The write that placed or moved this event. A value can change in place.
+    placed: Option<usize>,
 }
 
 /// The distance between two originals' Ranks. Spacing them, rather than
@@ -91,8 +94,8 @@ pub(crate) enum Placement {
     Release,
     /// States what a channel is on or holds: a program change or a control
     /// change. ADR-0008 is the principle it is placed by — state before the
-    /// strikes it governs — and `before_the_strikes` is the rule #20 settled
-    /// from it, in the three clauses `mid apply --help` states.
+    /// strikes or other readers it governs — and `before_the_readers` is the
+    /// rule #20 and #98 settled from it.
     State(Statement),
     /// A new tempo statement goes immediately before the first strike of any
     /// channel, or at the end of its Tick if there is no strike (#84).
@@ -204,6 +207,7 @@ impl<'a> Rewrite<'a> {
                 rank: slots.len() as i64 * RANK_SPACING,
                 alive: true,
                 written: None,
+                placed: None,
             });
         }
         let arrived = slots.len();
@@ -230,6 +234,7 @@ impl<'a> Rewrite<'a> {
             rank: 0,
             alive: true,
             written: None,
+            placed: None,
         });
         let index = self.slots.len() - 1;
         self.place_again(index, placement);
@@ -478,7 +483,7 @@ impl<'a> Rewrite<'a> {
 
     pub(crate) fn set_tick(&mut self, index: usize, tick: u32) {
         self.slots[index].tick = tick;
-        self.wrote(index);
+        self.placed(index);
     }
 
     /// Give a slot the Rank its `Placement` calls for, against the track as it
@@ -502,7 +507,7 @@ impl<'a> Rewrite<'a> {
         let rank = match placement {
             Placement::Strike => self.after_everything(index),
             Placement::Release => self.before_everything(index),
-            Placement::State(statement) => self.before_the_strikes(index, statement),
+            Placement::State(statement) => self.before_the_readers(index, statement),
             Placement::Tempo => {
                 let strike = self
                     .sharing(index)
@@ -513,6 +518,11 @@ impl<'a> Rewrite<'a> {
             }
         };
         self.slots[index].rank = rank;
+        self.placed(index);
+    }
+
+    fn placed(&mut self, index: usize) {
+        self.slots[index].placed = Some(self.writes);
         self.wrote(index);
     }
 
@@ -568,7 +578,7 @@ impl<'a> Rewrite<'a> {
     /// these are the three clauses #20 settled from it. Each is load bearing,
     /// and `mid apply --help` states all three so that an agent can predict a
     /// placement rather than discover it.
-    fn before_the_strikes(&self, placing: usize, statement: Statement) -> i64 {
+    fn before_the_readers(&self, placing: usize, statement: Statement) -> i64 {
         // 1. After every other statement of its own address that remains here.
         //    Without this, a statement moved onto a Tick that already states its
         //    address can land behind the one it was meant to replace, and the
@@ -578,20 +588,18 @@ impl<'a> Rewrite<'a> {
             .filter(|slot| statement.is_stated_by(&slot.kind))
             .map(|slot| slot.rank)
             .max();
-        // 2. Then immediately before the first strike of its own channel that
-        //    follows that position — the notes this state was set for. Searching
-        //    forward from clause 1 is what keeps the two from contradicting each
-        //    other: clause 1 fixes a position, clause 2 searches on from it.
-        let strike = self
+        // 2. Find the first reader or strike after the same-address statement.
+        let reader = self
             .sharing(placing)
-            .filter(|slot| statement.governs(&slot.kind))
+            .filter(|slot| {
+                statement.governs(&slot.kind)
+                    || prepares(&self.slots[placing].kind, &slot.kind).is_some()
+            })
             .map(|slot| slot.rank)
             .filter(|rank| after.is_none_or(|already| *rank > already))
             .min();
-        // 3. Or, where no strike follows it, at the end of the Tick. Without
-        //    this the placement is undefined wherever a Tick strikes nothing on
-        //    the channel.
-        self.before_strike_or_at_end(placing, strike)
+        // 3. Where neither follows, place at the end of the Tick.
+        self.before_strike_or_at_end(placing, reader)
     }
 
     fn before_strike_or_at_end(&self, placing: usize, strike: Option<i64>) -> i64 {
@@ -642,7 +650,7 @@ impl<'a> Rewrite<'a> {
         conflict: &mut impl FnMut(Error) -> Result<()>,
     ) -> Result<()> {
         for (index, slot) in self.slots.iter().enumerate() {
-            let Some(written) = slot.written.filter(|_| slot.alive) else {
+            let Some(placed) = slot.placed.filter(|_| slot.alive) else {
                 continue;
             };
             if released(&slot.kind).is_some() {
@@ -650,19 +658,17 @@ impl<'a> Rewrite<'a> {
                     .or_else(&mut *conflict)?;
             }
             if let Some(statement) = stated_by(&slot.kind) {
-                self.state_precedes_the_strikes_it_governs(track, index, slot, statement)
+                self.state_precedes_its_readers(track, index, slot, statement)
                     .or_else(&mut *conflict)?;
                 self.states_keep_the_order_they_were_written_in(
-                    track, index, slot, statement, written,
+                    track, index, slot, statement, placed,
                 )
                 .or_else(&mut *conflict)?;
             }
-            // A strike is asserted nothing about. It is placed behind everything
-            // at its Tick, and both of the other rules place things in front of
-            // what is there — so a release or a statement landing later is meant
-            // to end up in front of it. "Behind everything" is true when it is
-            // placed and need not be true afterwards, which makes it no property
-            // of the finished track.
+            if slot.source_tick != Some(slot.tick) {
+                self.strike_does_not_meet_a_cut(track, index, slot)
+                    .or_else(&mut *conflict)?;
+            }
         }
         Ok(())
     }
@@ -694,14 +700,13 @@ impl<'a> Rewrite<'a> {
         Ok(())
     }
 
-    /// A channel-state event this Edit Set wrote is in front of the strikes of
-    /// its channel that it governs at its Tick — ADR-0008, as a property.
+    /// A state this Edit Set placed precedes the events it governs at its Tick.
     ///
     /// It governs the strikes from the statement of its own address in front of
     /// it onwards. The strikes before *that* one belong to it, not to this: a
     /// Tick may state an address twice, and the first of them is what the
     /// strikes between them sound under.
-    fn state_precedes_the_strikes_it_governs(
+    fn state_precedes_its_readers(
         &self,
         track: usize,
         index: usize,
@@ -713,11 +718,18 @@ impl<'a> Rewrite<'a> {
             .filter(|other| other.rank < slot.rank && statement.is_stated_by(&other.kind))
             .map(|other| other.rank)
             .max();
-        for behind in self.sharing(index) {
-            if behind.rank < slot.rank
-                && statement.governs(&behind.kind)
-                && governs_from.is_none_or(|from| behind.rank > from)
-            {
+        for behind in self.sharing(index).filter(|behind| {
+            behind.rank < slot.rank && governs_from.is_none_or(|from| behind.rank > from)
+        }) {
+            if let Some(pair) = prepares(&slot.kind, &behind.kind) {
+                return Err(Error::PreparationBehindItsReader {
+                    track,
+                    tick: slot.tick,
+                    channel: statement.channel,
+                    pair,
+                });
+            }
+            if statement.governs(&behind.kind) {
                 return Err(Error::StateBehindItsStrikes {
                     track,
                     tick: slot.tick,
@@ -732,9 +744,8 @@ impl<'a> Rewrite<'a> {
     /// Two channel-state events this Edit Set wrote at one position are in the
     /// order the Edit Set gave them.
     ///
-    /// One position, not one Tick: a strike between two of them is what decides
-    /// their order instead, and either side of it they are answering to
-    /// different notes.
+    /// A strike can separate two placement positions. A preparation's own
+    /// reader can also separate it from states placed later in the Tick.
     fn states_keep_the_order_they_were_written_in(
         &self,
         track: usize,
@@ -747,7 +758,7 @@ impl<'a> Rewrite<'a> {
             if other == index || !later.alive || later.tick != slot.tick {
                 continue;
             }
-            let Some(order) = later.written else { continue };
+            let Some(order) = later.placed else { continue };
             let Some(other_statement) = stated_by(&later.kind) else {
                 continue;
             };
@@ -755,7 +766,8 @@ impl<'a> Rewrite<'a> {
                 continue;
             }
             if later.rank > slot.rank
-                || self.strikes_between(index, statement.channel, later.rank, slot.rank)
+                || prepares(&later.kind, &slot.kind).is_some()
+                || self.has_reader_between(index, statement.channel, later, slot.rank)
             {
                 continue;
             }
@@ -770,10 +782,60 @@ impl<'a> Rewrite<'a> {
         Ok(())
     }
 
-    /// Whether a strike of this channel falls between two Ranks at a Tick.
-    fn strikes_between(&self, placing: usize, channel: u8, low: i64, high: i64) -> bool {
-        self.sharing(placing)
-            .any(|slot| slot.rank > low && slot.rank < high && strikes(&slot.kind, channel))
+    /// A newly placed strike may not choose an order against a cut. #98.
+    fn strike_does_not_meet_a_cut(
+        &self,
+        track: usize,
+        index: usize,
+        slot: &Slot<'a>,
+    ) -> Result<()> {
+        let TrackEventKind::Midi {
+            channel,
+            message: strike @ MidiMessage::NoteOn { key, .. },
+        } = slot.kind
+        else {
+            return Ok(());
+        };
+        for other in self.sharing(index) {
+            let TrackEventKind::Midi {
+                channel: other_channel,
+                message: cut @ MidiMessage::Controller { controller, .. },
+            } = other.kind
+            else {
+                continue;
+            };
+            let pair =
+                rank::ranked_pair((channel.as_int(), &strike), (other_channel.as_int(), &cut));
+            if let Some(
+                pair
+                @ (RankedPairKind::AllSoundOffAndStrike | RankedPairKind::AllNotesOffAndStrike),
+            ) = pair
+            {
+                return Err(Error::StrikeAtCut {
+                    track,
+                    tick: slot.tick,
+                    channel: channel.as_int(),
+                    pitch: key.as_int(),
+                    controller: controller.as_int(),
+                    cut: pair.governing_named(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn has_reader_between(
+        &self,
+        placing: usize,
+        channel: u8,
+        placed: &Slot<'a>,
+        high: i64,
+    ) -> bool {
+        self.sharing(placing).any(|slot| {
+            placed.rank < slot.rank
+                && slot.rank < high
+                && (strikes(&slot.kind, channel) || prepares(&placed.kind, &slot.kind).is_some())
+        })
     }
 
     /// The track as an event list again, in Tick order, with delta times.
@@ -905,6 +967,29 @@ fn key(kind: &TrackEventKind) -> Option<u8> {
         } => Some(key.as_int()),
         _ => None,
     }
+}
+
+/// The preparation dependency for two state statements of the same channel.
+fn prepares(first: &TrackEventKind, second: &TrackEventKind) -> Option<RankedPairKind> {
+    let (
+        TrackEventKind::Midi { channel, message },
+        TrackEventKind::Midi {
+            channel: other_channel,
+            message: other,
+        },
+    ) = (*first, *second)
+    else {
+        return None;
+    };
+    if channel != other_channel {
+        return None;
+    }
+    rank::governs(&message, &other).filter(|pair| {
+        matches!(
+            pair,
+            RankedPairKind::BankSelectBeforeProgram | RankedPairKind::ParameterSelectBeforeData
+        )
+    })
 }
 
 fn strikes(kind: &TrackEventKind, channel: u8) -> bool {

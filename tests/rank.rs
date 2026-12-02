@@ -1417,3 +1417,172 @@ fn releasing_sostenuto_does_not_state_a_transfer_to_the_damper() {
         assert_eq!(result, json!({"edits": []}));
     }
 }
+
+#[test]
+fn bank_selection_insertion_and_replacement_follow_their_own_rank_rules() {
+    use common::{
+        build_state_tracks, control_change, event_stream, program_change, release, strike,
+    };
+    use serde_json::{json, Value};
+
+    let dir = tempfile::tempdir().unwrap();
+    let program = program_change(0, 4);
+    let onset = strike(0, 60);
+    let lift = release(480, 60);
+    let previous = control_change(0, 0, 0);
+    let chosen = control_change(0, 0, 8);
+    let set_bank = json!({"kind": "set_controller", "track": 0, "channel": 0,
+                          "tick": 0, "controller": 0, "value": 8});
+    let edit = common::edit_set(dir.path(), "set-bank", &set_bank.to_string());
+    let expected_edit = json!({"edits": [set_bank]});
+
+    for (case, source, expected) in [
+        ("insert", vec![program], vec![chosen, program]),
+        (
+            "replace-before",
+            vec![previous, program],
+            vec![chosen, program],
+        ),
+        (
+            "replace-after",
+            vec![program, previous],
+            vec![program, chosen],
+        ),
+    ] {
+        let before = build_state_tracks(
+            &dir.path().join(format!("{case}-before.mid")),
+            &[[source.as_slice(), &[onset, lift]].concat()],
+        );
+        let target = build_state_tracks(
+            &dir.path().join(format!("{case}-expected.mid")),
+            &[[expected.as_slice(), &[onset, lift]].concat()],
+        );
+        let after = dir.path().join(format!("{case}-after.mid"));
+        common::mid()
+            .arg("apply")
+            .args([&before, &edit])
+            .arg("-o")
+            .arg(&after)
+            .assert()
+            .success();
+        assert_eq!(event_stream(&after), event_stream(&target), "{case}");
+        let report = diff_json(&before, &after);
+        assert_eq!(report["rank_disagreements"], json!([]), "{case}");
+        assert_eq!(report["controllers"].as_array().unwrap().len(), 1, "{case}");
+
+        let derived = dir.path().join(format!("{case}-derived.json"));
+        common::mid()
+            .arg("derive")
+            .args([&before, &after])
+            .arg("-o")
+            .arg(&derived)
+            .assert()
+            .success();
+        let result: Value = serde_json::from_slice(&std::fs::read(derived).unwrap()).unwrap();
+        assert_eq!(result, expected_edit, "{case}");
+    }
+
+    let old = build_state_tracks(
+        &dir.path().join("old.mid"),
+        &[vec![program, chosen, onset, lift]],
+    );
+    assert_rank_swap(&dir.path().join("insert-after.mid"), &old, 0);
+}
+
+#[test]
+fn a_new_parameter_selection_is_placed_before_data_entry_on_its_channel() {
+    use common::{build_state_tracks, control_change, event_stream, release, strike};
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = control_change(0, 6, 12);
+    let select = control_change(0, 101, 0);
+    let onset = strike(0, 60);
+    let lift = release(480, 60);
+    let before = build_state_tracks(&dir.path().join("before.mid"), &[vec![data, onset, lift]]);
+    let target = build_state_tracks(
+        &dir.path().join("target.mid"),
+        &[vec![select, data, onset, lift]],
+    );
+    let edit = json!({"kind": "set_controller", "track": 0, "channel": 0,
+                      "tick": 0, "controller": 101, "value": 0});
+    let after = common::apply_state_case(&before, &edit.to_string(), &[], true);
+    assert_eq!(event_stream(&after), event_stream(&target));
+}
+
+#[test]
+fn a_preparation_still_goes_before_its_reader_when_it_was_written_later_in_the_edit_set() {
+    use common::{
+        build_state_tracks, control_change, event_stream, program_change, release, strike,
+    };
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let onset = strike(0, 60);
+    let lift = release(480, 60);
+    let before = build_state_tracks(&dir.path().join("before.mid"), &[vec![onset, lift]]);
+    let target = build_state_tracks(
+        &dir.path().join("target.mid"),
+        &[vec![
+            control_change(0, 32, 8),
+            program_change(0, 4),
+            control_change(0, 11, 50),
+            onset,
+            lift,
+        ]],
+    );
+    let program = json!({"kind": "set_program", "track": 0, "channel": 0, "tick": 0, "program": 4});
+    let bank = json!({"kind": "set_controller", "track": 0, "channel": 0,
+                     "tick": 0, "controller": 32, "value": 8});
+    let expression = json!({"kind": "set_controller", "track": 0, "channel": 0,
+                           "tick": 0, "controller": 11, "value": 50});
+    let after = common::apply_state_case(
+        &before,
+        &format!("{program}, {expression}, {bank}"),
+        &[],
+        true,
+    );
+    assert_eq!(event_stream(&after), event_stream(&target));
+}
+
+#[test]
+fn adding_or_moving_a_strike_onto_a_cut_refuses_and_names_the_pair() {
+    use common::{build_state_tracks, control_change, release, strike};
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    for (number, name) in [(120, "all sound off"), (123, "all notes off")] {
+        let before = build_state_tracks(
+            &dir.path().join("before.mid"),
+            &[vec![
+                control_change(120, number, 0),
+                strike(240, 60),
+                release(480, 60),
+            ]],
+        );
+        for edit in [
+            json!({"kind": "add_note", "track": 0, "channel": 0, "pitch": 64,
+                   "start": 120, "duration": 240, "velocity": 64}),
+            json!({"kind": "move_note", "id": "t0:c0:p60:s240:n0", "delta_ticks": -120}),
+        ] {
+            let edits = common::edit_set(dir.path(), "cut-edit", &edit.to_string());
+            let output = dir.path().join("never.mid");
+            common::mid()
+                .arg("apply")
+                .args([&before, &edits])
+                .arg("-o")
+                .arg(&output)
+                .assert()
+                .failure()
+                .stderr(predicates::str::contains(format!("CC{number}")))
+                .stderr(predicates::str::contains(name))
+                .stderr(predicates::str::contains("strike"))
+                .stderr(predicates::str::contains("tick 120"))
+                .stderr(predicates::str::contains("channel 0"));
+            assert!(!output.exists());
+        }
+        let different_channel = json!({"kind": "add_note", "track": 0, "channel": 1,
+                                       "pitch": 64, "start": 120, "duration": 240, "velocity": 64});
+        common::apply_state_case(&before, &different_channel.to_string(), &[], true);
+    }
+}

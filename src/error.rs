@@ -378,6 +378,31 @@ pub enum Error {
     },
 
     #[error(
+        "on track {track}, at tick {tick}, this Edit Set placed a preparation behind its reader \
+         on channel {channel} ({pair:?}). That is a fault in battuta; nothing has been written."
+    )]
+    PreparationBehindItsReader {
+        track: usize,
+        tick: u32,
+        channel: u8,
+        pair: crate::rank::RankedPairKind,
+    },
+
+    #[error(
+        "on track {track}, at tick {tick}, the strike of pitch {pitch} on channel {channel} \
+         meets CC{controller} ({cut}). The cut can silence the strike or the strike can follow \
+         the cut; the Edit Set cannot choose an order."
+    )]
+    StrikeAtCut {
+        track: usize,
+        tick: u32,
+        channel: u8,
+        pitch: u8,
+        controller: u8,
+        cut: &'static str,
+    },
+
+    #[error(
         "on track {track}, at tick {tick}, this Edit Set placed a {first} and then a {second} on \
          channel {channel} at one position, and they came out in the other order. The Edit Set \
          asked for the second one last, so the second one is what the channel should hold there, \

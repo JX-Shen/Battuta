@@ -1196,7 +1196,11 @@ fn state_controller(tracks: &mut [Rewrite], new: NewController) -> Result<()> {
             // at all.
             let replaced = track.set_controller(held, value);
             debug_assert!(replaced.is_some(), "controller_at found a control change");
-            track.place_again(held, placement);
+            // Setting an existing preparation changes its value at the Rank
+            // the Take states. Only a new or moved statement is placed (#98).
+            if !crate::rank::prepares_controller(controller) {
+                track.place_again(held, placement);
+            }
         }
         None => {
             track.push(

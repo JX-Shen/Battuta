@@ -744,6 +744,14 @@ fn pairs<T>(groups: &Participants<T>, mut found: impl FnMut(u8, RankedPairKind, 
     }
 }
 
+/// Whether the Controller prepares a subsequent Program or parameter operation.
+pub(crate) fn prepares_controller(controller: u8) -> bool {
+    matches!(
+        Part::controller(controller),
+        Some(Part::BankSelect(_) | Part::ParameterSelect(_))
+    )
+}
+
 /// An event's occurrence at one track, Tick and address.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct RankedEvent {

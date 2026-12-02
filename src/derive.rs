@@ -405,6 +405,7 @@ fn replay_refusal(
                     error,
                     Error::ReleaseBehindItsStrike { .. }
                         | Error::StateBehindItsStrikes { .. }
+                        | Error::PreparationBehindItsReader { .. }
                         | Error::StatesOutOfOrder { .. }
                         | Error::NoteEventsLost(_)
                 ))
@@ -519,6 +520,18 @@ fn replay_blocker(error: &Error, notes: &[Note]) -> Option<(UnreachableDifferenc
             ..
         }
         | Error::StateBehindItsStrikes {
+            track,
+            tick,
+            channel,
+            ..
+        }
+        | Error::PreparationBehindItsReader {
+            track,
+            tick,
+            channel,
+            ..
+        }
+        | Error::StrikeAtCut {
             track,
             tick,
             channel,

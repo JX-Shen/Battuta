@@ -98,8 +98,14 @@ use std::path::PathBuf;
 ///
 ///   1. after every other statement of its own address that remains at T,
 ///   2. then immediately before the first strike (a note-on with velocity above
-///      zero) of its own channel, in that track, that follows that position,
-///   3. or, where no such strike follows it, at the end of T.
+///      zero), or the first event that reads the new state, on its own channel
+///      and track, that follows that position,
+///   3. or, where neither follows it, at the end of T.
+///
+/// A newly placed Bank Select precedes the Program that reads it. A newly
+/// placed RPN or NRPN selection precedes its Data Entry, Increment or Decrement.
+/// Setting the value of a Bank Select or parameter selection already at the
+/// address keeps that statement's existing Rank.
 ///
 /// Several placed at one such position by one Edit Set keep the order the Edit
 /// Set gave them. So the notes struck at T sound under the state the Take now
@@ -126,6 +132,10 @@ use std::path::PathBuf;
 /// at its Tick. So a note landing where another of the same track, channel and
 /// pitch already starts takes the next occurrence index, and the note that was
 /// there keeps the name it had.
+///
+/// An added or moved strike sharing its Tick, track and channel with All
+/// Sound Off (CC120) or All Notes Off (CC123) is refused. The refusal names both
+/// events because either written order may be intentional.
 ///
 /// A resize moves a note's release and nothing else, and a release is placed
 /// before the events already at its Tick. So a note shortened or lengthened onto
