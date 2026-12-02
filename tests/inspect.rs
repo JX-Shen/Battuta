@@ -755,3 +755,104 @@ fn whole_take_discloses_a_reset_at_maximum_tick() {
         serde_json::json!({"kind":"determinate","value":80})
     );
 }
+
+#[test]
+fn the_last_tick_has_its_own_bar() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("last-bar.mid");
+    let mut events = vec![midly::TrackEvent {
+        delta: 0.into(),
+        kind: midly::TrackEventKind::Meta(midly::MetaMessage::TimeSignature(1, 2, 24, 8)),
+    }];
+    events.extend(last_tick_track(
+        u32::MAX,
+        &[
+            midly::TrackEventKind::Midi {
+                channel: 0.into(),
+                message: midly::MidiMessage::NoteOn {
+                    key: 60.into(),
+                    vel: 64.into(),
+                },
+            },
+            midly::TrackEventKind::Midi {
+                channel: 0.into(),
+                message: midly::MidiMessage::NoteOff {
+                    key: 60.into(),
+                    vel: 0.into(),
+                },
+            },
+        ],
+    ));
+    midly::Smf {
+        header: midly::Header::new(
+            midly::Format::SingleTrack,
+            midly::Timing::Metrical(1.into()),
+        ),
+        tracks: vec![events],
+    }
+    .save(&path)
+    .unwrap();
+
+    let json: serde_json::Value = serde_json::from_str(&common::inspect_json(&path)).unwrap();
+    assert_eq!(json["notes"][0]["start"], 4294967295u32);
+    let human = common::human_output(&["inspect", path.to_str().unwrap()]);
+    assert!(human.contains("bar 4294967296 beat 1"), "{human}");
+}
+
+fn last_tick_track(
+    tick: u32,
+    kinds: &[midly::TrackEventKind<'static>],
+) -> Vec<midly::TrackEvent<'static>> {
+    // Absolute Ticks this large need several legal SMF deltas.
+    let max_delta = 0x0fff_ffff;
+    let mut events = vec![
+        midly::TrackEvent {
+            delta: max_delta.into(),
+            kind: midly::TrackEventKind::Meta(midly::MetaMessage::Text(b"")),
+        };
+        (tick / max_delta) as usize
+    ];
+    let mut delta = tick % max_delta;
+    for &kind in kinds
+        .iter()
+        .chain(&[midly::TrackEventKind::Meta(midly::MetaMessage::EndOfTrack)])
+    {
+        events.push(midly::TrackEvent {
+            delta: delta.into(),
+            kind,
+        });
+        delta = 0;
+    }
+    events
+}
+
+#[test]
+fn the_order_scan_reaches_the_last_tick() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("last-order.mid");
+    for tick in [4294967294u32, 4294967295] {
+        midly::Smf {
+            header: midly::Header::new(
+                midly::Format::Parallel,
+                midly::Timing::Metrical(480.into()),
+            ),
+            tracks: [60, 80]
+                .map(|value| last_tick_track(tick, &[common::control_change(0, 11, value).1]))
+                .to_vec(),
+        }
+        .save(&path)
+        .unwrap();
+
+        let json: serde_json::Value = serde_json::from_str(&common::inspect_json(&path)).unwrap();
+        let sites = json["unranked"].as_array().unwrap();
+        assert_eq!(sites.len(), 2, "order sites at {tick}: {sites:?}");
+        assert!(sites
+            .iter()
+            .all(|site| site["tick"] == tick && site["controller"] == 11));
+        let human = common::human_output(&["inspect", path.to_str().unwrap()]);
+        assert!(
+            human.contains(&format!("tick {tick}")) && human.contains("CC11"),
+            "{human}"
+        );
+    }
+}

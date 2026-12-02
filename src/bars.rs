@@ -187,7 +187,7 @@ impl Take {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Position {
     /// 1-indexed, the same counting as `--bars`.
-    pub bar: u32,
+    pub bar: u64,
 
     /// 1-indexed within the Bar. A Bar has as many Beats as the time
     /// signature's numerator says notes: three in 3/4, six in 6/8. That is the
@@ -222,7 +222,7 @@ impl BarLines {
         // Both divisors are non-zero by construction in `Take::bar_lines`.
         let into_bar = tick % self.bar_ticks;
         Position {
-            bar: tick / self.bar_ticks + 1,
+            bar: u64::from(tick / self.bar_ticks) + 1,
             beat: into_bar / self.beat_ticks + 1,
             ticks_into_beat: into_bar % self.beat_ticks,
         }
