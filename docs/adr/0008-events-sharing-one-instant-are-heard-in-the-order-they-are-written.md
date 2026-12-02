@@ -126,3 +126,54 @@ an order the file states is not the same as rewriting it, and ADR-0003's
 guarantee ("same events in the same order") is intact: a round-trip through
 `apply` produces the same events in the same order, whether or not `diff` has
 compared those events' Ranks against another Take's.
+
+## Amended: what makes a pair causal, and where a new event goes
+
+Until this amendment the list of ranked pairs was written down pair by pair:
+a Program and the strikes at its Tick, a damper and the releases at its Tick.
+Three more were then found by rendering — an All Sound Off and a strike, a
+Bank Select and a Program, a parameter selection and the Data Entry it
+directs — each heard differently in its two written orders while `diff`
+reported nothing and `derive` returned an empty Edit Set. A list extended by
+counter-example is the table this record already refused, arriving one row
+at a time. So the list is replaced by the criterion it was an instance of.
+
+**Two events at one Tick, on one track and one channel, are a causal pair
+when one of them changes something the other reads at its own instant.** A
+strike reads which instrument the channel is on, and a Program changes it. A
+release reads whether the damper is down, and a damper changes it. What each
+message changes and what it reads is a fact MIDI states, not a judgement this
+project makes, and it is recorded as one fact per message, cited to the
+specification; every reader of Rank — comparison, derivation, combination,
+placement — takes its pairs from that criterion and none keeps a list. A
+message whose effect is continuous rather than read at an instant does not
+form a pair by being near one: two orders with no time between them leave
+nothing for that effect to act on. What a Rig makes audible is evidence that
+a pair is causal, never the test, because the Rig is not the Piece.
+
+This is not the refused table of event kinds. That table gave each kind its
+own placement; this one records what each kind does, and placement is still
+decided by one rule. The criterion says *whether* order matters. It does not
+say *which* order, and the rule does, in three clauses that translate what
+musicians already do:
+
+- **The instrument is made ready before it sounds.** What a strike reads is
+  placed before the strikes at its Tick, as a Program always was; and where
+  one preparation reads another, the one read comes first: the bank before
+  the Program chosen from it, the parameter before the value written to it.
+- **The hand lifts before the foot comes down.** A damper is placed after the
+  releases at its Tick, unchanged.
+- **A cut has no convention.** An event that ends what is sounding, met at one
+  Tick with a strike, has two orders that are both intentional: the note
+  re-enters after the cut, or the cut takes it with it. Notation does not
+  choose, and neither does the tool. An Edit that newly makes such a meeting
+  refuses there and identifies the events; the consumer can put the two
+  outcomes to the author in musical terms (ADR-0005, and *Human owns the
+  taste* in `CHARTER.md`).
+
+Carried-in order is still the author's: reading, comparing and combining use
+the order a Take writes wherever it writes one, and an Edit preserves what it
+did not name. The clauses place only what an Edit puts there. Normalising a
+Take's order on read, or rewriting it by these clauses on request, remains
+refused for the reasons above. Amended 2026-12-02 under #98; the facts per
+message and their evidence are that issue's.
