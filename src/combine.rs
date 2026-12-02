@@ -146,6 +146,14 @@ struct Account {
 /// The sides are verified in the order given, and each completely before the
 /// next is looked at; a refusal names the first that fails.
 pub fn combine(common: &Take, sides: &[(Take, EditSet)]) -> Result<Combined> {
+    combine_reporting(common, sides, |_, _| {})
+}
+
+fn combine_reporting(
+    common: &Take,
+    sides: &[(Take, EditSet)],
+    mut checked: impl FnMut(usize, bool),
+) -> Result<Combined> {
     if sides.len() != 2 {
         return Err(Error::CombineNeedsTwoSides(sides.len()));
     }
@@ -154,18 +162,24 @@ pub fn combine(common: &Take, sides: &[(Take, EditSet)]) -> Result<Combined> {
     // Verify every side before reading a demand from any of them.
     let mut traces = Vec::with_capacity(sides.len());
     for (side, (take, edit_set)) in sides.iter().enumerate() {
-        let (replayed, origins) =
-            apply_traced(common, edit_set, &[]).map_err(|source| Error::SourceReplayFailed {
-                side,
-                take: take.described_path(),
-                source: Box::new(source),
+        let verification = (|| {
+            let (replayed, origins) = apply_traced(common, edit_set, &[]).map_err(|source| {
+                Error::SourceReplayFailed {
+                    side,
+                    take: take.described_path(),
+                    source: Box::new(source),
+                }
             })?;
-        if replayed.smf()? != take.smf()? {
-            return Err(Error::SourceEvidenceMismatch {
-                side,
-                take: take.described_path(),
-            });
-        }
+            if replayed.smf()? != take.smf()? {
+                return Err(Error::SourceEvidenceMismatch {
+                    side,
+                    take: take.described_path(),
+                });
+            }
+            Ok((replayed, origins))
+        })();
+        checked(side, verification.is_ok());
+        let (replayed, origins) = verification?;
         traces.push(positions(&replayed, &origins)?);
     }
 
@@ -382,6 +396,18 @@ pub fn combine_to_new_take(
     sides: &[(PathBuf, PathBuf)],
     output: &Path,
 ) -> Result<Combined> {
+    combine_to_new_take_reporting(common, sides, output, |_, _| {})
+}
+
+/// Combine files and report each Alternative's verification as it finishes.
+/// The callback receives the zero-based side index and whether the replay
+/// matched. It is never called for a side whose check did not run (#102).
+pub fn combine_to_new_take_reporting(
+    common: &Path,
+    sides: &[(PathBuf, PathBuf)],
+    output: &Path,
+    checked: impl FnMut(usize, bool),
+) -> Result<Combined> {
     let inputs = std::iter::once(common).chain(
         sides
             .iter()
@@ -392,12 +418,18 @@ pub fn combine_to_new_take(
             return Err(Error::CombineOverInput(output.to_path_buf()));
         }
     }
-    let common = Take::read(common)?;
+    // Incomplete files are reported at the read boundary (#102).
+    let read_take = |path: &Path| {
+        let take = Take::read(path)?;
+        take.require_complete()?;
+        Ok::<_, Error>(take)
+    };
+    let common = read_take(common)?;
     let sides = sides
         .iter()
-        .map(|(take, edits)| Ok((Take::read(take)?, EditSet::read(edits)?)))
+        .map(|(take, edits)| Ok((read_take(take)?, EditSet::read(edits)?)))
         .collect::<Result<Vec<_>>>()?;
-    let combined = combine(&common, &sides)?;
+    let combined = combine_reporting(&common, &sides, checked)?;
     combined.take.write(output)?;
     Ok(combined)
 }

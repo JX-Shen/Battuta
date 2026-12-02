@@ -55,14 +55,22 @@ use std::path::{Path, PathBuf};
 /// lines on stderr, and the path written is the one line on stdout. A refusal
 /// prints nothing on stdout.
 ///
-/// With `--json`, stdout carries one document whether the combination succeeds
-/// or not: `common`, `sides` (each `take`, `edits` and `verified` — true
-/// where it replayed and matched, false for the side that failed, null for one
-/// not yet checked), `output`, and then either `unchanged`, `no_effect`,
-/// `disclosed_sites` and `track_ends`, or — with `output` null and exit status
-/// 1 — a `refusal` whose `kind` is `source_replay_failed`,
-/// `source_evidence_mismatch`, `conflict`, `order_contradiction` or
-/// `core_invalid`. The refusal is also stated on stderr.
+/// With `--json`, every invocation that passes argument parsing writes one
+/// document on stdout, whether it succeeds or fails.
+/// It includes `common`, `sides` (each `take`, `edits` and `verified` — true
+/// where it replayed and matched, false for a failed check, null for a check
+/// that did not run) and `output`. On success it also includes `unchanged`,
+/// `no_effect`, `disclosed_sites` and `track_ends`.
+/// On failure `output` is null, the exit status is 1 and `refusal.kind` names
+/// the failure. An unreadable input, including an incomplete Take, gives
+/// `input_read_failed`, and an Edit Set that does not parse gives
+/// `edit_set_parse_failed`. An output naming an input gives
+/// `output_names_input`, and a write failure gives `output_write_failed`.
+/// These refusals state a `path` and a `detail`. Refusals during combination
+/// include `source_replay_failed`, `source_evidence_mismatch`,
+/// `edit_outside_combination`, `conflict`, `order_contradiction` and
+/// `core_invalid`. Other runtime errors give `combination_failed` with a
+/// `detail`. The refusal is also stated on stderr.
 #[derive(clap::Args)]
 #[command(verbatim_doc_comment)]
 pub struct Args {
@@ -95,45 +103,25 @@ pub fn run(args: Args) -> battuta::Result<()> {
         .chunks(2)
         .map(|pair| (pair[0].clone(), pair[1].clone()))
         .collect();
-    let result = battuta::combine::combine_to_new_take(&args.common, &sides, &args.output);
-
-    let refusal = match &result {
-        Ok(_) => None,
-        Err(error) => refusal(error),
-    };
-    // Which sides were verified: `Some(true)` replayed and matched,
-    // `Some(false)` the side that failed, `None` not reached. The library
-    // checks them in the order given, each completely, and a refusal naming a
-    // side is the first that failed. Unchecked is not failed.
-    let verified: Vec<Option<bool>> = (0..sides.len())
-        .map(|side| match &result {
-            Ok(_) => Some(true),
-            Err(battuta::Error::SourceReplayFailed { side: failed, .. })
-            | Err(battuta::Error::SourceEvidenceMismatch { side: failed, .. }) => {
-                match side.cmp(failed) {
-                    std::cmp::Ordering::Less => Some(true),
-                    std::cmp::Ordering::Equal => Some(false),
-                    std::cmp::Ordering::Greater => None,
-                }
-            }
-            Err(_) if refusal.is_some() => Some(true),
-            Err(_) => None,
-        })
-        .collect();
+    let mut verified = vec![None; sides.len()];
+    let result = battuta::combine::combine_to_new_take_reporting(
+        &args.common,
+        &sides,
+        &args.output,
+        |side, matched| verified[side] = Some(matched),
+    );
 
     let combined = match result {
         Ok(combined) => combined,
         Err(error) => {
-            if let Some(refusal) = refusal {
-                if args.json {
-                    let mut document = described(&args.common, &sides, &verified);
-                    document["output"] = Value::Null;
-                    document["refusal"] = refusal;
-                    println!("{}", crate::json(&document));
-                }
-                for line in refused_lines(&error) {
-                    eprintln!("{line}");
-                }
+            if args.json {
+                let mut document = described(&args.common, &sides, &verified);
+                document["output"] = Value::Null;
+                document["refusal"] = refusal(&error);
+                println!("{}", crate::json(&document));
+            }
+            for line in refused_lines(&error) {
+                eprintln!("{line}");
             }
             return Err(error);
         }
@@ -188,12 +176,25 @@ fn described(common: &Path, sides: &[(PathBuf, PathBuf)], verified: &[Option<boo
     })
 }
 
-/// The refusal object of the document, for the errors that are refusals of a
-/// combination rather than failures to read its inputs. `None` for the rest,
-/// which are reported as every other command reports an error.
-fn refusal(error: &battuta::Error) -> Option<Value> {
+/// The refusal object states the library's error in the JSON document (#102).
+fn refusal(error: &battuta::Error) -> Value {
     use battuta::Error;
-    Some(match error {
+
+    let at_path = |kind: &str, path: &Path, detail: String| json!({ "kind": kind, "path": path.display().to_string(), "detail": detail });
+    match error {
+        Error::Read { path, .. } | Error::Malformed { path, .. } | Error::TakeTooLong { path } => {
+            at_path("input_read_failed", path, error.to_string())
+        }
+        Error::TruncatedTake { path, truncated } => at_path(
+            "input_read_failed",
+            path,
+            crate::wording::incomplete_take(truncated),
+        ),
+        Error::EditSetUnreadable { path, .. } => {
+            at_path("edit_set_parse_failed", path, error.to_string())
+        }
+        Error::CombineOverInput(path) => at_path("output_names_input", path, error.to_string()),
+        Error::Write { path, .. } => at_path("output_write_failed", path, error.to_string()),
         Error::SourceReplayFailed { side, source, .. } => json!({
             "kind": "source_replay_failed",
             "side": side,
@@ -202,6 +203,16 @@ fn refusal(error: &battuta::Error) -> Option<Value> {
         Error::SourceEvidenceMismatch { side, .. } => json!({
             "kind": "source_evidence_mismatch",
             "side": side,
+        }),
+        Error::EditOutsideCombination { side, take, edit }
+        | Error::TempoEditOutsideCombination {
+            side, take, edit, ..
+        } => json!({
+            "kind": "edit_outside_combination",
+            "path": take.display().to_string(),
+            "side": side,
+            "edit": edit,
+            "detail": error.to_string(),
         }),
         Error::Conflicts(conflicts) => json!({
             "kind": "conflict",
@@ -215,8 +226,11 @@ fn refusal(error: &battuta::Error) -> Option<Value> {
             "kind": "core_invalid",
             "detail": source.to_string(),
         }),
-        _ => return None,
-    })
+        _ => json!({
+            "kind": "combination_failed",
+            "detail": error.to_string(),
+        }),
+    }
 }
 
 /// One line per thing a refusal lists, ahead of the refusal itself.

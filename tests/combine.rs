@@ -570,6 +570,7 @@ fn side(dir: &Path, name: &str, a: &Path, edits: &[E]) -> Side {
 /// What `mid combine --json` did.
 struct Outcome {
     success: bool,
+    exit_code: Option<i32>,
     document: Value,
     stderr: String,
     output: PathBuf,
@@ -598,10 +599,145 @@ fn combine(a: &Path, sides: [&Side; 2], output: &Path) -> Outcome {
     });
     Outcome {
         success: out.status.success(),
+        exit_code: out.status.code(),
         document,
         stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
         output: output.to_path_buf(),
     }
+}
+
+#[test]
+fn an_unreadable_input_gets_a_receipt_before_any_side_is_verified() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let a = plain_a(dir.path());
+    let b = side(dir.path(), "B", &a, &[]);
+    let c = side(dir.path(), "C", &a, &[]);
+    let missing_take = dir.path().join("missing.mid");
+    let missing_edits = dir.path().join("missing.json");
+    let malformed_take = dir.path().join("malformed.mid");
+    std::fs::write(&malformed_take, b"not MIDI").expect("writable");
+
+    let output = dir.path().join("D.mid");
+    for (common, take, edits, failed, reason) in [
+        (
+            &missing_take,
+            &c.take,
+            &c.edits_path,
+            &missing_take,
+            "No such file or directory",
+        ),
+        (
+            &a,
+            &missing_take,
+            &c.edits_path,
+            &missing_take,
+            "No such file or directory",
+        ),
+        (
+            &a,
+            &c.take,
+            &missing_edits,
+            &missing_edits,
+            "No such file or directory",
+        ),
+        (
+            &a,
+            &malformed_take,
+            &c.edits_path,
+            &malformed_take,
+            "is not a MIDI file this tool can read",
+        ),
+    ] {
+        let command = |json: bool| {
+            let mut command = mid();
+            command
+                .arg("combine")
+                .arg(common)
+                .arg("--side")
+                .arg(&b.take)
+                .arg(&b.edits_path)
+                .arg("--side")
+                .arg(take)
+                .arg(edits)
+                .arg("-o")
+                .arg(&output);
+            if json {
+                command.arg("--json");
+            }
+            command.output().expect("mid runs")
+        };
+        let out = command(true);
+        assert_eq!(out.status.code(), Some(1));
+        let document: Value = serde_json::from_slice(&out.stdout).expect("one JSON receipt");
+        let detail = document["refusal"]["detail"].as_str().expect("reason");
+        assert!(detail.contains(reason), "{detail}");
+        assert_eq!(
+            document,
+            json!({
+                "common": common,
+                "sides": [
+                    { "take": b.take, "edits": b.edits_path, "verified": null },
+                    { "take": take, "edits": edits, "verified": null }
+                ],
+                "output": null,
+                "refusal": { "kind": "input_read_failed", "path": failed, "detail": detail }
+            })
+        );
+        let human = command(false);
+        assert_eq!(human.status.code(), Some(1));
+        assert!(human.stdout.is_empty());
+        assert_eq!(out.stderr, human.stderr);
+        let stderr = String::from_utf8(out.stderr).expect("stderr is text");
+        if failed == &malformed_take {
+            assert!(
+                stderr.starts_with(&format!("mid: {} ", failed.display())),
+                "{stderr}"
+            );
+        } else {
+            assert!(
+                stderr.starts_with(&format!("mid: cannot read {}: ", failed.display())),
+                "{stderr}"
+            );
+        }
+        assert!(stderr.contains(reason), "{stderr}");
+        assert!(!output.exists());
+    }
+}
+
+#[test]
+fn an_unparseable_edit_set_gets_a_receipt_before_any_side_is_verified() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let a = plain_a(dir.path());
+    let b = side(dir.path(), "B", &a, &[]);
+    let c = side(dir.path(), "C", &a, &[]);
+    std::fs::write(&c.edits_path, b"{").expect("writable");
+
+    let output = dir.path().join("D.mid");
+    let outcome = combine(&a, [&b, &c], &output);
+    assert_eq!(outcome.exit_code, Some(1));
+    let report = outcome.document;
+    let detail = report["refusal"]["detail"].as_str().expect("reason");
+    assert!(detail.contains("EOF while parsing an object"), "{detail}");
+    assert_eq!(
+        report,
+        json!({
+            "common": a,
+            "sides": [
+                { "take": b.take, "edits": b.edits_path, "verified": null },
+                { "take": c.take, "edits": c.edits_path, "verified": null }
+            ],
+            "output": null,
+            "refusal": { "kind": "edit_set_parse_failed", "path": c.edits_path, "detail": detail }
+        })
+    );
+    assert_eq!(
+        outcome.stderr,
+        format!(
+            "mid: cannot read the Edit Set {}: EOF while parsing an object at line 1 column 1\n",
+            c.edits_path.display()
+        )
+    );
+    assert!(!output.exists());
 }
 
 /// A combination that has to refuse, with this `refusal.kind`, and write
@@ -1082,7 +1218,21 @@ fn empty_plus_empty_is_a_successful_no_change() {
     let b = side(dir.path(), "B", &a, &[]);
     let c = side(dir.path(), "C", &a, &[]);
     let (report, d) = candidate(dir.path(), &a, [&b, &c]);
-    assert_eq!(report["unchanged"], true);
+    assert_eq!(
+        report,
+        json!({
+            "common": a,
+            "sides": [
+                { "take": b.take, "edits": b.edits_path, "verified": true },
+                { "take": c.take, "edits": c.edits_path, "verified": true }
+            ],
+            "output": d,
+            "unchanged": true,
+            "no_effect": [],
+            "disclosed_sites": [],
+            "track_ends": []
+        })
+    );
     assert!(events_equal(&d, &a));
 }
 
@@ -1903,10 +2053,58 @@ fn combine_never_writes_over_an_input() {
             .arg("-o")
             .arg(output)
             .assert()
-            .failure()
+            .code(1)
+            .stdout("")
             .stderr(predicates::str::contains("never writes in place"));
+        let outcome = combine(&a, [&b, &c], output);
+        assert_runtime_refusal(
+            &outcome,
+            "output_names_input",
+            output,
+            Value::Null,
+            "never writes in place",
+        );
     }
     assert_eq!(std::fs::read(&b.take).expect("readable"), before);
+}
+
+#[test]
+fn a_write_failure_reports_both_sides_verified() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let a = plain_a(dir.path());
+    let b = side(dir.path(), "B", &a, &[]);
+    let c = side(dir.path(), "C", &a, &[]);
+    let d = dir.path().join("output-directory");
+    std::fs::create_dir(&d).expect("directory");
+    let outcome = combine(&a, [&b, &c], &d);
+    assert_runtime_refusal(
+        &outcome,
+        "output_write_failed",
+        &d,
+        json!(true),
+        "cannot write",
+    );
+    assert!(d.is_dir(), "the output directory was replaced");
+}
+
+fn assert_runtime_refusal(
+    outcome: &Outcome,
+    kind: &str,
+    path: &Path,
+    verified: Value,
+    reason: &str,
+) {
+    assert_eq!(outcome.exit_code, Some(1));
+    assert_eq!(outcome.document["output"], Value::Null);
+    assert_eq!(outcome.document["refusal"]["kind"], kind);
+    assert_eq!(outcome.document["refusal"]["path"], json!(path));
+    assert_eq!(outcome.document["sides"][0]["verified"], verified);
+    assert_eq!(outcome.document["sides"][1]["verified"], verified);
+    let detail = outcome.document["refusal"]["detail"]
+        .as_str()
+        .expect("reason");
+    assert!(detail.contains(reason), "{detail}");
+    assert!(outcome.stderr.contains(reason), "{}", outcome.stderr);
 }
 
 #[test]
@@ -1915,57 +2113,70 @@ fn combine_takes_exactly_two_sides() {
     let a = plain_a(dir.path());
     let b = side(dir.path(), "B", &a, &[]);
     let d = dir.path().join("D.mid");
-    mid()
+    let mut command = mid();
+    command
         .arg("combine")
         .arg(&a)
         .arg("--side")
         .arg(&b.take)
         .arg(&b.edits_path)
         .arg("-o")
-        .arg(&d)
-        .assert()
-        .failure()
-        .stderr(predicates::str::contains("exactly two"));
+        .arg(&d);
+    let human = command.output().expect("mid runs");
+    assert_eq!(human.status.code(), Some(1));
+    assert!(human.stdout.is_empty());
+
+    let out = command.arg("--json").output().expect("mid runs");
+    assert_eq!(out.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&out.stdout).expect("one JSON receipt");
+    assert_eq!(report["output"], Value::Null);
+    assert_eq!(report["sides"][0]["verified"], Value::Null);
+    assert_eq!(report["refusal"]["kind"], "combination_failed");
+    let detail = report["refusal"]["detail"].as_str().expect("reason");
+    assert!(detail.contains("exactly two"), "{detail}");
+    assert_eq!(out.stderr, human.stderr);
+    assert_eq!(out.stderr, format!("mid: {detail}\n").as_bytes());
     assert!(!d.exists());
 }
 
-/// Outside the subset is refused, not guessed at.
+/// Outside the subset is refused, even though both sides replay and match.
 #[test]
 fn an_edit_outside_the_subset_is_refused() {
     let dir = tempfile::tempdir().expect("temp dir");
     let a = plain_a(dir.path());
-    let edits = dir.path().join("moved.json");
-    std::fs::write(
-        &edits,
-        json!({ "edits": [ { "kind": "move_note", "id": P60, "delta_ticks": 10 } ] }).to_string(),
-    )
-    .expect("writable");
-    let moved = dir.path().join("moved.mid");
-    mid()
-        .arg("apply")
-        .arg(&a)
-        .arg(&edits)
-        .arg("-o")
-        .arg(&moved)
-        .assert()
-        .success();
     let c = side(dir.path(), "C", &a, &[]);
     let d = dir.path().join("D.mid");
-    mid()
-        .arg("combine")
-        .arg(&a)
-        .arg("--side")
-        .arg(&moved)
-        .arg(&edits)
-        .arg("--side")
-        .arg(&c.take)
-        .arg(&c.edits_path)
-        .arg("-o")
-        .arg(&d)
-        .assert()
-        .failure()
-        .stderr(predicates::str::contains("Edit 0"));
-    assert!(!d.exists());
+    let edits = [
+        json!({ "kind": "move_note", "id": P60, "delta_ticks": 10 }),
+        json!({ "kind": "set_tempo", "track": 0, "tick": 0, "micros_per_quarter": 500000 }),
+    ];
+    for edit in edits {
+        let b = Side {
+            take: dir.path().join("B.mid"),
+            edits_path: dir.path().join("B.json"),
+            edits: vec![],
+        };
+        std::fs::write(&b.edits_path, json!({ "edits": [edit] }).to_string()).expect("writable");
+        mid()
+            .arg("apply")
+            .arg(&a)
+            .arg(&b.edits_path)
+            .arg("-o")
+            .arg(&b.take)
+            .assert()
+            .success();
+        let outcome = combine(&a, [&b, &c], &d);
+        assert_runtime_refusal(
+            &outcome,
+            "edit_outside_combination",
+            &b.take,
+            json!(true),
+            "Edit 0",
+        );
+        assert_eq!(outcome.document["refusal"]["side"], 0);
+        assert_eq!(outcome.document["refusal"]["edit"], 0);
+        assert!(!d.exists());
+    }
 }
 
 // ------------------------------------------------- the subset's contract --

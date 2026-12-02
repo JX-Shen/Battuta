@@ -219,6 +219,54 @@ fn derive_refuses_truncation_in_either_input_before_writing() {
 }
 
 #[test]
+fn combine_reports_truncation_as_an_input_read_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let cases = cases(dir.path());
+    let healthy = &cases[1].path;
+    let edits = dir.path().join("empty.json");
+    std::fs::write(&edits, br#"{"edits":[]}"#).unwrap();
+    let result = dir.path().join("combined.mid");
+
+    for case in cases.iter().filter(|case| case.why.is_some()) {
+        let path = &case.path;
+        assert!(path.is_absolute());
+        for [common, first, second] in [
+            [path, healthy, healthy],
+            [healthy, path, healthy],
+            [healthy, healthy, path],
+        ] {
+            let out = mid()
+                .args(["combine", "--json"])
+                .arg(common)
+                .arg("--side")
+                .args([first, &edits])
+                .arg("--side")
+                .args([second, &edits])
+                .arg("-o")
+                .arg(&result)
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(1));
+            let stderr = String::from_utf8(out.stderr).unwrap();
+            let reason = format!("incomplete Take — {}", case.why.unwrap());
+            assert!(
+                stderr.starts_with(&format!("mid: {} is an {reason}", path.display())),
+                "{stderr}"
+            );
+            let document: Value = serde_json::from_slice(&out.stdout).expect("one JSON receipt");
+            assert_eq!(document["output"], Value::Null);
+            assert_eq!(document["refusal"]["kind"], "input_read_failed");
+            assert_eq!(document["refusal"]["path"], json!(path));
+            let detail = document["refusal"]["detail"].as_str().expect("reason");
+            assert!(detail.starts_with(&reason), "{detail}");
+            assert_eq!(document["sides"][0]["verified"], Value::Null);
+            assert_eq!(document["sides"][1]["verified"], Value::Null);
+            assert!(!result.exists());
+        }
+    }
+}
+
+#[test]
 fn unknown_chunks_are_skipped_and_extra_tracks_do_not_mean_truncation() {
     let dir = tempfile::tempdir().unwrap();
     let mut bytes = TWO_TRACKS.to_vec();
