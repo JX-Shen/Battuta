@@ -3,7 +3,7 @@ use crate::error::{Error, Result};
 use crate::note::{Note, NoteId};
 use crate::reading::{Candidate, Reading, Timeline};
 use crate::take::Take;
-use crate::track::{ChannelState, Placement, Rewrite, Statement};
+use crate::track::{invalid_track_ends, ChannelState, Placement, Rewrite, Statement};
 use midly::num::{u24, u4, u7};
 use midly::{Format, MetaMessage, MidiMessage, TrackEventKind};
 use serde::{Deserialize, Serialize};
@@ -431,28 +431,12 @@ pub(crate) fn apply_traced(
     allowed: &[Site],
 ) -> Result<(Take, Origins)> {
     take.require_complete()?;
-    // Refuse missing or repeated End-of-Track events before rewriting (#94).
-    for (track, events) in take.smf()?.tracks.iter().enumerate() {
-        let count = events
-            .iter()
-            .filter(|event| matches!(event.kind, TrackEventKind::Meta(MetaMessage::EndOfTrack)))
-            .count();
-        match count {
-            0 => {
-                return Err(Error::MissingTrackEnd {
-                    path: take.described_path(),
-                    track,
-                });
-            }
-            1 => (),
-            _ => {
-                return Err(Error::RepeatedTrackEnd {
-                    path: take.described_path(),
-                    track,
-                    count,
-                });
-            }
-        }
+    if let Some((track, tick)) = invalid_track_ends(&take.smf()?).next() {
+        return Err(Error::InvalidTrackEnd {
+            path: take.described_path(),
+            track,
+            tick,
+        });
     }
     apply_checked(take, edit_set, allowed, &mut Err)
 }

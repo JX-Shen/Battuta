@@ -11,7 +11,7 @@ use crate::error::{Error, Result};
 use crate::note::{match_notes, Note};
 use crate::rank::{departures, RankedPairKind};
 use crate::take::{write_atomically, Take};
-use crate::track::{stated_by, valued, ChannelState, Statement};
+use crate::track::{invalid_track_ends, stated_by, valued, ChannelState, Statement};
 use crate::uncompared::{uncompared, Uncompared};
 use midly::{MetaMessage, MidiMessage, Smf, TrackEvent, TrackEventKind};
 use serde::Serialize;
@@ -75,6 +75,7 @@ pub fn derive(before: &Take, after: &Take, tolerance_ticks: u32) -> Result<Deriv
     let mut track_ends: Vec<_> = [&input, &target]
         .into_iter()
         .flat_map(invalid_track_ends)
+        .map(|(track, tick)| UnreachableDifference::at(UnreachableKind::TrackEnd, track, tick))
         .collect();
     if !track_ends.is_empty() {
         track_ends.sort_unstable();
@@ -231,31 +232,6 @@ fn derive_at_same_coordinates(
 fn unreachable(mut differences: Vec<UnreachableDifference>) -> Error {
     differences.sort_unstable();
     Error::DeriveUnreachable { differences }
-}
-
-/// Exactly one End-of-Track must occupy the last event of every track (#86).
-fn invalid_track_ends<'a>(take: &'a Smf<'_>) -> impl Iterator<Item = UnreachableDifference> + 'a {
-    take.tracks
-        .iter()
-        .enumerate()
-        .filter_map(|(track, events)| {
-            let mut last = 0;
-            for (index, (tick, event)) in events_at_ticks(events).enumerate() {
-                last = tick;
-                if event == TrackEventKind::Meta(MetaMessage::EndOfTrack) {
-                    return (index + 1 != events.len()).then_some(UnreachableDifference::at(
-                        UnreachableKind::TrackEnd,
-                        track,
-                        tick,
-                    ));
-                }
-            }
-            Some(UnreachableDifference::at(
-                UnreachableKind::TrackEnd,
-                track,
-                last,
-            ))
-        })
 }
 
 fn structural_differences(before: &Smf<'_>, after: &Smf<'_>) -> Vec<UnreachableDifference> {

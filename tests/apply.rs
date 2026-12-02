@@ -276,7 +276,7 @@ fn an_empty_edit_set_round_trips_the_take() {
 }
 
 // #94: complete chunks containing malformed track ends must leave both paths alone.
-fn refuses_malformed_track_end(end_count: usize, expected: &str) {
+fn refuses_malformed_track_end(end_indices: &[usize], tick: u32) {
     use midly::{MetaMessage, TrackEvent, TrackEventKind};
 
     let dir = tempfile::tempdir().unwrap();
@@ -290,10 +290,15 @@ fn refuses_malformed_track_end(end_count: usize, expected: &str) {
     let bytes = std::fs::read(&input).unwrap();
     let mut take = midly::Smf::parse(&bytes).unwrap();
     take.tracks[1].pop().unwrap();
-    take.tracks[1].extend((0..end_count).map(|_| TrackEvent {
-        delta: 0.into(),
-        kind: TrackEventKind::Meta(MetaMessage::EndOfTrack),
-    }));
+    for &index in end_indices {
+        take.tracks[1].insert(
+            index,
+            TrackEvent {
+                delta: 0.into(),
+                kind: TrackEventKind::Meta(MetaMessage::EndOfTrack),
+            },
+        );
+    }
     take.save(&input).unwrap();
     let original = std::fs::read(&input).unwrap();
     let edits = empty_edit_set(dir.path());
@@ -308,7 +313,11 @@ fn refuses_malformed_track_end(end_count: usize, expected: &str) {
             .arg(&output)
             .assert()
             .code(1)
-            .stderr(predicates::str::contains(expected));
+            .stderr(predicates::str::contains(input.display().to_string()))
+            .stderr(predicates::str::contains(format!("track 1, tick {tick}")))
+            .stderr(predicates::str::contains(
+                "each input track must have exactly one trailing End-of-Track event",
+            ));
         assert_eq!(std::fs::read(&input).unwrap(), original);
     };
 
@@ -322,12 +331,18 @@ fn refuses_malformed_track_end(end_count: usize, expected: &str) {
 
 #[test]
 fn apply_refuses_a_missing_track_end_before_writing() {
-    refuses_malformed_track_end(0, "track 1 has no End-of-Track event");
+    refuses_malformed_track_end(&[], 60);
 }
 
 #[test]
 fn apply_refuses_repeated_track_ends_before_writing() {
-    refuses_malformed_track_end(2, "track 1 has 2 End-of-Track events");
+    refuses_malformed_track_end(&[2, 3], 60);
+}
+
+#[test]
+fn apply_refuses_an_end_of_track_followed_by_events_before_writing() {
+    // End-of-Track and NoteOn share Tick 0. NoteOff is at Tick 60.
+    refuses_malformed_track_end(&[0], 0);
 }
 
 #[test]

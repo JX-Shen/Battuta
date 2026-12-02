@@ -35,8 +35,26 @@
 use crate::error::{Error, Result};
 use crate::rank::{self, RankedPairKind};
 use midly::num::{u24, u28, u7};
-use midly::{MetaMessage, MidiMessage, TrackEvent, TrackEventKind};
+use midly::{MetaMessage, MidiMessage, Smf, TrackEvent, TrackEventKind};
 use std::collections::BTreeSet;
+
+/// Locate an invalid track end at the first nonfinal End-of-Track, or the
+/// last Tick of a track with no End-of-Track (#86, #94).
+pub(crate) fn invalid_track_ends<'a>(take: &'a Smf<'_>) -> impl Iterator<Item = (usize, u32)> + 'a {
+    take.tracks
+        .iter()
+        .enumerate()
+        .filter_map(|(track, events)| {
+            let mut tick = 0;
+            for (index, event) in events.iter().enumerate() {
+                tick += event.delta.as_int();
+                if matches!(event.kind, TrackEventKind::Meta(MetaMessage::EndOfTrack)) {
+                    return (index + 1 != events.len()).then_some((track, tick));
+                }
+            }
+            Some((track, tick))
+        })
+}
 
 /// One event of a track, found by its index and placed by its Tick and Rank.
 struct Slot<'a> {

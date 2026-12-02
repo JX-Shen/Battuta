@@ -1,5 +1,8 @@
 use std::path::{Path, PathBuf};
 
+const TRACK_END_REQUIREMENT: &str =
+    "each input track must have exactly one trailing End-of-Track event";
+
 /// Everything `battuta` can fail at. One variant per condition a caller could
 /// reasonably want to tell apart — the messages are the product surface, so
 /// they say what to do next rather than only what went wrong.
@@ -34,14 +37,11 @@ pub enum Error {
         truncated: crate::take::Truncated,
     },
 
-    #[error("{path}: track {track} has no End-of-Track event")]
-    MissingTrackEnd { path: PathBuf, track: usize },
-
-    #[error("{path}: track {track} has {count} End-of-Track events")]
-    RepeatedTrackEnd {
+    #[error("{path}: track {track}, tick {tick}: {}", TRACK_END_REQUIREMENT)]
+    InvalidTrackEnd {
         path: PathBuf,
         track: usize,
-        count: usize,
+        tick: u32,
     },
 
     #[error("{path} is not a MIDI file this tool can read: {source}")]
@@ -562,7 +562,7 @@ pub enum Error {
     )]
     WriteInPlace(PathBuf),
 
-    #[error("each input track must have exactly one trailing End-of-Track event")]
+    #[error("{}", TRACK_END_REQUIREMENT)]
     DeriveInvalidTrackEnds {
         differences: Vec<crate::derive::UnreachableDifference>,
     },
