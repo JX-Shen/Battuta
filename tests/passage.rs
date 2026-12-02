@@ -363,7 +363,11 @@ fn passage_case(path: &std::path::Path, tracks: &[Vec<Event>]) -> std::path::Pat
     let tracks = all
         .into_iter()
         .map(|mut events| {
-            events.push((2 * BAR_2, TrackEventKind::Meta(MetaMessage::EndOfTrack)));
+            let end = events.iter().map(|&(tick, _)| tick).max().unwrap_or(0);
+            events.push((
+                end.max(2 * BAR_2),
+                TrackEventKind::Meta(MetaMessage::EndOfTrack),
+            ));
             events.sort_by_key(|(tick, _)| *tick);
             let mut previous = 0;
             events
@@ -383,6 +387,81 @@ fn passage_case(path: &std::path::Path, tracks: &[Vec<Event>]) -> std::path::Pat
     .save(path)
     .expect("write test Take");
     path.to_path_buf()
+}
+
+/// #100 keeps the channel cut at the closing Tick in either written order
+/// with the unselected strike, a causal pair under #98. No new meeting is
+/// created. The tempo on another track and the event exactly at the last
+/// kept release travel too, while the following event stays in the Take.
+#[test]
+fn a_passage_carries_the_events_through_its_last_kept_release() {
+    let marker = |text| TrackEventKind::Meta(MetaMessage::Marker(text));
+    let end = TrackEventKind::Meta(MetaMessage::EndOfTrack);
+    let cut = common::control_change(1920, 120, 0);
+    let omitted = common::strike(1920, 66);
+
+    for closing in [[cut, omitted], [omitted, cut]] {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = fake_fluidsynth(dir.path());
+        let rig = common::fake_soundfont(&dir.path().join("rig.sf2"));
+        let take = passage_case(
+            &dir.path().join("tail.mid"),
+            &[
+                vec![
+                    common::tempo(0, 500_000),
+                    common::tempo(1920, 1_000_000),
+                    (2160, marker(b"at the kept release")),
+                    (2161, marker(b"past the kept release")),
+                ],
+                [
+                    vec![common::strike(1680, 60)],
+                    closing.to_vec(),
+                    vec![common::release(2160, 60), common::release(2400, 66)],
+                ]
+                .concat(),
+            ],
+        );
+        let output = mid()
+            .arg("play")
+            .arg(take)
+            .args(["--bars", "2:2", "--rig"])
+            .arg(rig)
+            .env("PATH", &fake.dir)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "play failed: {output:?}");
+
+        let bytes = std::fs::read(&fake.handed).unwrap();
+        let handed = midly::Smf::parse(&bytes).unwrap();
+        let events = |track: usize| {
+            let mut tick = 0;
+            handed.tracks[track]
+                .iter()
+                .map(|event| {
+                    tick += event.delta.as_int();
+                    (tick, event.kind)
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            events(1),
+            vec![
+                common::tempo(0, 500_000),
+                common::tempo(960, 1_000_000),
+                (1200, marker(b"at the kept release")),
+                (1200, end),
+            ],
+        );
+        assert_eq!(
+            events(2),
+            vec![
+                common::strike(720, 60),
+                common::control_change(960, 120, 0),
+                common::release(1200, 60),
+                (1200, end),
+            ],
+        );
+    }
 }
 
 fn assert_refused_before_output(take: &std::path::Path, dir: &std::path::Path, named: &str) {

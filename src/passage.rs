@@ -4,7 +4,7 @@
 //! `crate::bars` decides which Ticks a Bar range covers. This is the surgery
 //! that turns that span into a Take of its own, which `mid play --bars` needs
 //! because FluidSynth plays a file from its beginning and has no range
-//! playback. What travels and what is left behind is decided in #4.
+//! playback. See #4 and #100 for which events travel.
 
 use crate::bars::{BarRange, TickSpan};
 use crate::error::{Error, Result};
@@ -22,10 +22,9 @@ impl Take {
     /// would open with as many Bars of silence as precede it, which is the
     /// whole of what asking for a passage is trying to avoid.
     ///
-    /// It carries the notes that start inside the range, whole; whatever else
-    /// happens inside it; and the state the Take had already set by the time
-    /// the range began. It leaves behind what belongs to a moment the passage
-    /// does not contain. See #4.
+    /// It carries the notes that start inside the range, whole, and the state
+    /// the Take had already set by the time the range began (#4). Non-note
+    /// events travel inside the range and through the last kept release (#100).
     pub fn passage(&self, bars: BarRange) -> Result<Take> {
         let span = self.tick_span(bars)?;
         let mut smf = self.smf()?;
@@ -34,10 +33,12 @@ impl Take {
         // by a note that started before the passage would release a note that
         // nothing in the passage ever struck.
         let mut kept: Vec<HashSet<usize>> = vec![HashSet::new(); smf.tracks.len()];
+        let mut last_kept_release = None;
         for note in self.notes()? {
             if span.start <= note.start && note.start < span.end {
                 kept[note.track].insert(note.on_event);
                 kept[note.track].insert(note.off_event);
+                last_kept_release = last_kept_release.max(Some(note.start + note.duration));
             }
         }
 
@@ -45,7 +46,14 @@ impl Take {
         // of them, because the question it answers is a cross-track one.
         let mut landings: Vec<Landing> = Vec::new();
         for (index, track) in smf.tracks.iter_mut().enumerate() {
-            *track = restricted(track, span, &kept[index], index, &mut landings)?;
+            *track = restricted(
+                track,
+                span,
+                last_kept_release,
+                &kept[index],
+                index,
+                &mut landings,
+            )?;
         }
         keeps_the_orders_the_take_stated(&landings)?;
         Take::from_smf(&smf)
@@ -180,10 +188,8 @@ fn keeps_the_orders_the_take_stated(landings: &[Landing]) -> Result<()> {
 
 /// One track of a Take, restricted to a passage and moved to Tick 0.
 ///
-/// Three kinds of event survive: the notes of the passage, everything else that
-/// happens inside it, and the state the Take had already set when it began,
-/// gathered at Tick 0 in the order it was set. The Take's own end-of-track is
-/// not one of them — the passage ends where the passage ends.
+/// The Take's own end-of-track is replaced with one at the track's last carried
+/// event or the end of the selected Bars, whichever comes later.
 ///
 /// Leaving events behind merges the gaps around them, so a passage can need a
 /// longer delta time than any the Take it came from held. That is why this
@@ -192,6 +198,7 @@ fn keeps_the_orders_the_take_stated(landings: &[Landing]) -> Result<()> {
 fn restricted<'a>(
     track: &[TrackEvent<'a>],
     span: TickSpan,
+    last_kept_release: Option<u32>,
     kept_notes: &HashSet<usize>,
     index_of_track: usize,
     landings: &mut Vec<Landing>,
@@ -268,7 +275,7 @@ fn restricted<'a>(
                 lands(0, &event.kind, tick);
                 inherited.push(event.kind);
             }
-        } else if tick < span.end {
+        } else if tick < span.end || last_kept_release.is_some_and(|release| tick <= release) {
             lands(tick - span.start, &event.kind, tick);
             inside.push((tick - span.start, event.kind));
         }
