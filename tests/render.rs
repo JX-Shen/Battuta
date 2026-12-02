@@ -659,3 +659,89 @@ fn independent_sequences_are_refused_before_the_rig_is_started() {
         assert_eq!(std::fs::read(&existing).unwrap(), original);
     }
 }
+
+#[test]
+fn terminating_mid_reaps_the_synthesiser_before_removing_its_files() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::ExitStatusExt;
+    use std::time::Duration;
+
+    for name in ["render", "play"] {
+        let dir = tempfile::tempdir().unwrap();
+        let synth = dir.path().join("fluidsynth");
+        std::fs::write(
+            &synth,
+            r#"#!/bin/sh
+if [ "$1" = --version ]; then echo "FluidSynth runtime version 2.6.0"; exit 0; fi
+for last do :; done
+wav=''
+if [ "$4" = -F ]; then wav=$5; fi
+printf '%s\n%s\n%s\n' "$$" "$last" "$wav" > "$MARKER"
+while :; do
+    if [ -n "$wav" ] && [ ! -f "$wav" ]; then printf 'still writing' > "$wav"; fi
+done
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&synth, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let wav = dir.path().join("existing.wav");
+        let original = b"previous output";
+        std::fs::write(&wav, original).unwrap();
+        let marker = dir.path().join("ready");
+        let rig = common::fake_soundfont(&dir.path().join("chosen.sf2"));
+        let mut command = std::process::Command::new(assert_cmd::cargo::cargo_bin("mid"));
+        command
+            .args([name, FIXTURE, "--bars", "5:8", "--rig"])
+            .arg(&rig)
+            .env("PATH", dir.path())
+            .env("MARKER", &marker)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        if name == "render" {
+            command.arg("-o").arg(&wav);
+        }
+        let mut mid = command.spawn().unwrap();
+        let ready = (0..600)
+            .find_map(|_| {
+                let result = std::fs::read_to_string(&marker)
+                    .ok()
+                    .filter(|text| text.lines().count() == 3 && text.ends_with('\n'));
+                if result.is_none() {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                result
+            })
+            .unwrap_or_else(|| {
+                let _ = mid.kill();
+                let _ = mid.wait();
+                panic!("{name} never started FluidSynth")
+            });
+        let mut lines = ready.lines();
+        let pid: libc::pid_t = lines.next().unwrap().parse().unwrap();
+        let passage = PathBuf::from(lines.next().unwrap());
+        let writing = lines
+            .next()
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from);
+
+        // The signal is sent to mid alone. The fake is a separate process.
+        assert_eq!(
+            unsafe { libc::kill(mid.id() as libc::pid_t, libc::SIGTERM) },
+            0
+        );
+        let status = mid.wait().unwrap();
+        let alive = unsafe { libc::kill(pid, 0) } == 0;
+        if alive {
+            // Keep the failing baseline from leaving an orphan or scratch writes.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        assert_eq!(status.signal(), Some(libc::SIGTERM), "{name}");
+        assert!(!alive, "{name} left the synthesiser running");
+        assert!(!passage.exists(), "{name} left its temporary Take");
+        if let Some(writing) = writing {
+            assert!(!writing.exists(), "render left its temporary WAV");
+        }
+        assert_eq!(std::fs::read(&wav).unwrap(), original);
+    }
+}

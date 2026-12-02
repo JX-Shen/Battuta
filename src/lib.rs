@@ -54,6 +54,6 @@ pub use reading::{Candidate, Reading, UnrankedComparison, UnrankedSpan};
 pub use render::{Attribution, Rendering};
 pub use rig::{Audition, Rig};
 pub use take::{Info, NoBars, StatedTempo, Take, Tempo, TimeSignature};
-pub use temporary::remove_temporary_takes_on_signals;
+pub use temporary::clean_up_on_signals;
 pub use uncompared::{Counted, NotCompared, Uncompared};
 pub use unranked::{Against, State, Unranked};

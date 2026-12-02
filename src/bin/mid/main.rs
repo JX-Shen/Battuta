@@ -61,7 +61,7 @@ fn main() {
     // that mean stop — which is what keeps a temporary passage from outliving a
     // Ctrl-C. Nothing is installed until there is a passage to clean up, and a
     // library consumer decides this for itself. See ADR-0006.
-    battuta::remove_temporary_takes_on_signals();
+    battuta::clean_up_on_signals();
 
     let cli = Cli::parse();
     let result = match cli.command {

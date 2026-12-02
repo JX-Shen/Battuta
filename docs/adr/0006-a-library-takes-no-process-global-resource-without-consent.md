@@ -7,13 +7,13 @@ own work it does through values it owns and returns.
 
 The founding case is the signal handlers that remove a temporary passage when
 `mid play` is interrupted. `battuta` installs none until the process has called
-`battuta::remove_temporary_takes_on_signals()`. `mid` calls it once in `main`.
+`battuta::clean_up_on_signals()`. `mid` calls it once in `main`.
 A consumer that does not call it keeps whatever handlers it had, and still gets
 every temporary Take removed by `Drop` on every route out that runs a
 destructor.
 
 Installation is still lazy on top of that: consent alone changes nothing, and
-the handlers arrive at the first temporary Take. A process that consents and
+the handlers arrive when a temporary file or synthesiser first needs cleanup. A process that consents and
 then never auditions anything has its signals left alone as well.
 
 ## The problem this fixes
@@ -96,3 +96,11 @@ the same purpose, not a second process-global need, so it is not a second
 function. An ignored signal is still left alone, so a consumer whose `SIGPIPE`
 is ignored, as Rust leaves it, sees no change. The sentence above that counted
 the tests in `tests/play.rs` now describes them instead. Amended 2026-10-23.
+
+
+## Amended by #103
+
+The same consent covers stopping synthesisers owned by the invocation. The
+signal handler terminates and reaps registered children before removing
+temporary files and re-raising. A library consumer that has not consented
+keeps its signal dispositions and still gets child cleanup through `Drop`.

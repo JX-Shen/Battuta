@@ -785,6 +785,8 @@ fn a_hangup_takes_the_temporary_take_with_it() {
 fn a_broken_pipe_takes_the_temporary_take_with_it() {
     let dir = tempfile::tempdir().expect("temp dir");
     let fake = common::lingering_fake_fluidsynth(dir.path());
+    let temporary = dir.path().join("passages");
+    std::fs::create_dir(&temporary).unwrap();
     let soundfont = common::fake_soundfont(&dir.path().join("chosen.sf2"));
 
     let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("mid"))
@@ -793,15 +795,18 @@ fn a_broken_pipe_takes_the_temporary_take_with_it() {
         .env("PATH", &fake.dir)
         .env_remove(battuta::rig::SOUNDFONT_ENV)
         .stdout(std::process::Stdio::null())
+        .env("TMPDIR", &temporary)
         .stderr(a_pipe_nobody_reads())
         .spawn()
         .expect("mid runs");
 
-    let argv = wait_for_argv(&fake.log);
-    let passage = std::path::PathBuf::from(argv.last().expect("a file was handed over"));
+    // The handler can reap FluidSynth before it has time to record its
+    // arguments. Inspect the directory where the passage would be left.
     let status = child.wait().expect("mid exits");
-
-    assert!(!passage.exists(), "a broken pipe left {passage:?} behind");
+    assert!(
+        std::fs::read_dir(&temporary).unwrap().next().is_none(),
+        "a broken pipe left a temporary Take"
+    );
     use std::os::unix::process::ExitStatusExt;
     assert_eq!(
         status.signal(),

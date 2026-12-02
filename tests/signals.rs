@@ -73,4 +73,47 @@ fn a_consumer_that_does_not_consent_keeps_its_own_signal_handlers() {
             "battuta took signal {signal} from a consumer that never offered it"
         );
     }
+    // Unwinding from the API's disclosure must also stop the child, without
+    // ever asking for process-wide signal handlers.
+    use std::os::unix::fs::PermissionsExt;
+    let marker = dir.path().join("child-pid");
+    let synth = fake.dir.join("fluidsynth");
+    std::fs::write(
+        &synth,
+        "#!/bin/sh\nprintf '%s' \"$$\" > \"$MARKER\"\nwhile :; do :; done\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&synth, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::env::set_var("MARKER", &marker);
+    let mut pid = None;
+    let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = battuta::rig::play(
+            std::path::Path::new(FIXTURE),
+            None,
+            Some(dir.path().join("chosen.sf2")),
+            &mut |_| {
+                pid = (0..600).find_map(|_| {
+                    let pid = std::fs::read_to_string(&marker)
+                        .ok()
+                        .and_then(|value| value.parse::<libc::pid_t>().ok());
+                    if pid.is_none() {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    pid
+                });
+                panic!("disclosure interrupted");
+            },
+        );
+    }));
+    assert!(unwind.is_err());
+    let pid = pid.expect("disclosure held a running synthesiser");
+    let alive = unsafe { libc::kill(pid, 0) } == 0;
+    if alive {
+        // The mutant or old implementation must leave no child behind.
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+            libc::waitpid(pid, ptr::null_mut(), 0);
+        }
+    }
+    assert!(!alive, "the library left its synthesiser running");
 }

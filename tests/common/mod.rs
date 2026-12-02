@@ -377,7 +377,7 @@ pub fn fake_fluidsynth(dir: &Path) -> FakeFluidsynth {
 /// A fake that keeps "playing" instead of returning, so that a test can catch
 /// `mid` in the middle of an audition — which is where an interrupt lands.
 pub fn lingering_fake_fluidsynth(dir: &Path) -> FakeFluidsynth {
-    fake(dir, "/bin/sleep 30")
+    fake(dir, "exec /bin/sleep 30")
 }
 
 /// A fake that does everything the ordinary one does and then fails.

@@ -1,7 +1,7 @@
 use crate::bars::BarRange;
 use crate::error::{Error, Result};
 use crate::take::Take;
-use crate::temporary::TemporaryTake;
+use crate::temporary::{Synthesiser, TemporaryTake};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -131,17 +131,8 @@ pub fn play(
         .transpose()?;
     let heard = passage.as_ref().map_or(take, TemporaryTake::path);
 
-    let mut child = Command::new("fluidsynth")
-        .args(rig.fluidsynth_args(heard))
-        .spawn()
-        // Not finding FluidSynth and failing to start the one that is there are
-        // different problems with different remedies, and neither is a problem
-        // with the Take — reporting either as a write failure would name the
-        // wrong thing to go and fix.
-        .map_err(|source| match source.kind() {
-            std::io::ErrorKind::NotFound => Error::NoFluidsynth,
-            _ => Error::FluidsynthUnusable(source),
-        })?;
+    let mut child =
+        Synthesiser::spawn(Command::new("fluidsynth").args(rig.fluidsynth_args(heard)))?;
 
     // Disclosed only once FluidSynth has actually started, so what the caller
     // is told is which Rig was used rather than which one would have been.

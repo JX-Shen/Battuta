@@ -18,10 +18,13 @@
 use crate::error::{Error, Result};
 use crate::take::Take;
 use std::ffi::CString;
+use std::io;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdout, Command, ExitStatus};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, Ordering};
 use std::sync::Once;
 
 /// A file on disk that removes itself: when this value drops, and when the
@@ -177,6 +180,10 @@ fn remember(path: &Path) -> Option<usize> {
 /// here. The signal is blocked for the length of this handler, so the raise
 /// lands the moment it returns.
 extern "C" fn remove_and_die(signal: libc::c_int) {
+    if STOPPING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    stop_synthesisers();
     for slot in &TO_REMOVE {
         let path = slot.swap(ptr::null_mut(), Ordering::AcqRel);
         if !path.is_null() {
@@ -210,16 +217,16 @@ static CONSENTED: AtomicBool = AtomicBool::new(false);
 /// die where it used to shut down cleanly.
 ///
 /// So it is asked for. `mid` consents in `main`, because `mid` owns its process.
-/// A consumer that does not consent keeps its own handlers and still has every
-/// temporary Take removed by `Drop`: on success, on failure, on an unwinding
+/// A consumer that does not consent keeps its own handlers and still has its synthesiser stopped and
+/// temporary files removed by `Drop`: on success, on failure, on an unwinding
 /// panic. What it gives up is the signal alone, and only for the seconds an
 /// audition is actually running.
 ///
 /// Calling this more than once, or from several threads, is harmless. Handlers
-/// are still installed lazily — at the first temporary Take rather than here —
+/// are still installed lazily — when there is a temporary file or synthesiser to clean up —
 /// so a process that consents and then never auditions anything has its signals
 /// left alone as well. See ADR-0006.
-pub fn remove_temporary_takes_on_signals() {
+pub fn clean_up_on_signals() {
     CONSENTED.store(true, Ordering::Release);
 }
 
@@ -243,7 +250,7 @@ fn install() {
         return;
     }
     INSTALLED.call_once(|| {
-        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGPIPE] {
+        for signal in STOP_SIGNALS {
             // SAFETY: `remove_and_die` calls only async-signal-safe functions.
             unsafe {
                 let mut current: libc::sigaction = std::mem::zeroed();
@@ -254,8 +261,209 @@ fn install() {
                 let mut ours: libc::sigaction = std::mem::zeroed();
                 ours.sa_sigaction = remove_and_die as *const () as libc::sighandler_t;
                 libc::sigemptyset(&mut ours.sa_mask);
+                for blocked in STOP_SIGNALS {
+                    libc::sigaddset(&mut ours.sa_mask, blocked);
+                }
                 libc::sigaction(signal, &ours, ptr::null_mut());
             }
         }
     });
+}
+
+/// A synthesiser process stays owned until it has been reaped (#103).
+pub(crate) struct Synthesiser {
+    child: Child,
+    slot: Option<usize>,
+    finished: bool,
+}
+
+impl Synthesiser {
+    pub(crate) fn spawn(command: &mut Command) -> Result<Self> {
+        install();
+        let mut slot = None;
+        let mut blocked = None;
+        if CONSENTED.load(Ordering::Acquire) {
+            let mask = StopSignals::block().map_err(Error::FluidsynthUnusable)?;
+            let index = CHILDREN
+                .iter()
+                .position(|entry| {
+                    entry
+                        .compare_exchange(0, -1, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                })
+                .ok_or_else(|| {
+                    Error::FluidsynthUnusable(io::Error::other("too many synthesisers running"))
+                })?;
+            if STOPPING.load(Ordering::SeqCst) {
+                CHILDREN[index].store(0, Ordering::SeqCst);
+                return Err(Error::FluidsynthUnusable(io::ErrorKind::Interrupted.into()));
+            }
+            slot = Some(index);
+            let previous = mask.0;
+            // SAFETY: only pthread_sigmask is called in the forked child.
+            unsafe {
+                command.pre_exec(move || StopSignals::set(&previous, ptr::null_mut()));
+            }
+            blocked = Some(mask);
+        }
+
+        let child = command.spawn().map_err(|source| match source.kind() {
+            io::ErrorKind::NotFound => Error::NoFluidsynth,
+            _ => Error::FluidsynthUnusable(source),
+        });
+        if let Some(index) = slot {
+            let pid = child.as_ref().map_or(0, |child| child.id() as libc::pid_t);
+            CHILDREN[index].store(pid, Ordering::SeqCst);
+        }
+        drop(blocked);
+        Ok(Self {
+            child: child?,
+            slot,
+            finished: false,
+        })
+    }
+
+    pub(crate) fn wait(&mut self) -> io::Result<ExitStatus> {
+        if self.slot.is_some() {
+            // Leave the exited child waitable until the registration belongs
+            // exclusively to this thread. Reaping first could recycle its PID
+            // while the signal handler could still send it a signal.
+            let mut info = std::mem::MaybeUninit::uninit();
+            loop {
+                // SAFETY: info points to writable storage and pid is our child.
+                let result = unsafe {
+                    libc::waitid(
+                        libc::P_PID,
+                        self.child.id() as libc::id_t,
+                        info.as_mut_ptr(),
+                        libc::WEXITED | libc::WNOWAIT,
+                    )
+                };
+                if result == 0 {
+                    break;
+                }
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    if error.raw_os_error() == Some(libc::ECHILD) {
+                        return self.finish(false);
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        self.finish(false)
+    }
+
+    pub(crate) fn stdout(&mut self) -> Option<ChildStdout> {
+        self.child.stdout.take()
+    }
+
+    fn finish(&mut self, terminate: bool) -> io::Result<ExitStatus> {
+        let mut blocked = None;
+        if let Some(index) = self.slot {
+            blocked = Some(StopSignals::block()?);
+            let pid = self.child.id() as libc::pid_t;
+            // A negative slot belongs to a thread that has blocked the stop
+            // signals. A handler on another thread waits for it to finish.
+            if CHILDREN[index]
+                .compare_exchange(pid, -pid, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                self.finished = true;
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+        }
+        if terminate && matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+        }
+        let status = self.child.wait();
+        if let Some(index) = self.slot.take() {
+            CHILDREN[index].store(0, Ordering::SeqCst);
+        }
+        drop(blocked);
+        self.finished = true;
+        status
+    }
+}
+
+impl Drop for Synthesiser {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = self.finish(true);
+        }
+    }
+}
+
+const STOP_SIGNALS: [libc::c_int; 4] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGPIPE];
+static STOPPING: AtomicBool = AtomicBool::new(false);
+static CHILDREN: [AtomicI32; SLOTS] = [const { AtomicI32::new(0) }; SLOTS];
+
+/// Block stop signals on this thread during registration or reaping, and
+/// restore the caller's mask when the operation is finished.
+struct StopSignals(libc::sigset_t);
+
+impl StopSignals {
+    fn block() -> io::Result<Self> {
+        // SAFETY: both masks have valid storage and are filled by libc.
+        unsafe {
+            let mut signals = std::mem::zeroed();
+            let mut previous = std::mem::zeroed();
+            libc::sigemptyset(&mut signals);
+            for signal in STOP_SIGNALS {
+                libc::sigaddset(&mut signals, signal);
+            }
+            let error = libc::pthread_sigmask(libc::SIG_BLOCK, &signals, &mut previous);
+            if error == 0 {
+                Ok(Self(previous))
+            } else {
+                Err(io::Error::from_raw_os_error(error))
+            }
+        }
+    }
+
+    fn set(mask: &libc::sigset_t, previous: *mut libc::sigset_t) -> io::Result<()> {
+        // SAFETY: callers provide a mask and either null or writable storage.
+        let error = unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, mask, previous) };
+        if error == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::from_raw_os_error(error))
+        }
+    }
+}
+
+impl Drop for StopSignals {
+    fn drop(&mut self) {
+        let _ = Self::set(&self.0, ptr::null_mut());
+    }
+}
+
+fn stop_synthesisers() {
+    for entry in &CHILDREN {
+        loop {
+            let pid = entry.load(Ordering::SeqCst);
+            if pid == 0 {
+                break;
+            }
+            if pid < 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            if entry
+                .compare_exchange(pid, 0, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                // SAFETY: this slot now belongs to the handler alone. The
+                // child PID cannot be recycled before its owner waits for it.
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                    while libc::waitpid(pid, ptr::null_mut(), 0) < 0
+                        && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
+                    {
+                    }
+                }
+                break;
+            }
+        }
+    }
 }

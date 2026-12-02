@@ -14,11 +14,12 @@ use crate::bars::BarRange;
 use crate::edit::same_file;
 use crate::error::{Error, Result};
 use crate::rig::{take_for_rig, Rig};
-use crate::temporary::{TemporaryFile, TemporaryTake};
+use crate::temporary::{Synthesiser, TemporaryFile, TemporaryTake};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 /// One rendering: which Take, how much of it, through which Rig, into which
 /// file, and what that file says it was made from.
@@ -114,13 +115,9 @@ pub fn render(
     };
     let wav = TemporaryFile::beside(output, ".wav").map_err(written)?;
 
-    let mut child = Command::new("fluidsynth")
-        .args(rig.fluidsynth_render_args(rendered, wav.path()))
-        .spawn()
-        .map_err(|source| match source.kind() {
-            std::io::ErrorKind::NotFound => Error::NoFluidsynth,
-            _ => Error::FluidsynthUnusable(source),
-        })?;
+    let mut child = Synthesiser::spawn(
+        Command::new("fluidsynth").args(rig.fluidsynth_render_args(rendered, wav.path())),
+    )?;
     disclose(&rig);
     let status = child.wait().map_err(Error::FluidsynthUnusable)?;
     if !status.success() {
@@ -236,14 +233,21 @@ fn sha256_of(path: &Path) -> Result<String> {
 /// anything installed beside it: the runtime version is the library that does
 /// the synthesis.
 fn fluidsynth_version() -> Result<String> {
-    let answered = Command::new("fluidsynth")
-        .arg("--version")
-        .output()
-        .map_err(|source| match source.kind() {
-            std::io::ErrorKind::NotFound => Error::NoFluidsynth,
-            _ => Error::FluidsynthUnusable(source),
-        })?;
-    let text = String::from_utf8_lossy(&answered.stdout).into_owned();
+    let mut child = Synthesiser::spawn(
+        Command::new("fluidsynth")
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null()),
+    )?;
+    let mut answered = Vec::new();
+    child
+        .stdout()
+        .expect("FluidSynth stdout is piped")
+        .read_to_end(&mut answered)
+        .map_err(Error::FluidsynthUnusable)?;
+    child.wait().map_err(Error::FluidsynthUnusable)?;
+    let text = String::from_utf8_lossy(&answered).into_owned();
     text.lines()
         .find_map(|line| line.split_once("runtime version "))
         .and_then(|(_, rest)| rest.split_whitespace().next())
