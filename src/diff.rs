@@ -344,6 +344,7 @@ pub struct NoteChange {
 /// from the one command whose job is to reveal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive] // #107
 pub enum Change {
     Pitch,
     Start,

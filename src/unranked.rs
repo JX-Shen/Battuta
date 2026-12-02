@@ -68,6 +68,7 @@ pub struct Unranked {
 /// **Rank** makes about itself in `GLOSSARY.md`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive] // #107
 pub enum State {
     Program,
     Controller,
@@ -78,6 +79,7 @@ pub enum State {
 /// What a channel-state event is left unordered against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive] // #107
 pub enum Against {
     /// Strikes of its own channel. Those notes sound under the state before it
     /// or the state it sets, depending on the player.

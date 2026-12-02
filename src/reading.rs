@@ -26,6 +26,7 @@ pub struct Candidate<T> {
 /// value — #63. Only a Controller reading is ever one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive] // #107
 pub enum Reading<T, C = T> {
     Unstated,
     Determinate { value: T },

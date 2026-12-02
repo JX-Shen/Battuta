@@ -21,6 +21,7 @@ use std::collections::{BTreeMap, HashMap};
 /// what a channel carries, then what is written beside the music.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive] // #107
 pub enum Uncompared {
     TimeSignature,
     KeySignature,

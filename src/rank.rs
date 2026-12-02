@@ -37,6 +37,7 @@ const DAMPER: u8 = 64;
 /// name has the rule. Both are ADR-0008's own, in its own words.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive] // #107
 pub enum RankedPairKind {
     /// A program change and the strikes of its channel at its Tick. The Program
     /// is met first: a note has to sound on the instrument the Take names.

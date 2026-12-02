@@ -40,6 +40,7 @@ impl UnreachableDifference {
 /// The kind of event or coordinate a difference concerns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive] // #107
 pub enum UnreachableKind {
     Ppq,
     Header,

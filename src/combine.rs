@@ -47,6 +47,7 @@ pub struct Combined {
 /// Which field of a note a request or a demand is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive] // #107
 pub enum Field {
     Velocity,
     Duration,
@@ -80,6 +81,7 @@ pub struct TrackEnd {
 /// What two sides demand of one note that cannot both be done.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
+#[non_exhaustive] // #107
 pub enum Conflict {
     /// Two different values for one field.
     Field {

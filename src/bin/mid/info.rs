@@ -139,6 +139,7 @@ fn elapsed(times: &battuta::ElapsedTimes, length_ticks: u32) -> String {
         Err(NoElapsedTime::TempoIndeterminate { from }) => {
             format!("elapsed time stops at tick {from}: the tempo there is indeterminate")
         }
+        Err(_) => "no elapsed time".to_string(),
     }
 }
 
@@ -149,9 +150,7 @@ fn no_bars(reason: Option<battuta::NoBars>) -> &'static str {
         Some(NoBars::NoTimeSignature) => "bars need one stated time signature",
         Some(NoBars::TimeSignatureStartsLate) => "bars need a time signature stated at tick 0",
         Some(NoBars::TimeSignatureChanges) => "bars need one time signature throughout",
-        Some(NoBars::TimeSignatureWithNoBeats | NoBars::BarNotWholeTicks) | None => {
-            "bars cannot be derived; mid inspect --bars says why"
-        }
+        _ => "bars cannot be derived; mid inspect --bars says why",
     }
 }
 

@@ -14,6 +14,7 @@ use crate::Result;
 ///
 /// Carries no wording (ADR-0005) — #73.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive] // #107
 pub enum NoElapsedTime {
     /// The Take states no tempo anywhere.
     NoTempo,

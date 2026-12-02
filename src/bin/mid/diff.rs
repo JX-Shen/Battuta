@@ -496,6 +496,7 @@ fn stated(change: &battuta::diff::NoteChange, readings: &crate::wording::Reading
                 "velocity {} -> {}",
                 change.before.velocity, change.after.velocity
             ),
+            _ => "unrecognised note change".to_string(),
         })
         .collect::<Vec<_>>()
         .join(", ")

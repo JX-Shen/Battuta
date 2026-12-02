@@ -32,6 +32,7 @@ pub struct EditSet {
 /// number was wrong; kept wide, the number is reported as itself.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[non_exhaustive] // #107
 pub enum Edit {
     SetVelocity {
         id: NoteId,

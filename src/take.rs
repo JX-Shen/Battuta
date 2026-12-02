@@ -64,6 +64,7 @@ pub struct Info {
 
 /// Why a Take has no Bar lines: each of the refusals `--bars` reports, as data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive] // #107
 pub enum NoBars {
     /// `Error::NoTimeSignature`.
     NoTimeSignature,

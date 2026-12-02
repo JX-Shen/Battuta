@@ -275,10 +275,12 @@ pub fn rank_difference(difference: &battuta::RankDisagreement) -> String {
         let state = match difference.pair {
             battuta::RankedPairKind::ProgramBeforeStrike => "program",
             battuta::RankedPairKind::DamperAfterRelease => "CC64",
+            _ => "state",
         };
         let event = match difference.pair {
             battuta::RankedPairKind::ProgramBeforeStrike => "strike",
             battuta::RankedPairKind::DamperAfterRelease => "release",
+            _ => "event",
         };
         let direction = |state_first| {
             if state_first {
@@ -471,6 +473,7 @@ pub fn state_reading<T, C>(
             )
         }
         battuta::Reading::Reset { at } => reset(readings, *at),
+        _ => "unrecognised reading".to_string(),
     }
 }
 
@@ -1132,11 +1135,13 @@ pub fn unranked(readings: &Readings, row: &battuta::Unranked) -> String {
         (battuta::State::Program, _) => "the program change".to_string(),
         (battuta::State::Bend, _) => "the bend".to_string(),
         (battuta::State::Tempo, _) => "the tempo".to_string(),
+        _ => "the state change".to_string(),
     };
     let against_track = track(row.against_track, &row.against_track_names);
     let against = match row.against {
         battuta::Against::Notes => format!("notes of that channel on {against_track}"),
         battuta::Against::Value => format!("a different value for it on {against_track}"),
+        _ => format!("an event on {against_track}"),
     };
     let on = track(row.track, &row.track_names);
     match row.channel {
@@ -1226,6 +1231,7 @@ fn uncompared(kind: battuta::Uncompared) -> &'static str {
         Uncompared::TrackName => "track name",
         Uncompared::EndOfTrack => "end of track",
         Uncompared::Other => "other event",
+        _ => "unrecognised content kind",
     }
 }
 
@@ -1247,6 +1253,7 @@ fn field(field: battuta::Field) -> &'static str {
     match field {
         battuta::Field::Velocity => "velocity",
         battuta::Field::Duration => "duration",
+        _ => "unrecognised field",
     }
 }
 
@@ -1328,6 +1335,7 @@ pub fn conflict(conflict: &battuta::Conflict) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
+        _ => "conflict: unrecognised kind".to_string(),
     }
 }
 
@@ -1414,6 +1422,7 @@ pub fn unreachable_difference(difference: &battuta::derive::UnreachableDifferenc
         UnreachableKind::EventOrder => "event order",
         UnreachableKind::Unranked => "order across tracks",
         UnreachableKind::Uncompared(kind) => uncompared(kind),
+        _ => "unrecognised difference kind",
     };
     match (difference.track, difference.tick) {
         (Some(track), Some(tick)) => format!("{kind} on track {track} at Tick {tick}"),
