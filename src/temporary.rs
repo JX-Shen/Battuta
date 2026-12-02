@@ -226,6 +226,8 @@ static CONSENTED: AtomicBool = AtomicBool::new(false);
 /// are still installed lazily — when there is a temporary file or synthesiser to clean up —
 /// so a process that consents and then never auditions anything has its signals
 /// left alone as well. See ADR-0006.
+/// Automatic SIGCHLD reaping and wildcard child reaping are unsupported because
+/// Battuta needs to reap the synthesisers it starts.
 pub fn clean_up_on_signals() {
     CONSENTED.store(true, Ordering::Release);
 }
