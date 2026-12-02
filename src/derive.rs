@@ -1055,7 +1055,7 @@ fn channel_order_differences<'a>(
 }
 
 /// Controller addresses at this track and Tick whose last statement is
-/// followed by Reset All Controllers (#63, #91).
+/// followed by an applicable Reset All Controllers (#63, #91, #108).
 fn reset_controllers(events: &[TrackEventKind<'_>]) -> BTreeSet<Statement> {
     let mut resets = BTreeSet::new();
     let mut seen = BTreeSet::new();
@@ -1069,7 +1069,7 @@ fn reset_controllers(events: &[TrackEventKind<'_>]) -> BTreeSet<Statement> {
                 resets.insert(statement.channel);
             }
             ChannelState::Controller(number)
-                if number < FIRST_CHANNEL_MODE
+                if crate::rank::resets_controller(number)
                     && seen.insert(statement)
                     && resets.contains(&statement.channel) =>
             {

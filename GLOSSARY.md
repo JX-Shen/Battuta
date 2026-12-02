@@ -456,15 +456,12 @@ and are instructions rather than settings. None of them is a Controller, and no
 Edit reaches one.
 
 One of them still changes what a Controller reading can say. Reset All
-Controllers (CC121) sets no value of its own, but it ends the value in force of
-every Controller its channel holds, so a reading taken across it is not empty
-but stale. After one, each Controller the channel held reads as **reset**, naming
-where the reset is, until the Take states that Controller again — a fourth
-reading beside unstated, determinate and indeterminate. A reset reading asserts
-no value: what each Controller returns to is the synthesiser's to decide, and so
-the **Rig**'s; that the reset was sent is in the file. A Controller nothing had
-set before the reset is still unstated after it. See #63, which corrected #13 on
-this.
+Controllers (CC121) ends the values in force for the Controllers specified
+by RP-015. Other Controllers keep their values in force. An affected Controller
+reads as **reset**, naming where the reset is, until the Take states that
+Controller again — a fourth reading beside unstated, determinate and
+indeterminate. A reset reading asserts no value. A Controller nothing had set
+before the reset is still unstated after it. See #63 and #108.
 
 The others happen and are over as far as any Controller is concerned, and leave
 nothing a Controller reading has to answer for. A Take's own, CC121 among them,

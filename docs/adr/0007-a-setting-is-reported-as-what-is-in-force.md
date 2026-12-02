@@ -78,10 +78,10 @@ ranked against. See #42.
 construction.** MIDI's channel mode messages — All Notes Off and its neighbours
 — ride on the control change event type and are instructions rather than
 settings, so none of them is reported as one. One of them still bears on a
-setting: Reset All Controllers ends the value in force of every Controller its
-channel holds, so a Controller reading taken across one reports the reset and
-where it is, and no value, because the value it leaves is the Rig's (#63). The
-rest happen and are over. Nothing here has anything to say about them, which is
+setting: Reset All Controllers ends the values in force of the Controllers
+specified by RP-015. An affected Controller reading reports the reset and
+where it is, without reporting a value (#63, #108). The rest happen and are
+over. Nothing here has anything to say about them, which is
 a hole rather than an oversight, and it is recorded and pinned by a fixture in
 #13. That `diff` names them where two Takes differ in them is ADR-0009's
 disclosure, not a reading (#62).
@@ -150,17 +150,21 @@ One sentence was wrong, and it was not the principle.
 **It said every channel mode message happens and is over, and one does not.**
 *Consequences* put all of 120 to 127 outside every command, on the ground that
 an instruction leaves nothing in force. That holds for what each of them *is* —
-none is a setting — and failed for what one of them *does*. Reset All
-Controllers ends the value in force of every Controller its channel holds, so
-`mid inspect` went on reporting the value stated before a CC121 as in force
-after it, `mid diff` said nothing about a CC121 that changed what a Controller
+none is a setting — and failed for what one of them *does*. #63 treated Reset
+All Controllers as ending the value in force of every Controller its channel
+held. Before #63, `mid inspect` went on reporting the value stated before a CC121
+as in force after it, `mid diff` said nothing about a CC121 that changed what a Controller
 held, and `mid play` heard the reset all along. The reading across it was not
 empty but stale, which is this record's own failure — the value reported was not
 the value in force.
 
 The principle needed no change: a reading reports what is in force, and after a
-reset that is *reset*, with where it happened, and no value — the value it
-leaves is the synthesiser's, so asserting one would be describing the Piece with
-a Rig fact. The sentence now separates what a channel mode message is from what
-CC121 does. The others are still read as nothing, and the hole #13 pinned is
+reset that is *reset*, with where it happened, and no value. #63 held that
+asserting a value would describe the Piece with a Rig fact. The amendment
+separated what a channel mode message is from what CC121 does. The others are
+still read as nothing, and the hole #13 pinned is
 still there for them. Amended 2026-10-16.
+
+Amended 2026-12-02 by #108. The owner ruled that RP-015 belongs to the Piece, so
+the reset ends only the Controller values RP-015 specifies and the reading
+continues to give the position of the reset without a value.

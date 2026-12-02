@@ -185,6 +185,23 @@ fn swapping_tempo_statements_changes_the_final_tempo() {
 }
 
 #[test]
+fn swapping_volume_and_reset_derives_no_edits_in_either_direction() {
+    use common::{build_state_tracks, control_change};
+
+    let dir = tempfile::tempdir().unwrap();
+    let reset = control_change(0, 121, 0);
+    let volume = control_change(0, 7, 90);
+    let a = build_state_tracks(&dir.path().join("a.mid"), &[vec![volume, reset]]);
+    let b = build_state_tracks(&dir.path().join("b.mid"), &[vec![reset, volume]]);
+    let edits = dir.path().join("derived.json");
+
+    for (before, after) in [(&a, &b), (&b, &a)] {
+        derive(before, after, &edits).success();
+        assert_eq!(read_edits(&edits), json!({"edits": []}));
+    }
+}
+
+#[test]
 fn controller_reset_order_changes_the_value_in_force() {
     use common::{build_state_tracks, control_change, event_stream};
 

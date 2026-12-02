@@ -95,9 +95,8 @@ pub struct Controllers {
 /// `fixtures/expressive.mid` pins it. See ADR-0007, #13 and #63.
 pub const FIRST_CHANNEL_MODE: u8 = 120;
 
-/// The channel mode message a Controller reading answers for: it ends the
-/// value in force of every Controller its channel holds, so a reading across
-/// it reads as reset — #63.
+/// The channel mode message that ends the values in force for Controllers
+/// reset by RP-015 (#63, #108).
 pub(crate) const RESET_ALL_CONTROLLERS: u8 = 121;
 
 /// One place a Take states a Controller, and which event of its track says so.
@@ -133,8 +132,8 @@ pub(crate) struct ResetEvent {
 }
 
 /// Everything one address is told, in the order a synthesiser meets it within
-/// each track: each statement of it as its value, and each reset of its channel
-/// as no value.
+/// each track: each statement of it as its value, and each applicable reset of
+/// its channel as no value.
 ///
 /// A reset ends only what is in force, so one before the address is first
 /// stated is left out: a Controller nothing had set is still unstated after
@@ -162,12 +161,13 @@ pub(crate) fn said(
             )
         })
         .collect();
+    let affected_by_reset = crate::rank::resets_controller(controller);
     ordered_effects(
         said.into_iter()
             .chain(
                 resets
                     .iter()
-                    .filter(|reset| reset.channel == channel)
+                    .filter(|reset| affected_by_reset && reset.channel == channel)
                     .map(|reset| {
                         (
                             reset.event,

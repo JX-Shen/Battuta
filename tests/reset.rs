@@ -1,9 +1,7 @@
 //! A Reset All Controllers, and the Controller readings taken across one — #63.
 //!
-//! CC121 is a channel mode message and not a Controller, but it ends the value
-//! in force of every Controller its channel holds. A reading across it reports
-//! the reset, naming where it is, and asserts no value: what the channel
-//! returns to is the synthesiser's.
+//! CC121 ends the values in force for Controllers reset by RP-015 (#108).
+//! A reading across an applicable reset names where it is and asserts no value.
 //!
 //! Every expected result is a literal over a Take built here, or read out of
 //! `fixtures/expressive.mid` with `midly`.
@@ -196,6 +194,97 @@ bar 4 beat 1  track 3  G2  velocity 55  duration 1440  t3:c2:p43:s4320:n0
             "a passage that holds no value for CC11 has no {extreme}"
         );
     }
+}
+
+#[test]
+fn inspect_resets_expression_and_keeps_volume_in_force() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = take(
+        dir.path(),
+        "reset.mid",
+        &[vec![
+            (0, control(0, 7, 90)),
+            (0, control(0, 11, 60)),
+            (1920, reset(0)),
+        ]],
+    );
+    let path = source.to_str().unwrap();
+    let listing = json(&["inspect", path, "--bars", "2:2", "--json"]);
+    assert_eq!(
+        controller(&listing, 0, 7)["value"],
+        json!({"kind": "determinate", "value": 90})
+    );
+    assert_eq!(
+        controller(&listing, 0, 11)["value"],
+        json!({"kind": "reset", "at": 1920})
+    );
+    let human = common::human_output(&["inspect", path, "--bars", "2:2"]);
+    assert!(
+        human
+            .lines()
+            .any(|line| line.starts_with("channel 0  CC7 ") && line.ends_with("90")),
+        "{human}"
+    );
+    assert!(
+        human
+            .lines()
+            .any(|line| line.starts_with("channel 0  CC11 ")
+                && line.ends_with("reset at bar 2 beat 1 (Reset All Controllers)")),
+        "{human}"
+    );
+}
+
+#[test]
+fn diff_reports_a_reset_for_expression_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut events = vec![(0, control(0, 7, 90)), (0, control(0, 11, 60))];
+    let before = take(dir.path(), "before.mid", &[events.clone()]);
+    events.push((1920, reset(0)));
+    let after = take(dir.path(), "after.mid", &[events]);
+    let result = json(&[
+        "diff",
+        before.to_str().unwrap(),
+        after.to_str().unwrap(),
+        "--json",
+    ]);
+    let changes = result["controllers"].as_array().unwrap();
+    assert_eq!(changes.len(), 1, "{result}");
+    assert_eq!(changes[0]["controller"], 11);
+    assert_eq!(changes[0]["before"]["at_start"], 60);
+    assert_eq!(changes[0]["after"]["at_start"], Value::Null);
+    assert_eq!(changes[0]["after"]["reset_at_start"], 1920);
+}
+
+#[test]
+fn passage_inherits_unlisted_controllers_across_a_reset_on_another_track() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = take(
+        dir.path(),
+        "before.mid",
+        &[
+            vec![
+                (0, control(0, 7, 90)),
+                (0, control(0, 10, 33)),
+                (0, control(0, 0, 8)),
+            ],
+            vec![(480, reset(0))],
+        ],
+    );
+    let passage = battuta::Take::read(&source)
+        .unwrap()
+        .passage("2:2".parse().unwrap())
+        .unwrap();
+    let path = dir.path().join("passage.mid");
+    passage.write(&path).unwrap();
+    assert_eq!(
+        raw_controls(&path),
+        vec![
+            (1, 0, 0, 7, 90),
+            (1, 0, 0, 10, 33),
+            (1, 0, 0, 0, 8),
+            (2, 0, 0, 121, 0)
+        ]
+    );
 }
 
 /// The line `inspect` prints for channel 0's CC11, out of the whole output.
@@ -480,7 +569,7 @@ fn a_reset_ends_only_what_is_in_force() {
         "opening.mid",
         &[vec![
             (0, reset(0)),
-            (0, control(0, 7, 100)),
+            (0, control(0, 1, 100)),
             (0, strike(60)),
             (480, release(60)),
             (1920, reset(0)),
@@ -493,13 +582,13 @@ fn a_reset_ends_only_what_is_in_force() {
         common::human_output(&["inspect", path, "--bars", "1:1"])
             .lines()
             .nth(2),
-        Some("channel 0  CC7 (channel volume)  100"),
+        Some("channel 0  CC1 (modulation wheel or lever)  100"),
         "the reset written before the statement at one Tick ends nothing"
     );
 
     let listing = json(&["inspect", path, "--bars", "2:3", "--json"]);
     assert_eq!(
-        controller(&listing, 0, 7)["value"],
+        controller(&listing, 0, 1)["value"],
         json!({"kind": "reset", "at": 1920})
     );
     assert_eq!(
@@ -574,6 +663,22 @@ fn raw_controls(path: &Path) -> Vec<(usize, u32, u8, u8, u8)> {
         }
     }
     found
+}
+
+#[test]
+fn a_volume_edit_opposite_a_reset_needs_no_order_allowance() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = common::build_state_tracks(
+        &dir.path().join("source.mid"),
+        &[vec![(0, control(0, 7, 90))], vec![(480, reset(0))]],
+    );
+    let edit =
+        r#"{"kind":"set_controller","track":0,"channel":0,"controller":7,"tick":480,"value":70}"#;
+    let output = common::apply_state_case(&source, edit, &[], true);
+    assert_eq!(
+        raw_controls(&output),
+        vec![(0, 0, 0, 7, 90), (0, 480, 0, 7, 70), (1, 480, 0, 121, 0)]
+    );
 }
 
 #[test]

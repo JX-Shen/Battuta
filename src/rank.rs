@@ -297,6 +297,10 @@ const RESET_CONTROLLERS: [(u8, u8); 10] = [
     (101, 127),
 ];
 
+pub(crate) fn resets_controller(number: u8) -> bool {
+    RESET_CONTROLLERS.iter().any(|&(reset, _)| reset == number)
+}
+
 impl Part {
     fn of(message: &MidiMessage) -> Option<Self> {
         Some(match *message {
@@ -322,9 +326,7 @@ impl Part {
             ALL_SOUND_OFF => Self::AllSoundOff,
             ALL_NOTES_OFF => Self::AllNotesOff,
             crate::controller::RESET_ALL_CONTROLLERS => Self::ResetControllers,
-            _ if RESET_CONTROLLERS.iter().any(|&(reset, _)| reset == number) => {
-                Self::Controller(number)
-            }
+            _ if resets_controller(number) => Self::Controller(number),
             _ => return None,
         })
     }

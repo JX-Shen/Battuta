@@ -61,10 +61,10 @@ use std::path::PathBuf;
 /// `--json` each side carries `at_start`, `at_end`, `peak`, `peak_at`, `lowest`
 /// and `lowest_at`.
 ///
-/// A Reset All Controllers (CC121) is compared as a state: after one, a
-/// Controller its channel held reads as reset until the Take states it again,
-/// and a reset differs from every value and from `unstated`, while two resets
-/// agree wherever each was sent. A side says a reset where it happens — `100 ->
+/// Reset All Controllers (CC121) resets the Controllers listed by RP-015 and
+/// leaves other Controller values in force. An affected Controller reads as
+/// reset until restated. A reset differs from every value and from `unstated`,
+/// while two resets agree wherever each was sent. A side says a reset where it happens — `100 ->
 /// reset at bar 3 beat 1+120 (Reset All Controllers)`. This continuing-state
 /// reading gives the reset's location without substituting a Controller value. A
 /// side's extremes and resets are said in the order they happen, and an extreme

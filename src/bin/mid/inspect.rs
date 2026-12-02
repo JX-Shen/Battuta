@@ -38,12 +38,12 @@ use std::path::PathBuf;
 /// as Controllers; `mid` does not convert them into a bend in semitones. Where
 /// the file states no range, it depends on the Rig.
 ///
-/// After a Reset All Controllers (CC121), each Controller its channel held reads
-/// as reset, with where the reset is, until the Take states that Controller
-/// again: `reset at bar 3 beat 1+120 (Reset All Controllers)`. A reset reading
-/// states no value, because what a reset returns a Controller to is the
-/// synthesiser's. A reset inside the passage is said on the Controller's row,
-/// beside its extremes. In JSON the reading is `{"kind": "reset", "at": TICK}`,
+/// Reset All Controllers (CC121) resets the Controllers listed by RP-015 and
+/// leaves other Controller values in force. Affected Controllers read as reset
+/// until restated, with the reset's position and no value, for example
+/// `reset at bar 3 beat 1+120 (Reset All Controllers)`. A reset inside the passage
+/// is said on the Controller's row, beside its extremes. In JSON the reading is
+/// `{"kind": "reset", "at": TICK}`,
 /// a Controller's `resets` lists the Ticks of those inside the passage, and its
 /// `peak` and `lowest` are `no_value` where the passage holds no value at all.
 ///

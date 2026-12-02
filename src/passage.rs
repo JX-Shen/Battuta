@@ -130,7 +130,7 @@ fn keeps_the_orders_the_take_stated(landings: &[Landing]) -> Result<()> {
                 });
             }
             if let Some((State::Controller, Some(controller), _)) = state.state {
-                if other.reset {
+                if other.reset && rank::resets_controller(controller) {
                     return Err(Error::PassageWouldLoseControllerResetOrder {
                         controller,
                         channel: state.channel.expect("a Controller channel"),

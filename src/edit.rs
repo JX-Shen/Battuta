@@ -889,14 +889,16 @@ fn stay_rankable(
     let timelines: BTreeMap<_, _> = statements
         .into_iter()
         .map(|(statement, mut values)| {
-            let timeline = if matches!(statement.state, ChannelState::Controller(_)) {
-                values.extend(
-                    resets
-                        .get(&statement.channel)
-                        .into_iter()
-                        .flatten()
-                        .cloned(),
-                );
+            let timeline = if let ChannelState::Controller(number) = statement.state {
+                if crate::rank::resets_controller(number) {
+                    values.extend(
+                        resets
+                            .get(&statement.channel)
+                            .into_iter()
+                            .flatten()
+                            .cloned(),
+                    );
+                }
                 crate::controller::timeline(&crate::controller::ordered_effects(values))
             } else {
                 Timeline::read(values.into_iter().map(|(_, candidate)| candidate))
