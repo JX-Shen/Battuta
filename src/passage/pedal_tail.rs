@@ -21,6 +21,12 @@ struct Event {
     key: Option<u8>,
 }
 
+impl Event {
+    fn place(&self) -> (u32, usize, usize) {
+        (self.tick, self.track, self.index)
+    }
+}
+
 pub(super) fn sounding_end(
     tracks: &[Vec<TrackEvent<'_>>],
     notes: &[&Note],
@@ -74,6 +80,11 @@ pub(super) fn sounding_end(
         }
     }
 
+    for (events, engaged) in timeline.iter_mut().zip(engaged) {
+        if engaged {
+            events.sort_unstable_by_key(Event::place);
+        }
+    }
     let mut closing = None;
     for note in notes {
         let release = note.start + note.duration;
@@ -92,12 +103,12 @@ pub(super) fn sounding_end(
 }
 
 fn note_end(note: &Note, release: u32, timeline: &[Event]) -> Option<u32> {
-    let mut events: Vec<_> = timeline
+    let mut channel = timeline
         .iter()
-        .filter(|event| event.key.is_none_or(|key| key == note.pitch))
         .copied()
-        .collect();
-    events.extend([
+        .filter(|event| event.key.is_none_or(|key| key == note.pitch))
+        .peekable();
+    let mut own = [
         Event {
             tick: note.start,
             track: note.track,
@@ -112,15 +123,35 @@ fn note_end(note: &Note, release: u32, timeline: &[Event]) -> Option<u32> {
             action: Action::Release,
             key: None,
         },
-    ]);
-    events.sort_unstable_by_key(|event| (event.tick, event.track, event.index));
+    ]
+    .into_iter()
+    .peekable();
+    let mut events = std::iter::from_fn(|| {
+        if own.peek().is_some_and(|note_event| {
+            channel
+                .peek()
+                .is_none_or(|event| note_event.place() < event.place())
+        }) {
+            own.next()
+        } else {
+            channel.next()
+        }
+    })
+    .peekable();
 
     let mut states = HashSet::from([State::default()]);
-    for events in events.chunk_by(|a, b| a.tick == b.tick) {
-        states = at_tick(states, events);
-        if states.iter().all(|state| state.voice == Voice::Stopped) {
-            return Some(events[0].tick);
+    let mut batch = Vec::new();
+    while let Some(event) = events.next() {
+        let tick = event.tick;
+        batch.push(event);
+        while let Some(other) = events.next_if(|event| event.tick == tick) {
+            batch.push(other);
         }
+        states = at_tick(states, &batch);
+        if states.iter().all(|state| state.voice == Voice::Stopped) {
+            return Some(tick);
+        }
+        batch.clear();
     }
     None
 }
