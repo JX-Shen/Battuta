@@ -104,6 +104,15 @@ impl Take {
     /// reason `stated_controllers` is: nothing obliges an export to put a
     /// channel's bends on the track whose notes play through it.
     pub fn stated_bends(&self) -> Result<Vec<StatedBend>> {
+        self.bend_events(false)
+    }
+
+    // CC121 contributes to the effective reading at its written position (#110).
+    pub(crate) fn effective_bends(&self) -> Result<Vec<StatedBend>> {
+        self.bend_events(true)
+    }
+
+    fn bend_events(&self, include_resets: bool) -> Result<Vec<StatedBend>> {
         let smf = self.smf()?;
         let mut found = Vec::new();
 
@@ -112,19 +121,26 @@ impl Take {
             let mut tick = 0u32;
             for event in events {
                 tick += event.delta.as_int();
-                if let TrackEventKind::Midi {
-                    channel,
-                    message: MidiMessage::PitchBend { bend },
-                } = event.kind
-                {
-                    found.push(StatedBend {
-                        track,
-                        track_names: name.clone(),
-                        channel: channel.as_int(),
-                        tick,
-                        value: bend.as_int(),
-                    });
-                }
+                let TrackEventKind::Midi { channel, message } = event.kind else {
+                    continue;
+                };
+                let value = match message {
+                    MidiMessage::PitchBend { bend } => bend.as_int(),
+                    MidiMessage::Controller { controller, .. }
+                        if include_resets
+                            && controller.as_int() == crate::controller::RESET_ALL_CONTROLLERS =>
+                    {
+                        crate::rank::RESET_BEND
+                    }
+                    _ => continue,
+                };
+                found.push(StatedBend {
+                    track,
+                    track_names: name.clone(),
+                    channel: channel.as_int(),
+                    tick,
+                    value,
+                });
             }
         }
 
@@ -152,7 +168,7 @@ impl Take {
         let start = span.map_or(0, |span| span.start);
         let end = span.map(|span| span.end);
 
-        let all = self.stated_bends()?;
+        let all = self.effective_bends()?;
 
         let mut channels: Vec<_> = all
             .iter()
@@ -211,7 +227,8 @@ impl Take {
                 unranked,
             });
         }
-        let stated = all
+        let stated = self
+            .stated_bends()?
             .into_iter()
             .filter(|stated| start < stated.tick && end.is_none_or(|end| stated.tick < end))
             .collect();

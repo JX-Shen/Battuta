@@ -200,6 +200,20 @@ impl Statement {
                 _ => false,
             }
     }
+
+    /// A reset also writes the affected Controller for placement (#110).
+    fn is_written_by(self, kind: &TrackEventKind) -> bool {
+        self.is_stated_by(kind)
+            || matches!(
+                (self.state, kind),
+                (ChannelState::Controller(number), TrackEventKind::Midi {
+                    channel,
+                    message: MidiMessage::Controller { controller, .. },
+                }) if channel.as_int() == self.channel
+                    && controller.as_int() == crate::controller::RESET_ALL_CONTROLLERS
+                    && rank::resets_controller(number)
+            )
+    }
 }
 
 /// Input provenance for deciding whether a cross-track causal pair is new.
@@ -783,7 +797,7 @@ impl<'a> Rewrite<'a> {
         //    Edit's value is not the one in force.
         let after = self
             .sharing(placing)
-            .filter(|slot| statement.is_stated_by(&slot.kind))
+            .filter(|slot| statement.is_written_by(&slot.kind))
             .map(|slot| slot.rank)
             .max();
         // 2. Find the first reader or strike after the same-address statement.
@@ -913,7 +927,7 @@ impl<'a> Rewrite<'a> {
     ) -> Result<()> {
         let governs_from = self
             .sharing(index)
-            .filter(|other| other.rank < slot.rank && statement.is_stated_by(&other.kind))
+            .filter(|other| other.rank < slot.rank && statement.is_written_by(&other.kind))
             .map(|other| other.rank)
             .max();
         for behind in self.sharing(index).filter(|behind| {

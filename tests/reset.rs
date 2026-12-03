@@ -175,6 +175,8 @@ no programs stated
 channel 0  CC11 (expression controller)          reset at bar 3 beat 1+120 (Reset All Controllers)
 channel 1  CC64 (damper pedal on/off (sustain))  0
 
+channel 0  bend  0
+
 bar 4 beat 1  track 1  D5  velocity 70  duration 1440  t1:c0:p74:s4320:n0
 bar 4 beat 1  track 2  F4  velocity 60  duration 480   t2:c1:p65:s4320:n0
 bar 4 beat 1  track 3  G2  velocity 55  duration 1440  t3:c2:p43:s4320:n0
@@ -378,6 +380,7 @@ fn diff_reports_a_reset_as_a_controller_difference() {
         common::human_output(&["diff", common::EXPRESSIVE, path]),
         "controller  bar 3 beat 1+120 onwards  channel 0  CC11 (expression controller)  \
          100 -> reset at bar 3 beat 1+120 (Reset All Controllers)\n\
+         bend        bar 3 beat 1+120 onwards  channel 0  unstated -> 0\n\
          not compared: channel mode message (before 1, after 2)\n"
     );
 
@@ -431,6 +434,7 @@ fn a_reset_inside_a_span_is_said_on_its_side() {
 controller  bar 1 beat 1 onwards  channel 0  CC11 (expression controller)
   before    90
   after     100, reset at bar 2 beat 1 (Reset All Controllers), ends at 100
+bend        bar 2 beat 1 onwards  channel 0  unstated -> 0
 not compared: channel mode message (before 0, after 1)
 "
     );
@@ -480,6 +484,7 @@ fn a_span_side_states_its_reset_in_time_order_and_no_fall_across_it() {
 controller  bar 1 beat 1+300 onwards  channel 0  CC11 (expression controller)
   before    20
   after     10, reset at bar 1 beat 2+120 (Reset All Controllers), lowest 5 at bar 1 beat 2+420, ends at 5
+bend        bar 1 beat 2+120 onwards  channel 0  unstated -> 0
 not compared: channel mode message (before 0, after 1)
 "
     );
@@ -508,6 +513,7 @@ not compared: channel mode message (before 0, after 1)
 controller  bar 1 beat 1+300 onwards  channel 0  CC11 (expression controller)
   before    20
   after     10, down to 5 at bar 1 beat 1+450, reset at bar 1 beat 2+120 (Reset All Controllers), peak 50 at bar 1 beat 2+420, ends at 50
+bend        bar 1 beat 2+120 onwards  channel 0  unstated -> 0
 not compared: channel mode message (before 0, after 1)
 "
     );
@@ -965,4 +971,102 @@ fn passage_reset_order_loss_has_a_typed_library_error_in_either_direction() {
             } if stated_tick == statement && at == reset_tick
         ));
     }
+}
+
+#[test]
+fn setting_expression_leaves_it_in_force_after_a_same_tick_reset() {
+    let dir = tempfile::tempdir().unwrap();
+    for (number, original, value, expected) in [
+        (11, None, 0, vec![(121, 0), (11, 0)]),
+        (11, Some(0), 0, vec![(121, 0), (11, 0)]),
+        (11, Some(0), 40, vec![(121, 0), (11, 40)]),
+        (7, None, 40, vec![(7, 40), (121, 0)]),
+    ] {
+        let mut events = vec![(480, strike(60)), (480, reset(0))];
+        if let Some(original) = original {
+            events.push((480, control(0, number, original)));
+        }
+        events.push((960, release(60)));
+        let source = take(dir.path(), "expression.mid", &[events]);
+        let edit = format!(
+            r#"{{"kind":"set_controller","track":1,"channel":0,"controller":{number},"tick":480,"value":{value}}}"#
+        );
+        let output = common::apply_state_case(&source, &edit, &[], true);
+        let controls: Vec<_> = raw_controls(&output)
+            .into_iter()
+            .map(|(_, _, _, number, value)| (number, value))
+            .collect();
+        assert_eq!(controls, expected);
+    }
+}
+
+#[test]
+fn reset_centres_the_effective_bend_in_written_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let bend = |value| common::pitch_bend(0, value).1;
+    let before = (480, bend(-171));
+    let reset_at = (960, reset(0));
+    let source = take(dir.path(), "reset.mid", &[vec![before, reset_at]]);
+    let centre = take(
+        dir.path(),
+        "centre.mid",
+        &[vec![before, reset_at, (961, bend(0))]],
+    );
+    let down = take(
+        dir.path(),
+        "down.mid",
+        &[vec![before, reset_at, (961, bend(-171))]],
+    );
+    let comparison = |other: &Path| {
+        json(&[
+            "diff",
+            source.to_str().unwrap(),
+            other.to_str().unwrap(),
+            "--tolerance",
+            "0",
+            "--json",
+        ])
+    };
+    assert_eq!(comparison(&centre)["bends"], json!([]));
+    let difference = comparison(&down);
+    assert_eq!(difference["bends"][0]["from"], 961);
+    assert_eq!(difference["bends"][0]["before"]["at_start"], 0);
+    assert_eq!(difference["bends"][0]["after"]["at_start"], -171);
+
+    for (name, tracks, value) in [
+        (
+            "reset-last.mid",
+            vec![vec![(1920, bend(-171)), (1920, reset(0))]],
+            json!({"kind":"determinate","value":0}),
+        ),
+        (
+            "bend-last.mid",
+            vec![vec![(1920, reset(0)), (1920, bend(-171))]],
+            json!({"kind":"determinate","value":-171}),
+        ),
+        (
+            "split.mid",
+            vec![vec![(1920, reset(0))], vec![(1920, bend(-171))]],
+            json!({"kind":"indeterminate","candidates":[{"track":1,"track_names":[],"tick":1920,"value":0},{"track":2,"track_names":[],"tick":1920,"value":-171}]}),
+        ),
+    ] {
+        let input = take(dir.path(), name, &tracks);
+        let listing = json(&[
+            "inspect",
+            input.to_str().unwrap(),
+            "--bars",
+            "2:2",
+            "--json",
+        ]);
+        assert_eq!(listing["bends"][0]["value"], value, "{name}");
+    }
+    let listing = json(&["inspect", source.to_str().unwrap(), "--json"]);
+    assert_eq!(
+        listing["bends"][0]["extremes"],
+        json!({
+            "kind":"complete","furthest_down":-171,"furthest_down_at":480,
+            "furthest_up":0,"furthest_up_at":960
+        })
+    );
+    assert_eq!(listing["stated_bends"].as_array().unwrap().len(), 1);
 }

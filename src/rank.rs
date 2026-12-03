@@ -297,6 +297,8 @@ const RESET_CONTROLLERS: [(u8, u8); 10] = [
     (101, 127),
 ];
 
+pub(crate) const RESET_BEND: i16 = 0;
+
 pub(crate) fn resets_controller(number: u8) -> bool {
     RESET_CONTROLLERS.iter().any(|&(reset, _)| reset == number)
 }
@@ -532,7 +534,7 @@ impl Channel {
                                 self.select(number, value);
                             }
                         }
-                        self.bend = 0;
+                        self.bend = RESET_BEND;
                         self.channel_pressure = 0;
                         self.key_pressure.fill(0);
                     }

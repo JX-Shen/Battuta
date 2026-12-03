@@ -711,8 +711,8 @@ fn bend_differences(
     before: &Take,
     after: &Take,
 ) -> Result<(Vec<BendDifference>, Vec<UnrankedBend>)> {
-    let before_stated = before.stated_bends()?;
-    let after_stated = after.stated_bends()?;
+    let before_stated = before.effective_bends()?;
+    let after_stated = after.effective_bends()?;
 
     let mut channels: Vec<u8> = before_stated
         .iter()
