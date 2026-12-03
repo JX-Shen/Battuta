@@ -359,7 +359,7 @@ fn a_note_change_and_an_ordering_change_are_both_reported() {
 /// Every field the payload had before this is still there, under its own name
 /// and its own type. #29's compatibility constraint, as an assertion.
 #[test]
-fn the_two_new_payload_fields_are_additive() {
+fn rank_fields_preserve_the_existing_diff_payload() {
     let dir = tempfile::tempdir().expect("temp dir");
     let take = common::build_take_setting(
         &dir.path().join("take.mid"),
@@ -370,44 +370,32 @@ fn the_two_new_payload_fields_are_additive() {
     );
 
     let payload = diff_json(&take, &take);
-    let mut keys: Vec<&str> = payload
-        .as_object()
-        .expect("the payload is an object")
-        .keys()
-        .map(String::as_str)
-        .collect();
-    keys.sort_unstable();
+    for list in [
+        "added",
+        "bends",
+        "changed",
+        "controllers",
+        "not_compared",
+        "programs",
+        "rank_disagreements",
+        "removed",
+        "tempos",
+        "unranked_bends",
+        "unranked_controllers",
+        "unranked_programs",
+        "unranked_sites",
+        "unranked_state_sites",
+        "unranked_tempos",
+    ] {
+        assert!(payload[list].is_array(), "{list} must remain a list");
+    }
+    for flag in ["bar_lines_differ", "elapsed_times_differ"] {
+        assert!(payload[flag].is_boolean(), "{flag} must remain a boolean");
+    }
+    assert!(payload["tolerance_ticks"].is_u64());
     assert_eq!(
-        keys,
-        vec![
-            "added",
-            // #64's, which says whether the after Take's Bar lines differ from
-            // the before Take's, which every position is read against.
-            "bar_lines_differ",
-            // #32's two, which joined the inventory the same way and are
-            // asserted here for the same reason: this list is the whole of the
-            // payload, so a field added anywhere has to be added here too.
-            "bends",
-            "changed",
-            "controllers",
-            // #73's, which says whether the two Takes' tempos read some Tick at
-            // a different Elapsed time.
-            "elapsed_times_differ",
-            "length_ticks",
-            // #62's, which says what was not compared rather than what differs.
-            "not_compared",
-            "programs",
-            "rank_disagreements",
-            "removed",
-            "tempos",
-            "tolerance_ticks",
-            "unranked_bends",
-            "unranked_controllers",
-            "unranked_programs",
-            "unranked_sites",
-            "unranked_state_sites",
-            "unranked_tempos",
-        ]
+        payload.as_object().unwrap().get("length_ticks"),
+        Some(&Value::Null)
     );
 }
 

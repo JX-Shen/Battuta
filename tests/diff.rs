@@ -1254,6 +1254,7 @@ fn fractional_sixteenth_pairs_only_substitutions_on_the_same_tick() {
         );
         let default = diff_json(&before, &after, None);
         assert_eq!(default["tolerance_ticks"], 0);
+        assert_eq!(default["same_tick_only"], true);
         assert_eq!(list(&default, "changed").len(), 1, "{ppq} PPQ");
         for (target, tolerance) in [(&after, Some("0")), (&delayed, None)] {
             let separated = diff_json(&before, target, tolerance);

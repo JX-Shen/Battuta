@@ -193,8 +193,8 @@ pub struct Args {
     /// How far apart in Ticks two notes may start and still be the same note,
     /// moved. Defaults to a sixteenth note — the Take's ticks per quarter note
     /// divided by four, so 120 at the usual 480. Below 4 PPQ, the default
-    /// pairs only at the same Tick and JSON sets `same_tick_only`. Passing
-    /// 0 explicitly matches by identity alone.
+    /// pairs only at the same Tick and JSON sets `same_tick_only`. An explicit
+    /// 0 matches by identity alone.
     #[arg(long, value_name = "TICKS")]
     tolerance: Option<u32>,
 

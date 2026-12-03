@@ -256,9 +256,8 @@ impl Take {
     /// a Take whose Bar is not a whole number of Beats has none to be placed on.
     /// It takes a PPQ small enough that a Bar is fewer Ticks than it has Beats.
     pub fn bar_lines(&self) -> Option<BarLines> {
-        let bar_ticks = self.bar_ticks(self.ppq().ok()?).ok()?;
-        let beats = u32::from(self.stated_time_signature().ok()?.numerator);
-        if beats == 0 || bar_ticks % beats != 0 {
+        let BarPositions { bar_ticks, beats } = self.bar_positions()?;
+        if bar_ticks % beats != 0 {
             return None;
         }
         Some(BarLines {
@@ -295,9 +294,7 @@ impl BarPositions {
 impl Take {
     /// The Bar and Beat lines used for exact Positions, when Bars are selectable.
     pub fn bar_positions(&self) -> Option<BarPositions> {
-        Some(BarPositions {
-            bar_ticks: self.bar_ticks(self.ppq().ok()?).ok()?,
-            beats: u32::from(self.stated_time_signature().ok()?.numerator),
-        })
+        let (bar_ticks, beats) = self.bar_grid(self.ppq().ok()?).ok()?;
+        Some(BarPositions { bar_ticks, beats })
     }
 }
