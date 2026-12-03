@@ -16,6 +16,8 @@ use midly::{MetaMessage, MidiMessage, TrackEvent, TrackEventKind};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 
+mod pedal_tail;
+
 impl Take {
     /// The Take restricted to a Bar range: that passage, and nothing else.
     ///
@@ -25,9 +27,9 @@ impl Take {
     ///
     /// It carries the notes that start inside the range, whole, and the state
     /// the Take had already set by the time the range began (#4). Non-note
-    /// events travel inside the range and through the last kept release (#100).
-    /// If the range ends at the Take's final Tick, those closing events travel
-    /// too (#113).
+    /// events travel inside the range and through the last kept release,
+    /// including notes held by the damper or sostenuto (#100, #124). If the
+    /// range ends at the Take's final Tick, those closing events travel too (#113).
     pub fn passage(&self, bars: BarRange) -> Result<Take> {
         let (span, take_end) = self.tick_span_and_length(bars)?;
         let mut smf = self.smf()?;
@@ -35,19 +37,29 @@ impl Take {
         // Both events of a paired note travel or neither does. An omitted
         // note's release must not look like an unpaired release.
         let mut notes = vec![NoteSelection::default(); smf.tracks.len()];
-        let mut last_kept_release = None;
-        for note in self.notes()? {
+        let mut kept = Vec::new();
+        let all_notes = self.notes()?;
+        for note in &all_notes {
             if span.start <= note.start && note.start < span.end {
                 notes[note.track].kept.insert(note.on_event);
                 notes[note.track].kept.insert(note.off_event);
-                last_kept_release = last_kept_release.max(Some(note.start + note.duration));
+                kept.push(note);
             } else {
                 notes[note.track].omitted_releases.insert(note.off_event);
             }
         }
 
-        // Keep non-note events on the Take's closing Bar line as well (#113).
-        let closing = last_kept_release.max((span.end == take_end).then_some(take_end));
+        let (closing, still_sounding) = if span.end >= take_end {
+            // Keep non-note events on the Take's closing Bar line as well (#113).
+            (Some(take_end), false)
+        } else {
+            pedal_tail::sounding_end(&smf.tracks, &kept, &notes, span, take_end)
+        };
+        let window = PassageWindow {
+            span,
+            closing,
+            take_end: still_sounding.then_some(take_end),
+        };
 
         // What each track puts at the passage's first Tick, gathered across all
         // of them, because the question it answers is a cross-track one.
@@ -56,8 +68,7 @@ impl Take {
         for (index, track) in smf.tracks.iter_mut().enumerate() {
             *track = restricted(
                 track,
-                span,
-                closing,
+                window,
                 &notes[index],
                 index,
                 &mut landings,
@@ -74,6 +85,15 @@ impl Take {
 struct NoteSelection {
     kept: HashSet<usize>,
     omitted_releases: HashSet<usize>,
+}
+
+impl NoteSelection {
+    fn keeps_unpaired_release(&self, index: usize, tick: u32, span: TickSpan) -> bool {
+        span.start <= tick
+            && tick < span.end
+            && !self.kept.contains(&index)
+            && !self.omitted_releases.contains(&index)
+    }
 }
 
 /// One event the passage puts at its first Tick, and the Tick it held before.
@@ -284,6 +304,13 @@ fn keeps_the_orders_the_take_stated(landings: &[Landing]) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+struct PassageWindow {
+    span: TickSpan,
+    closing: Option<u32>,
+    take_end: Option<u32>,
+}
+
 struct PendingSysEx {
     from: u32,
     at: Option<u32>,
@@ -301,13 +328,17 @@ struct PendingSysEx {
 /// `with_delta_times`, and it is the same rule `apply` writes through.
 fn restricted<'a>(
     track: &[TrackEvent<'a>],
-    span: TickSpan,
-    closing: Option<u32>,
+    window: PassageWindow,
     notes: &NoteSelection,
     index_of_track: usize,
     landings: &mut Vec<Landing>,
     sysex_landings: &mut Vec<SysExLanding<'a>>,
 ) -> Result<Vec<TrackEvent<'a>>> {
+    let PassageWindow {
+        span,
+        closing,
+        take_end,
+    } = window;
     let mut events: Vec<(u32, TrackEventKind<'a>)> = Vec::new();
     let mut tick = 0u32;
     let mut sysex: Option<PendingSysEx> = None;
@@ -382,10 +413,8 @@ fn restricted<'a>(
             // shortening it here would make `play` disagree with the duration
             // `inspect` reports for the same note.
             // An unpaired release is a message in its own right (#113).
-            let unpaired_release = !rank::is_strike(&message)
-                && !notes.omitted_releases.contains(&index)
-                && span.start <= tick
-                && tick < span.end;
+            let unpaired_release =
+                !rank::is_strike(&message) && notes.keeps_unpaired_release(index, tick, span);
             if notes.kept.contains(&index) || unpaired_release {
                 let at = tick.saturating_sub(span.start);
                 lands(at, &event.kind, tick);
@@ -471,6 +500,11 @@ fn restricted<'a>(
         .max()
         .unwrap_or(0)
         .max(span.end - span.start);
+    let end = if take_end == Some(tick) {
+        end.max(tick - span.start)
+    } else {
+        end
+    };
     events.push((end, TrackEventKind::Meta(MetaMessage::EndOfTrack)));
 
     with_delta_times(events)

@@ -1052,3 +1052,164 @@ fn a_passage_checks_tuning_values_only_where_targets_overlap() {
         assert_eq!(result.is_ok(), safe, "{result:?}");
     }
 }
+
+#[test]
+fn a_passage_carries_tempo_and_state_until_the_kept_notes_stop_sounding() {
+    let dir = tempfile::tempdir().unwrap();
+    let take = passage_case(
+        &dir.path().join("damper-tail.mid"),
+        &[
+            vec![
+                common::tempo(2040, 250_000),
+                common::tempo(2160, 1_000_000),
+                common::tempo(2161, 500_000),
+            ],
+            vec![
+                common::control_change(1760, 64, 127),
+                common::control_change(2100, 64, 64),
+                common::control_change(2160, 64, 5),
+            ],
+            vec![
+                common::strike(1680, 60),
+                common::release(1920, 60),
+                common::strike(1920, 62),
+                common::release(2280, 62),
+            ],
+        ],
+    );
+    let handed = play_passage(&take, "2:2", dir.path());
+    let smf = midly::Smf::parse(&handed).unwrap();
+    let end = (1200, TrackEventKind::Meta(MetaMessage::EndOfTrack));
+    assert_eq!(
+        events_at_ticks(&smf.tracks[1]),
+        vec![
+            common::tempo(1080, 250_000),
+            common::tempo(1200, 1_000_000),
+            end
+        ],
+    );
+    assert_eq!(
+        events_at_ticks(&smf.tracks[2]),
+        vec![
+            common::control_change(800, 64, 127),
+            common::control_change(1140, 64, 64),
+            common::control_change(1200, 64, 5),
+            end,
+        ],
+    );
+    assert_eq!(
+        events_at_ticks(&smf.tracks[3]),
+        vec![
+            common::strike(720, 60),
+            common::release(960, 60),
+            (960, TrackEventKind::Meta(MetaMessage::EndOfTrack)),
+        ],
+    );
+}
+
+#[test]
+fn a_pedal_that_never_lifts_carries_the_take_to_its_written_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let take = passage_case(
+        &dir.path().join("no-lift.mid"),
+        &[
+            vec![
+                common::strike(1600, 60),
+                common::control_change(1680, 64, 127),
+                common::release(1750, 60),
+            ],
+            vec![common::strike(2100, 72), common::release(3000, 72)],
+        ],
+    );
+    let handed = play_passage(&take, "2:2", dir.path());
+    let smf = midly::Smf::parse(&handed).unwrap();
+    assert_eq!(
+        events_at_ticks(&smf.tracks[2]),
+        vec![(2040, TrackEventKind::Meta(MetaMessage::EndOfTrack))],
+    );
+}
+
+#[test]
+fn a_cut_ends_held_sound_and_all_notes_off_obeys_the_pedals() {
+    let dir = tempfile::tempdir().unwrap();
+    for pedal in [64, 66] {
+        for (mode, end) in [(120, 2040), (121, 2040), (123, 2160), (127, 2160)] {
+            let path = passage_case(
+                &dir.path().join("pedal-mode.mid"),
+                &[vec![
+                    common::strike(1600, 60),
+                    common::control_change(1680, pedal, 127),
+                    common::release(1750, 60),
+                    common::control_change(2040, mode, 0),
+                    common::control_change(2160, pedal, 0),
+                ]],
+            );
+            let bytes = play_passage(&path, "2:2", dir.path());
+            let smf = midly::Smf::parse(&bytes).unwrap();
+            let events = events_at_ticks(&smf.tracks[1]);
+            assert_eq!(
+                events[events.len() - 2],
+                if end == 2040 {
+                    common::control_change(1080, mode, 0)
+                } else {
+                    common::control_change(1200, pedal, 0)
+                },
+                "pedal {pedal}; mode {mode}",
+            );
+            assert_eq!(events.last().unwrap().0, end - 960);
+        }
+    }
+}
+
+#[test]
+fn a_sostenuto_pedal_latches_only_notes_held_when_it_goes_down() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = passage_case(
+        &dir.path().join("sostenuto-already-down.mid"),
+        &[vec![
+            common::control_change(1600, 66, 127),
+            common::strike(1680, 60),
+            common::control_change(1720, 66, 127),
+            common::release(1750, 60),
+            common::control_change(2160, 66, 0),
+        ]],
+    );
+    let bytes = play_passage(&path, "2:2", dir.path());
+    let smf = midly::Smf::parse(&bytes).unwrap();
+    let events = events_at_ticks(&smf.tracks[1]);
+    assert_eq!(events[events.len() - 2], common::release(790, 60));
+    assert_eq!(events.last().unwrap().0, 960);
+}
+
+#[test]
+fn a_source_pedal_release_collision_keeps_the_possible_held_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let pedals = vec![
+        common::control_change(1750, 64, 127),
+        common::control_change(2160, 64, 0),
+    ];
+    let notes = vec![common::strike(1680, 60), common::release(1750, 60)];
+    for tracks in [
+        vec![notes.clone(), pedals.clone()],
+        vec![pedals.clone(), notes.clone()],
+    ] {
+        let path = passage_case(&dir.path().join("unranked-pedal.mid"), &tracks);
+        let bytes = play_passage(&path, "2:2", dir.path());
+        let smf = midly::Smf::parse(&bytes).unwrap();
+        assert_eq!(
+            smf.tracks
+                .iter()
+                .map(|track| events_at_ticks(track).last().unwrap().0)
+                .max(),
+            Some(1200),
+        );
+    }
+
+    let path = passage_case(
+        &dir.path().join("ranked-pedal.mid"),
+        &[notes.into_iter().chain(pedals).collect()],
+    );
+    let bytes = play_passage(&path, "2:2", dir.path());
+    let smf = midly::Smf::parse(&bytes).unwrap();
+    assert_eq!(events_at_ticks(&smf.tracks[1]).last().unwrap().0, 960);
+}

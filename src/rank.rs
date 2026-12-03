@@ -401,6 +401,27 @@ impl Part {
     }
 }
 
+/// The channel messages that affect a held voice's release (#124).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum PedalAction {
+    Damper(bool),
+    Sostenuto(bool),
+    Reset,
+    ReleaseKeys,
+    Cut,
+}
+
+pub(crate) fn pedal_action(number: u8, value: u8) -> Option<PedalAction> {
+    match Part::controller(number)? {
+        Part::Damper => Some(PedalAction::Damper(value >= 64)),
+        Part::Sostenuto => Some(PedalAction::Sostenuto(value >= 64)),
+        Part::ResetControllers => Some(PedalAction::Reset),
+        Part::AllNotesOff => Some(PedalAction::ReleaseKeys),
+        Part::AllSoundOff => Some(PedalAction::Cut),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Parameter {
     registered: bool,
