@@ -22,6 +22,8 @@
 
 mod common;
 
+use common::mid;
+
 use midly::num::{u4, u7};
 use midly::{MetaMessage, MidiMessage, TrackEventKind};
 use serde_json::{json, Value};
@@ -623,4 +625,118 @@ fn diff_compares_selectable_bar_grids_with_fractional_beats() {
         diff_json(four_eighths_path, &different_metronome)["bar_lines_differ"],
         false
     );
+}
+
+// #126: the CPJKU Schubert replay has no SysEx. Each complete tuning writes
+// one octave of offsets to the selected channels, with C at -50 or +50 cents.
+const SCHUBERT_TUNING: &str = "fixtures/external/cpjku-vienna4x22-schubert-d783-15.mid";
+const LOWER_C: &[u8] = &[
+    0x7f, 0x7f, 0x08, 0x08, 0, 0, 1, 14, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 0xf7,
+];
+const RAISE_C: &[u8] = &[
+    0x7f, 0x7f, 0x08, 0x08, 0, 0, 1, 114, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 0xf7,
+];
+const OTHER_CHANNEL: &[u8] = &[
+    0x7f, 0x7f, 0x08, 0x08, 0, 0, 2, 114, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 0xf7,
+];
+
+fn with_scale_tunings(dir: &Path, name: &str, in_order: [&'static [u8]; 2]) -> PathBuf {
+    fixture_with(SCHUBERT_TUNING, dir, name, |tracks| {
+        // add inserts each SysEx ahead of the other events at its Tick.
+        for payload in in_order.into_iter().rev() {
+            add(tracks, 0, 400, TrackEventKind::SysEx(payload));
+        }
+    })
+}
+
+#[test]
+fn diff_discloses_a_same_tick_tuning_order_change_at_its_track_and_tick() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = with_scale_tunings(dir.path(), "a", [LOWER_C, RAISE_C]);
+    let b = with_scale_tunings(dir.path(), "b", [RAISE_C, LOWER_C]);
+    let receipt = diff_json(a.to_str().unwrap(), &b);
+    assert_eq!(
+        receipt["not_compared"],
+        json!([{"kind":"sysex", "before":2, "after":2, "locations":[{"track":0, "tick":400}]}])
+    );
+    mid()
+        .arg("diff")
+        .arg(&a)
+        .arg(&b)
+        .assert()
+        .success()
+        .stdout(predicates::str::contains(
+            "SysEx order on track 0 at Tick 400",
+        ));
+}
+
+#[test]
+fn derive_refuses_the_same_tick_tuning_swap_in_either_direction() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = with_scale_tunings(dir.path(), "a", [LOWER_C, RAISE_C]);
+    let b = with_scale_tunings(dir.path(), "b", [RAISE_C, LOWER_C]);
+    let output = dir.path().join("derived.json");
+    std::fs::write(&output, "keep existing output").unwrap();
+    for (before, after) in [(&a, &b), (&b, &a)] {
+        let result = mid()
+            .args(["derive", "--json"])
+            .arg(before)
+            .arg(after)
+            .arg("-o")
+            .arg(&output)
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        let receipt: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(
+            receipt["refusal"],
+            json!([{"kind":"sysex_order", "track":0, "tick":400}])
+        );
+        assert_eq!(
+            std::fs::read_to_string(&output).unwrap(),
+            "keep existing output"
+        );
+    }
+}
+
+#[test]
+fn identical_or_disjoint_tunings_commute_in_diff() {
+    let dir = tempfile::tempdir().unwrap();
+    for opposite in [LOWER_C, OTHER_CHANNEL] {
+        let a = with_scale_tunings(dir.path(), "a", [LOWER_C, opposite]);
+        let b = with_scale_tunings(dir.path(), "b", [opposite, LOWER_C]);
+        assert_eq!(
+            diff_json(a.to_str().unwrap(), &b)["not_compared"],
+            json!([])
+        );
+    }
+    let a = with_scale_tunings(dir.path(), "a", [LOWER_C, RAISE_C]);
+    assert_eq!(
+        diff_json(a.to_str().unwrap(), &a)["not_compared"],
+        json!([])
+    );
+}
+
+#[test]
+fn identical_or_disjoint_tunings_commute_in_derive() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("derived.json");
+    for opposite in [LOWER_C, OTHER_CHANNEL, RAISE_C] {
+        let a = with_scale_tunings(dir.path(), "a", [LOWER_C, opposite]);
+        let b = if opposite == RAISE_C {
+            a.clone()
+        } else {
+            with_scale_tunings(dir.path(), "b", [opposite, LOWER_C])
+        };
+        mid()
+            .arg("derive")
+            .arg(&a)
+            .arg(&b)
+            .arg("-o")
+            .arg(&output)
+            .assert()
+            .success();
+        let result: Value = serde_json::from_slice(&std::fs::read(&output).unwrap()).unwrap();
+        assert_eq!(result, json!({"edits":[]}));
+    }
 }

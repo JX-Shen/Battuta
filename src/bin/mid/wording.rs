@@ -1359,26 +1359,35 @@ pub fn not_compared(kinds: &[battuta::NotCompared]) -> String {
     let mut disclosure = format!("not compared: {named}");
     for location in kinds.iter().flat_map(|entry| &entry.locations) {
         use battuta::{NotComparedLocation, ReleaseMessage};
-        if let NotComparedLocation::UnpairedRelease {
-            track,
-            tick,
-            channel,
-            message,
-            before,
-            after,
-        } = location
-        {
-            use std::fmt::Write as _;
-            let (kind, pitch, velocity) = match message {
-                ReleaseMessage::NoteOff { pitch, velocity } => ("NoteOff", pitch, velocity),
-                ReleaseMessage::NoteOn { pitch, velocity } => ("NoteOn", pitch, velocity),
-            };
-            write!(
-                disclosure,
-                "\n  unpaired release at track {track}, Tick {tick}, channel {channel}, \
-                 {kind} pitch {pitch} velocity {velocity} (before {before}, after {after})"
-            )
-            .expect("writing to a string cannot fail");
+        use std::fmt::Write as _;
+        match location {
+            NotComparedLocation::UnpairedRelease {
+                track,
+                tick,
+                channel,
+                message,
+                before,
+                after,
+            } => {
+                let (kind, pitch, velocity) = match message {
+                    ReleaseMessage::NoteOff { pitch, velocity } => ("NoteOff", pitch, velocity),
+                    ReleaseMessage::NoteOn { pitch, velocity } => ("NoteOn", pitch, velocity),
+                };
+                write!(
+                    disclosure,
+                    "\n  unpaired release at track {track}, Tick {tick}, channel {channel}, \
+                     {kind} pitch {pitch} velocity {velocity} (before {before}, after {after})"
+                )
+                .expect("writing to a string cannot fail");
+            }
+            NotComparedLocation::SysExOrder { track, tick } => {
+                write!(
+                    disclosure,
+                    "\n  SysEx order on track {track} at Tick {tick}"
+                )
+                .expect("writing to a string cannot fail");
+            }
+            _ => {}
         }
     }
     disclosure
@@ -1708,6 +1717,7 @@ pub fn unreachable_difference(difference: &battuta::derive::UnreachableDifferenc
         UnreachableKind::Tempo => "tempo",
         UnreachableKind::Bend => "Bend",
         UnreachableKind::EventOrder => "event order",
+        UnreachableKind::SysExOrder => "SysEx order",
         UnreachableKind::Unranked => "order across tracks",
         UnreachableKind::Uncompared(kind) => uncompared(kind),
         _ => "unrecognised difference kind",

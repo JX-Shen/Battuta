@@ -11,7 +11,7 @@ use crate::controller::FIRST_CHANNEL_MODE;
 use crate::note::Note;
 use midly::{MetaMessage, MidiMessage, TrackEventKind};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 /// A kind of Piece content `diff` does not compare.
 ///
@@ -70,6 +70,10 @@ pub enum NotComparedLocation {
         message: ReleaseMessage,
         before: usize,
         after: usize,
+    },
+    SysExOrder {
+        track: usize,
+        tick: u32,
     },
 }
 
@@ -136,7 +140,8 @@ pub(crate) fn uncompared(kind: &TrackEventKind) -> Option<Uncompared> {
 /// The kinds `diff` does not compare in which the two Takes differ.
 ///
 /// Two Takes differ in a kind where its events differ at the event level —
-/// track, Tick and content — regardless of their order within a Tick. A
+/// track, Tick and content. A meaningful change in the order of unchanged
+/// SysEx messages at one track and Tick is also disclosed (#126). A
 /// release velocity is read through the note it ends instead, because the
 /// release's track and Tick are the note's and are already compared: two
 /// notes `diff` matched differ in it where their releases carry different
@@ -168,6 +173,21 @@ pub(crate) fn not_compared(
         }
     }
 
+    let mut sysex_locations = Vec::new();
+    if let (Some(before), Some(after)) = (
+        before_events.get(&Uncompared::SysEx),
+        after_events.get(&Uncompared::SysEx),
+    ) {
+        if before.len() > 1 && after.len() > 1 {
+            sysex_locations = sysex_order_locations(before_smf, after_smf);
+            if !sysex_locations.is_empty() {
+                found
+                    .entry(Uncompared::SysEx)
+                    .or_insert_with(|| events_of(count(before), count(after)));
+            }
+        }
+    }
+
     let release = |smf: &midly::Smf, note: &Note| match smf.tracks[note.track][note.off_event].kind
     {
         TrackEventKind::Midi {
@@ -194,10 +214,12 @@ pub(crate) fn not_compared(
         .map(|(kind, count)| NotCompared {
             kind,
             count,
-            locations: if kind == Uncompared::UnpairedRelease {
-                unpaired_release_locations(before_events.get(&kind), after_events.get(&kind))
-            } else {
-                Vec::new()
+            locations: match kind {
+                Uncompared::UnpairedRelease => {
+                    unpaired_release_locations(before_events.get(&kind), after_events.get(&kind))
+                }
+                Uncompared::SysEx => std::mem::take(&mut sysex_locations),
+                _ => Vec::new(),
             },
         })
         .collect()
@@ -292,4 +314,63 @@ fn release_message(message: MidiMessage) -> Option<ReleaseMessage> {
 
 fn count(events: &Events) -> usize {
     events.values().sum()
+}
+
+fn sysex_order_locations(
+    before: &midly::Smf<'_>,
+    after: &midly::Smf<'_>,
+) -> Vec<NotComparedLocation> {
+    fn by_site<'a>(smf: &midly::Smf<'a>) -> BTreeMap<(usize, u32), Vec<&'a [u8]>> {
+        let mut sites = BTreeMap::<_, Vec<_>>::new();
+        for (track, events) in smf.tracks.iter().enumerate() {
+            let mut tick = 0;
+            for event in events {
+                tick += event.delta.as_int();
+                if let TrackEventKind::SysEx(payload) = event.kind {
+                    sites.entry((track, tick)).or_default().push(payload);
+                }
+            }
+        }
+        sites
+    }
+
+    let after = by_site(after);
+    by_site(before)
+        .into_iter()
+        .filter_map(|((track, tick), before)| {
+            let after = after.get(&(track, tick))?;
+            sysex_order_changed(&before, after)
+                .then_some(NotComparedLocation::SysExOrder { track, tick })
+        })
+        .collect()
+}
+
+/// Whether the same payload occurrences at a site reversed a causal pair.
+/// Correspond identical copies in their written order (#126).
+pub(crate) fn sysex_order_changed(before: &[&[u8]], after: &[&[u8]]) -> bool {
+    if before.len() != after.len() || before == after {
+        return false;
+    }
+    let mut after_positions = HashMap::<_, VecDeque<_>>::new();
+    for (index, payload) in after.iter().enumerate() {
+        after_positions
+            .entry(*payload)
+            .or_default()
+            .push_back(index);
+    }
+    let Some(positions) = before
+        .iter()
+        .map(|payload| after_positions.get_mut(payload)?.pop_front())
+        .collect::<Option<Vec<_>>>()
+    else {
+        return false;
+    };
+    before.iter().enumerate().any(|(index, first)| {
+        before[index + 1..]
+            .iter()
+            .zip(&positions[index + 1..])
+            .any(|(second, &other)| {
+                positions[index] > other && crate::rank::sysex_tunings_conflict(first, second)
+            })
+    })
 }

@@ -12,7 +12,7 @@ use crate::note::{match_notes, Note};
 use crate::rank::{departures, RankedPairKind};
 use crate::take::{write_atomically, Take};
 use crate::track::{invalid_track_ends, stated_by, valued, ChannelState, Statement};
-use crate::uncompared::{uncompared, Uncompared};
+use crate::uncompared::{sysex_order_changed, uncompared, Uncompared};
 use midly::{MetaMessage, MidiMessage, Smf, TrackEvent, TrackEventKind};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -52,6 +52,8 @@ pub enum UnreachableKind {
     Tempo,
     Bend,
     EventOrder,
+    #[serde(rename = "sysex_order")]
+    SysExOrder,
     Unranked,
     #[serde(untagged)]
     Uncompared(Uncompared),
@@ -969,6 +971,16 @@ fn differences_at<'a>(
     before: &[TrackEventKind<'a>],
     after: &[TrackEventKind<'a>],
 ) -> Vec<UnreachableKind> {
+    fn sysex<'a>(events: &[TrackEventKind<'a>]) -> Vec<&'a [u8]> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                TrackEventKind::SysEx(payload) => Some(*payload),
+                _ => None,
+            })
+            .collect()
+    }
+
     // Cancel equal events first, including duplicate statements at a site.
     let mut counts = HashMap::<_, (usize, usize)>::new();
     for event in before {
@@ -989,6 +1001,10 @@ fn differences_at<'a>(
     let mut differences = Vec::new();
     for ((kind, _, _), (removed, added)) in addressed {
         differences.extend(std::iter::repeat_n(kind, removed.max(added)));
+    }
+
+    if sysex_order_changed(&sysex(before), &sysex(after)) {
+        differences.push(UnreachableKind::SysExOrder);
     }
 
     // The common events can change order even where another event was added
