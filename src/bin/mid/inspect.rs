@@ -23,7 +23,7 @@ use std::path::PathBuf;
 ///
 /// The starting reading is the value in force after the first Tick. To see
 /// what happened within that Tick, `first_tick_events` in JSON lists each
-/// track's statements and the note events on their channels in written order.
+/// track's channel messages in written order.
 /// Tracks have no Rank between them. The human listing shows the sequence
 /// where it adds to the starting reading and collapses repeated values.
 ///

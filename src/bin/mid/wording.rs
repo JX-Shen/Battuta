@@ -1265,7 +1265,14 @@ pub fn first_tick_events(
         .filter_map(|found| {
             let mut events: Vec<_> = found.events.iter().collect();
             events.dedup_by(|a, b| a == b && a.event.is_setting());
+            let has_other_messages = events.iter().any(|event| {
+                matches!(
+                    event.event,
+                    ChannelMode { .. } | ChannelPressure { .. } | PolyphonicKeyPressure { .. }
+                )
+            });
             if !found.setting_ranks_with_note
+                && !has_other_messages
                 && events
                     .iter()
                     .filter(|event| event.event.is_setting())
@@ -1282,8 +1289,12 @@ pub fn first_tick_events(
                 .filter_map(|event| {
                     let cell = match event.event {
                         Program { program: value } => program(event.channel, Some(value)),
-                        Controller { controller, value } => {
+                        Controller { controller, value } | ChannelMode { controller, value } => {
                             format!("CC{controller}={value}")
+                        }
+                        ChannelPressure { value } => format!("channel pressure {value}"),
+                        PolyphonicKeyPressure { pitch: key, value } => {
+                            format!("{} key pressure {value}", pitch(key))
                         }
                         Bend { value } => format!("bend {value}"),
                         ResetAllControllers => "Reset All Controllers".to_string(),

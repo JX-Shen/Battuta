@@ -1090,3 +1090,51 @@ fn fractional_beats_still_place_onsets_that_land_exactly_on_a_beat() {
         );
     }
 }
+
+#[test]
+fn the_first_tick_lists_channel_mode_and_note_only_sequences() {
+    let dir = tempfile::tempdir().unwrap();
+    for (in_order, expected, human_order) in [
+        (
+            vec![
+                common::control_change(1920, 120, 0),
+                common::strike(1920, 60),
+            ],
+            vec!["channel_mode", "strike"],
+            "CC120=0 → C4 strike",
+        ),
+        (
+            vec![
+                common::strike(1920, 60),
+                common::control_change(1920, 120, 0),
+            ],
+            vec!["strike", "channel_mode"],
+            "C4 strike → CC120=0",
+        ),
+        (vec![common::strike(1920, 60)], vec!["strike"], ""),
+    ] {
+        let mut events = in_order;
+        events.push(common::release(2020, 60));
+        let take = common::build_take_setting(
+            &dir.path().join("opening.mid"),
+            480,
+            &[(0, 4, 4)],
+            &events,
+            &[],
+        );
+        let output = inspect_bars(&take, "2:2");
+        assert!(output.status.success());
+        let payload: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let observed: Vec<_> = payload["first_tick_events"][0]["events"]
+            .as_array()
+            .expect("first Tick has a written sequence")
+            .iter()
+            .map(|event| event["kind"].as_str().unwrap())
+            .collect();
+        assert_eq!(observed, expected);
+        if !human_order.is_empty() {
+            let human = common::human_output(&["inspect", take.to_str().unwrap(), "--bars", "2:2"]);
+            assert!(human.contains(human_order), "{human}");
+        }
+    }
+}
