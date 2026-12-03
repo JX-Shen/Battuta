@@ -222,22 +222,15 @@ pub struct Position {
 /// passage is the ordinary case and re-reading the Take's time signature per
 /// note would be the same answer computed each time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BarLines {
-    bar_ticks: u32,
-    beat_ticks: u32,
-}
+pub struct BarLines(BarPositions);
 
 impl BarLines {
     /// Where a Tick falls. Total: every Tick a Take can hold is inside some Bar,
     /// including one past the end of the Take.
     pub fn position_of(&self, tick: u32) -> Position {
-        // Both divisors are non-zero by construction in `Take::bar_lines`.
-        let into_bar = tick % self.bar_ticks;
-        Position {
-            bar: u64::from(tick / self.bar_ticks) + 1,
-            beat: into_bar / self.beat_ticks + 1,
-            ticks_into_beat: into_bar % self.beat_ticks,
-        }
+        // `Take::bar_lines` only constructs this grid for whole-Tick Beats.
+        let (position, _) = self.0.position_and_fraction(tick);
+        position
     }
 }
 
@@ -256,14 +249,8 @@ impl Take {
     /// a Take whose Bar is not a whole number of Beats has none to be placed on.
     /// It takes a PPQ small enough that a Bar is fewer Ticks than it has Beats.
     pub fn bar_lines(&self) -> Option<BarLines> {
-        let BarPositions { bar_ticks, beats } = self.bar_positions()?;
-        if bar_ticks % beats != 0 {
-            return None;
-        }
-        Some(BarLines {
-            bar_ticks,
-            beat_ticks: bar_ticks / beats,
-        })
+        let positions = self.bar_positions()?;
+        (positions.bar_ticks % positions.beats == 0).then_some(BarLines(positions))
     }
 }
 
@@ -278,16 +265,25 @@ impl BarPositions {
     /// Place a Tick when its offset from the preceding Beat is a whole number
     /// of Ticks. A fractional offset leaves the Tick as the exact reading.
     pub fn position_of(&self, tick: u32) -> Option<Position> {
+        let (position, fraction) = self.position_and_fraction(tick);
+        (fraction == 0).then_some(position)
+    }
+
+    // The Position's offset in whole Ticks and its remainder in 1 / beats Ticks.
+    fn position_and_fraction(&self, tick: u32) -> (Position, u64) {
         let bar_ticks = u64::from(self.bar_ticks);
         let beats = u64::from(self.beats);
         let tick = u64::from(tick);
         let scaled = (tick % bar_ticks) * beats;
         let offset = scaled % bar_ticks;
-        (offset % beats == 0).then_some(Position {
-            bar: tick / bar_ticks + 1,
-            beat: (scaled / bar_ticks + 1) as u32,
-            ticks_into_beat: (offset / beats) as u32,
-        })
+        (
+            Position {
+                bar: tick / bar_ticks + 1,
+                beat: (scaled / bar_ticks + 1) as u32,
+                ticks_into_beat: (offset / beats) as u32,
+            },
+            offset % beats,
+        )
     }
 }
 

@@ -7,7 +7,7 @@
 //! playback. See #4 and #100 for which events travel.
 
 use crate::bars::{BarRange, TickSpan};
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, SysExOrderAgainst};
 use crate::rank;
 use crate::take::Take;
 use crate::track::with_delta_times;
@@ -131,7 +131,7 @@ fn keeps_the_sysex_orders(sysex: &[SysExLanding<'_>], landings: &[Landing]) -> R
             loses_order_with(other.track, other.from)
                 && rank::sysex_tunings_conflict(&message.payload, &other.payload)
         }) {
-            return Err(refusal(other.track, other.from, "another SysEx tuning"));
+            return Err(refusal(other.track, other.from, SysExOrderAgainst::Tuning));
         }
 
         // General MIDI System On resets channel state (#113).
@@ -140,7 +140,11 @@ fn keeps_the_sysex_orders(sysex: &[SysExLanding<'_>], landings: &[Landing]) -> R
                 .iter()
                 .find(|other| loses_order_with(other.track, other.from) && other.message.is_some())
             {
-                return Err(refusal(other.track, other.from, "a channel message"));
+                return Err(refusal(
+                    other.track,
+                    other.from,
+                    SysExOrderAgainst::ChannelMessage,
+                ));
             }
         }
     }

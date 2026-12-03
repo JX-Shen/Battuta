@@ -3,6 +3,14 @@ use std::path::{Path, PathBuf};
 const TRACK_END_REQUIREMENT: &str =
     "each input track must have exactly one trailing End-of-Track event";
 
+/// The event a passage would leave unordered against a SysEx message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive] // #107
+pub enum SysExOrderAgainst {
+    Tuning,
+    ChannelMessage,
+}
+
 /// Everything `battuta` can fail at. One variant per condition a caller could
 /// reasonably want to tell apart — the messages are the product surface, so
 /// they say what to do next rather than only what went wrong.
@@ -441,18 +449,15 @@ pub enum Error {
     PassageCannotCarrySysEx { track: usize, tick: u32 },
 
     #[error(
-        "this passage would put a SysEx message from tick {sysex_tick} on track {sysex_track} \
-         and {against} from tick {other_tick} on track {other_track} at its first Tick. The Take \
-         orders those messages by Tick. On different tracks the passage would state no order \
-         between them. Nothing has been written.\n\n\
-         Play the whole Take or choose a passage that does not collapse these messages."
+        "a passage would lose the order between SysEx at tick {sysex_tick} on track {sysex_track} \
+         and {against:?} at tick {other_tick} on track {other_track}"
     )]
     PassageWouldLoseSysExOrder {
         sysex_track: usize,
         sysex_tick: u32,
         other_track: usize,
         other_tick: u32,
-        against: &'static str,
+        against: SysExOrderAgainst,
     },
 
     #[error(

@@ -386,7 +386,21 @@ fn every_kind_not_compared_is_named_rather_than_no_differences() {
 #[test]
 fn cross_track_release_is_disclosed_separately_from_a_note_duration_change() {
     let dir = tempfile::tempdir().expect("temp dir");
-    let before = common::ORCHESTRATED;
+    let before = fixture_with(common::ORCHESTRATED, dir.path(), "named", |tracks| {
+        add(
+            tracks,
+            2,
+            0,
+            TrackEventKind::Meta(MetaMessage::TrackName(b"Viola")),
+        );
+        add(
+            tracks,
+            2,
+            0,
+            TrackEventKind::Meta(MetaMessage::TrackName(b"Vla")),
+        );
+    });
+    let before = before.to_str().expect("a path");
     let added = fixture_with(before, dir.path(), "added", |tracks| {
         let (tick, release) = common::release(240, 69);
         add(tracks, 2, tick, release);
@@ -415,13 +429,15 @@ fn cross_track_release_is_disclosed_separately_from_a_note_duration_change() {
             "kind": "unpaired_release", "before": 0, "after": 1,
             "locations": [{
                 "track": 2, "tick": 240, "channel": 0, "before": 0, "after": 1,
+                "before_track_names": ["Viola", "Vla"], "after_track_names": ["Viola", "Vla"],
                 "message": { "kind": "note_off", "pitch": 69, "velocity": 0 },
             }],
         }])
     );
     let human = common::human_output(&["diff", before, added.to_str().expect("a path")]);
     assert!(
-        human.contains("track 2, Tick 240, channel 0, NoteOff pitch 69 velocity 0"),
+        human
+            .contains(r#"track 2 "Viola" "Vla", Tick 240, channel 0, NoteOff pitch 69 velocity 0"#),
         "{human}"
     );
     assert_eq!(added_diff["changed"], json!([]));
@@ -470,6 +486,7 @@ fn removing_only_the_schubert_unpaired_releases_is_disclosed_in_both_directions(
             .map(|&(tick, pitch)| {
                 json!({
                     "track": 0, "tick": tick, "channel": 0,
+                    "before_track_names": [], "after_track_names": [],
                     "before": usize::from(before != 0), "after": usize::from(after != 0),
                     "message": { "kind": "note_off", "pitch": pitch, "velocity": 64 },
                 })
@@ -654,10 +671,23 @@ fn diff_discloses_a_same_tick_tuning_order_change_at_its_track_and_tick() {
     let dir = tempfile::tempdir().unwrap();
     let a = with_scale_tunings(dir.path(), "a", [LOWER_C, RAISE_C]);
     let b = with_scale_tunings(dir.path(), "b", [RAISE_C, LOWER_C]);
+    let b = fixture_with(b.to_str().unwrap(), dir.path(), "named", |tracks| {
+        add(
+            tracks,
+            0,
+            0,
+            TrackEventKind::Meta(MetaMessage::TrackName(b"Piano")),
+        );
+    });
     let receipt = diff_json(a.to_str().unwrap(), &b);
     assert_eq!(
         receipt["not_compared"],
-        json!([{"kind":"sysex", "before":2, "after":2, "locations":[{"track":0, "tick":400}]}])
+        json!([
+            {"kind": "sysex", "before": 2, "after": 2, "locations": [{
+                "track": 0, "tick": 400, "before_track_names": [], "after_track_names": ["Piano"],
+            }]},
+            {"kind": "track_name", "before": 0, "after": 1},
+        ])
     );
     let comparison = battuta::diff::diff(
         &battuta::Take::read(&a).unwrap(),
@@ -676,7 +706,7 @@ fn diff_discloses_a_same_tick_tuning_order_change_at_its_track_and_tick() {
         .assert()
         .success()
         .stdout(predicates::str::contains(
-            "SysEx order on track 0 at Tick 400",
+            r#"SysEx order on track 0 unnamed -> "Piano" at Tick 400"#,
         ));
 }
 
@@ -776,7 +806,7 @@ fn diff_discloses_reversed_same_tick_tunings_carried_by_separate_packets() {
     let receipt = diff_json(a.to_str().unwrap(), &b);
     assert_eq!(
         receipt["not_compared"],
-        json!([{"kind":"sysex", "before":2, "after":2, "locations":[{"track":0, "tick":400}]}])
+        json!([{"kind":"sysex", "before":2, "after":2, "locations":[{"track":0, "tick":400, "before_track_names":[], "after_track_names":[]}]}])
     );
 
     let commuting = with_split_scale_tunings(dir.path(), "c", [LOWER_C, OTHER_CHANNEL]);

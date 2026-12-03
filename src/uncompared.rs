@@ -13,6 +13,7 @@ use midly::{MetaMessage, MidiMessage, TrackEventKind};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 /// A kind of Piece content `diff` does not compare.
 ///
@@ -60,12 +61,14 @@ pub struct NotCompared {
 }
 
 /// A location where otherwise uncompared content differs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 #[non_exhaustive]
 pub enum NotComparedLocation {
     UnpairedRelease {
         track: usize,
+        before_track_names: Arc<[String]>,
+        after_track_names: Arc<[String]>,
         tick: u32,
         channel: u8,
         message: ReleaseMessage,
@@ -74,6 +77,8 @@ pub enum NotComparedLocation {
     },
     SysExOrder {
         track: usize,
+        before_track_names: Arc<[String]>,
+        after_track_names: Arc<[String]>,
         tick: u32,
     },
 }
@@ -159,6 +164,20 @@ pub(crate) fn not_compared(
 ) -> Vec<NotCompared> {
     let before_events = events(before_smf, before_notes);
     let after_events = events(after_smf, after_notes);
+    let mut names_by_track = HashMap::new();
+    let mut names_at = |track: usize| {
+        names_by_track
+            .entry(track)
+            .or_insert_with(|| {
+                [before_smf, after_smf].map(|smf| {
+                    smf.tracks
+                        .get(track)
+                        .map(|events| crate::take::track_names(events))
+                        .unwrap_or_default()
+                })
+            })
+            .clone()
+    };
 
     let mut found = BTreeMap::new();
     let events_of = |before, after| Counted::Events { before, after };
@@ -180,7 +199,7 @@ pub(crate) fn not_compared(
         after_events.get(&Uncompared::SysEx),
     ) {
         if count(before) > 1 && count(after) > 1 {
-            sysex_locations = sysex_order_locations(before_smf, after_smf);
+            sysex_locations = sysex_order_locations(before_smf, after_smf, &mut names_at);
             if !sysex_locations.is_empty() {
                 found
                     .entry(Uncompared::SysEx)
@@ -216,9 +235,11 @@ pub(crate) fn not_compared(
             kind,
             count,
             locations: match kind {
-                Uncompared::UnpairedRelease => {
-                    unpaired_release_locations(before_events.get(&kind), after_events.get(&kind))
-                }
+                Uncompared::UnpairedRelease => unpaired_release_locations(
+                    before_events.get(&kind),
+                    after_events.get(&kind),
+                    &mut names_at,
+                ),
                 Uncompared::SysEx => std::mem::take(&mut sysex_locations),
                 _ => Vec::new(),
             },
@@ -270,6 +291,7 @@ fn events<'a>(smf: &midly::Smf<'a>, notes: &[Note]) -> HashMap<Uncompared, Event
 fn unpaired_release_locations<'a>(
     before: Option<&Events<'a>>,
     after: Option<&Events<'a>>,
+    names_at: &mut impl FnMut(usize) -> [Arc<[String]>; 2],
 ) -> Vec<NotComparedLocation> {
     let mut locations = BTreeMap::new();
     for (side, events) in [before, after].into_iter().enumerate() {
@@ -287,8 +309,11 @@ fn unpaired_release_locations<'a>(
         .into_iter()
         .filter(|(_, [before, after])| before != after)
         .map(|((track, tick, channel, message), [before, after])| {
+            let [before_track_names, after_track_names] = names_at(track);
             NotComparedLocation::UnpairedRelease {
                 track,
+                before_track_names,
+                after_track_names,
                 tick,
                 channel,
                 message,
@@ -320,6 +345,7 @@ fn count(events: &Events) -> usize {
 fn sysex_order_locations(
     before: &midly::Smf<'_>,
     after: &midly::Smf<'_>,
+    names_at: &mut impl FnMut(usize) -> [Arc<[String]>; 2],
 ) -> Vec<NotComparedLocation> {
     fn by_site<'a>(smf: &midly::Smf<'a>) -> BTreeMap<(usize, u32), Vec<Cow<'a, [u8]>>> {
         let mut packets = BTreeMap::<_, Vec<_>>::new();
@@ -349,8 +375,15 @@ fn sysex_order_locations(
         .into_iter()
         .filter_map(|((track, tick), before)| {
             let after = after.get(&(track, tick))?;
-            sysex_order_changed(&before, after)
-                .then_some(NotComparedLocation::SysExOrder { track, tick })
+            sysex_order_changed(&before, after).then(|| {
+                let [before_track_names, after_track_names] = names_at(track);
+                NotComparedLocation::SysExOrder {
+                    track,
+                    before_track_names,
+                    after_track_names,
+                    tick,
+                }
+            })
         })
         .collect()
 }

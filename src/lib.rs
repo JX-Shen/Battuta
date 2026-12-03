@@ -48,7 +48,7 @@ pub use diff::{
 };
 pub use edit::{apply, apply_allowing, Edit, EditSet, Site};
 pub use elapsed::{ElapsedTimes, NoElapsedTime};
-pub use error::{Error, Result};
+pub use error::{Error, Result, SysExOrderAgainst};
 pub use note::{pitch_name, Note, NoteId, PitchName};
 pub use program::{gm_name, Program, Programs, StatedProgram, GM_PERCUSSION_CHANNEL};
 pub use rank::{RankDisagreement, RankedPairKind, UnrankedSite};

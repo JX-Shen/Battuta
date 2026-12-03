@@ -170,16 +170,18 @@ use std::path::PathBuf;
 ///
 /// Every name a track states is quoted beside the track's number, in written
 /// order, as the Take the row is about states them — the after Take for an
-/// added note or an `after` row, the before Take otherwise, and both where a
-/// rank row's statement is on a track the two Takes name differently:
-/// `track 1 "piano" -> "keys"`, with `unnamed` for a Take naming it nothing,
-/// which is the only place that word appears. A track that states no name
-/// prints nothing beside its number. A row about a channel carries none. In JSON every object with a `track` carries
-/// `track_names`, and `against_track` `against_track_names`. A ranked statement
-/// and an unranked state site, each one object for both Takes, carry
-/// `before_track_names` and `after_track_names` instead (and the site
-/// `before_against_track_names` and `after_against_track_names`). Each is a
-/// list in written order, empty where the track states none.
+/// added note or an `after` row, the before Take otherwise. A ranked statement
+/// or an uncompared location shows both where the Takes name its track
+/// differently: `track 1 "piano" -> "keys"`, with `unnamed` for a Take that
+/// states no name. Otherwise a track with no name prints only its number. A
+/// row about a channel carries none.
+///
+/// In JSON every object with a `track` carries `track_names`, and
+/// `against_track` carries `against_track_names`. A ranked statement, an
+/// unranked state site and an uncompared location each describe both Takes,
+/// so they carry `before_track_names` and `after_track_names` instead (and the
+/// site `before_against_track_names` and `after_against_track_names`). Each is
+/// a list in written order, empty where the track states none.
 ///
 /// The two Takes must count the same number of Ticks to the quarter note. Ticks
 /// are the truth here and are never converted, so Takes at two denominations
@@ -216,11 +218,7 @@ pub fn run(args: Args) -> battuta::Result<()> {
     // Stderr, so that `--json` on stdout stays one JSON document and a pipeline
     // redirecting the payload cannot drop the disclosure with it. The same
     // reasoning as the Rig disclosure; see ADR-0005.
-    if diff.same_tick_only {
-        eprintln!("tolerance: same Tick only");
-    } else {
-        eprintln!("{}", crate::wording::tolerance(diff.tolerance_ticks));
-    }
+    eprintln!("{}", crate::wording::diff_tolerance(&diff));
 
     if args.json {
         println!("{}", crate::json(&diff));
@@ -357,7 +355,7 @@ pub fn run(args: Args) -> battuta::Result<()> {
     }
     crate::wording::table(&rows);
     if let Some(length) = diff.length_ticks {
-        println!("length: {} -> {} Ticks", length.before, length.after);
+        println!("{}", crate::wording::length_difference(length));
     }
     if let Some(not_compared) = &not_compared {
         println!("{not_compared}");

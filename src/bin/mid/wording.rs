@@ -367,23 +367,25 @@ pub fn rank_difference(difference: &battuta::RankDisagreement) -> String {
     text
 }
 
-fn rank_statement(statement: &battuta::rank::RankedStatement, label: &str) -> String {
-    // One track, named by each Take for itself; both names where they
-    // differ, and `unnamed` for a side naming nothing, here only (#61).
-    let named = if statement.before_track_names == statement.after_track_names {
-        track(statement.track, &statement.before_track_names)
+/// One track named by both Takes (#61).
+fn track_in_both(number: usize, before: &[String], after: &[String]) -> String {
+    if before == after {
+        track(number, before)
     } else {
         let names = |names: &[String]| match names {
             [] => "unnamed".to_string(),
             names => quoted(names),
         };
-        format!(
-            "track {} {} -> {}",
-            statement.track,
-            names(&statement.before_track_names),
-            names(&statement.after_track_names)
-        )
-    };
+        format!("track {number} {} -> {}", names(before), names(after))
+    }
+}
+
+fn rank_statement(statement: &battuta::rank::RankedStatement, label: &str) -> String {
+    let named = track_in_both(
+        statement.track,
+        &statement.before_track_names,
+        &statement.after_track_names,
+    );
     let key = if matches!(
         statement.kind,
         Some(
@@ -1420,6 +1422,8 @@ pub fn not_compared(kinds: &[battuta::NotCompared]) -> String {
         match location {
             NotComparedLocation::UnpairedRelease {
                 track,
+                before_track_names,
+                after_track_names,
                 tick,
                 channel,
                 message,
@@ -1430,19 +1434,23 @@ pub fn not_compared(kinds: &[battuta::NotCompared]) -> String {
                     ReleaseMessage::NoteOff { pitch, velocity } => ("NoteOff", pitch, velocity),
                     ReleaseMessage::NoteOn { pitch, velocity } => ("NoteOn", pitch, velocity),
                 };
+                let named = track_in_both(*track, before_track_names, after_track_names);
                 write!(
                     disclosure,
-                    "\n  unpaired release at track {track}, Tick {tick}, channel {channel}, \
+                    "\n  unpaired release at {named}, Tick {tick}, channel {channel}, \
                      {kind} pitch {pitch} velocity {velocity} (before {before}, after {after})"
                 )
                 .expect("writing to a string cannot fail");
             }
-            NotComparedLocation::SysExOrder { track, tick } => {
-                write!(
-                    disclosure,
-                    "\n  SysEx order on track {track} at Tick {tick}"
-                )
-                .expect("writing to a string cannot fail");
+            NotComparedLocation::SysExOrder {
+                track,
+                before_track_names,
+                after_track_names,
+                tick,
+            } => {
+                let named = track_in_both(*track, before_track_names, after_track_names);
+                write!(disclosure, "\n  SysEx order on {named} at Tick {tick}")
+                    .expect("writing to a string cannot fail");
             }
             _ => {}
         }
@@ -1603,6 +1611,18 @@ pub fn tolerance(ticks: u32) -> String {
     format!("tolerance: {ticks} ticks")
 }
 
+pub fn diff_tolerance(diff: &battuta::Diff) -> String {
+    if diff.same_tick_only {
+        "tolerance: same Tick only".to_string()
+    } else {
+        tolerance(diff.tolerance_ticks)
+    }
+}
+
+pub fn length_difference(length: battuta::diff::LengthDifference) -> String {
+    format!("length: {} -> {} Ticks", length.before, length.after)
+}
+
 pub fn rescaling(scaling: battuta::derive::Rescaling) -> String {
     format!(
         "rescaled target from {} PPQ to {} PPQ (factor {})",
@@ -1669,8 +1689,28 @@ fn ranked_against(pair: battuta::RankedPairKind) -> &'static str {
 }
 
 pub fn error_detail(error: &battuta::Error) -> String {
-    use battuta::Error;
+    use battuta::{Error, SysExOrderAgainst};
     match error {
+        Error::PassageWouldLoseSysExOrder {
+            sysex_track,
+            sysex_tick,
+            other_track,
+            other_tick,
+            against,
+        } => {
+            let against = match against {
+                SysExOrderAgainst::Tuning => "another SysEx tuning",
+                SysExOrderAgainst::ChannelMessage => "a channel message",
+                _ => "another message",
+            };
+            format!(
+                "this passage would put a SysEx message from tick {sysex_tick} on track {sysex_track} \
+                 and {against} from tick {other_tick} on track {other_track} at its first Tick. The Take \
+                 orders those messages by Tick. On different tracks the passage would state no order \
+                 between them. Nothing has been written.\n\n\
+                 Play the whole Take or choose a passage that does not collapse these messages."
+            )
+        }
         Error::StrikeAtCut {
             track,
             tick,
