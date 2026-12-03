@@ -214,6 +214,14 @@ impl Take {
     }
 }
 
+pub(crate) fn length_ticks(smf: &Smf<'_>) -> u32 {
+    smf.tracks
+        .iter()
+        .map(|track| track.iter().map(|event| event.delta.as_int()).sum())
+        .max()
+        .unwrap_or(0)
+}
+
 pub(crate) fn tempo_timeline(stated: &[StatedTempo]) -> Timeline<u32> {
     Timeline::read(stated.iter().map(|statement| Candidate {
         track: statement.track,
@@ -514,14 +522,7 @@ impl Take {
         let ppq = self.ppq()?;
         let smf = self.smf()?;
 
-        let mut length_ticks = 0u32;
-        for track in &smf.tracks {
-            let mut tick = 0u32;
-            for event in track {
-                tick += event.delta.as_int();
-            }
-            length_ticks = length_ticks.max(tick);
-        }
+        let length_ticks = length_ticks(&smf);
 
         let independent_sequences = smf.header.format == Format::Sequential;
         let (length_bars, no_bars) = if independent_sequences {

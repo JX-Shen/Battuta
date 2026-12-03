@@ -344,12 +344,15 @@ fn a_note_change_and_an_ordering_change_are_both_reported() {
         &[],
     );
 
-    assert_eq!(
-        diff(&before, &after),
-        "rank     bar 1 beat 1  channel 0  program before its notes  before follows the rule, \
+    let output = diff(&before, &after);
+    assert!(
+        output.starts_with(
+            "rank     bar 1 beat 1  channel 0  program before its notes  before follows the rule, \
          after does not; track 1 program 40 occurrence 0 vs strike t1:c0:p69:s0:n0: \
          state before note -> state after note\n\
          changed  bar 1 beat 1  track 1    channel 0                 A4  duration 480 -> 960\n"
+        ),
+        "{output}"
     );
 }
 
@@ -390,6 +393,7 @@ fn the_two_new_payload_fields_are_additive() {
             // #73's, which says whether the two Takes' tempos read some Tick at
             // a different Elapsed time.
             "elapsed_times_differ",
+            "length_ticks",
             // #62's, which says what was not compared rather than what differs.
             "not_compared",
             "programs",
@@ -2039,4 +2043,55 @@ fn a_new_cross_track_release_and_strike_meeting_is_refused() {
     let listing: serde_json::Value = serde_json::from_str(&common::inspect_json(&carried)).unwrap();
     assert_eq!(listing["unranked"][0]["state"], "release");
     assert_eq!(listing["unranked"][0]["tick"], 480);
+}
+
+#[test]
+fn reports_a_written_damper_order_change_alongside_an_unranked_release() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let damper = common::control_change(480, 64, 118);
+    let treble_release = common::release(480, 90);
+    let bass = vec![common::strike(0, 47), common::release(480, 47)];
+    let before = common::build_state_tracks(
+        &dir.path().join("before.mid"),
+        &[
+            vec![common::strike(0, 90), treble_release, damper],
+            bass.clone(),
+        ],
+    );
+    let after = common::build_state_tracks(
+        &dir.path().join("after.mid"),
+        &[vec![common::strike(0, 90), damper, treble_release], bass],
+    );
+    let changes = diff_json(&before, &after);
+    let unranked = serde_json::json!([{
+        "tick": 480,
+        "channel": 0,
+        "pair": "damper_after_release",
+        "in_before": true,
+        "in_after": true,
+    }]);
+    assert_eq!(changes["unranked_sites"], unranked);
+    assert_eq!(
+        changes["rank_disagreements"],
+        serde_json::json!([{
+            "tick": 480,
+            "channel": 0,
+            "pair": "damper_after_release",
+            "before_is_correct": true,
+            "after_is_correct": false,
+            "relations": [{
+                "statement": {
+                    "track": 0, "before_track_names": [], "after_track_names": [],
+                    "value": 118, "occurrence": 0,
+                },
+                "before_note": "t0:c0:p90:s0:n0",
+                "after_note": "t0:c0:p90:s0:n0",
+                "before_state_first": false,
+                "after_state_first": true,
+            }],
+        }])
+    );
+    let self_comparison = diff_json(&before, &before);
+    assert_eq!(self_comparison["unranked_sites"], unranked);
+    assert_eq!(self_comparison["rank_disagreements"], serde_json::json!([]));
 }

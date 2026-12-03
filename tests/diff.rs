@@ -987,7 +987,11 @@ fn a_ritardando_reports_the_slowest_tempo_reached_inside_the_span() {
 #[test]
 fn a_tempo_span_that_moves_both_ways_states_both_extremes() {
     let dir = tempfile::tempdir().expect("temp dir");
-    let before = stating(dir.path(), "before", &[common::tempo(960, 250_000)]);
+    let before = stating(
+        dir.path(),
+        "before",
+        &[common::tempo(960, 250_000), common::tempo(2400, 250_000)],
+    );
     // 120 where the span opens, up to 180, down to 60, and back to 120 so that
     // the span's ends agree and both excursions are what is left to report.
     let after = stating(
@@ -1265,5 +1269,45 @@ fn fractional_sixteenth_pairs_only_substitutions_on_the_same_tick() {
             .assert()
             .success()
             .stderr(predicates::str::contains("same Tick only"));
+    }
+}
+
+#[test]
+fn tempo_extremes_use_only_the_values_in_force() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let before = stating(dir.path(), "before", &[]);
+    let overridden = stating(
+        dir.path(),
+        "overridden",
+        &[
+            common::tempo(480, 750_000),
+            common::tempo(960, 250_000),
+            common::tempo(960, 750_000),
+            common::tempo(1440, 500_000),
+        ],
+    );
+    let sustained = stating(
+        dir.path(),
+        "sustained",
+        &[
+            common::tempo(480, 750_000),
+            common::tempo(960, 250_000),
+            common::tempo(1200, 750_000),
+            common::tempo(1440, 500_000),
+        ],
+    );
+    for (take, fastest, fastest_at) in [(overridden, 750_000, 480), (sustained, 250_000, 960)] {
+        let diff = diff_json(&before, &take, None);
+        let tempos = list(&diff, "tempos");
+        assert_eq!(tempos.len(), 1);
+        assert_eq!(tempos[0]["from"], 480);
+        assert_eq!(tempos[0]["until"], 1440);
+        let side = &tempos[0]["after"];
+        assert_eq!(side["at_start"]["micros_per_quarter"], 750_000);
+        assert_eq!(side["at_end"]["micros_per_quarter"], 750_000);
+        assert_eq!(side["slowest"]["micros_per_quarter"], 750_000);
+        assert_eq!(side["slowest_at"], 480);
+        assert_eq!(side["fastest"]["micros_per_quarter"], fastest);
+        assert_eq!(side["fastest_at"], fastest_at);
     }
 }

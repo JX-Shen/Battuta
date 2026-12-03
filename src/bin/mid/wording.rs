@@ -1296,7 +1296,32 @@ pub fn not_compared(kinds: &[battuta::NotCompared]) -> String {
         })
         .collect::<Vec<_>>()
         .join(", ");
-    format!("not compared: {named}")
+    let mut disclosure = format!("not compared: {named}");
+    for location in kinds.iter().flat_map(|entry| &entry.locations) {
+        use battuta::{NotComparedLocation, ReleaseMessage};
+        if let NotComparedLocation::UnpairedRelease {
+            track,
+            tick,
+            channel,
+            message,
+            before,
+            after,
+        } = location
+        {
+            use std::fmt::Write as _;
+            let (kind, pitch, velocity) = match message {
+                ReleaseMessage::NoteOff { pitch, velocity } => ("NoteOff", pitch, velocity),
+                ReleaseMessage::NoteOn { pitch, velocity } => ("NoteOn", pitch, velocity),
+            };
+            write!(
+                disclosure,
+                "\n  unpaired release at track {track}, Tick {tick}, channel {channel}, \
+                 {kind} pitch {pitch} velocity {velocity} (before {before}, after {after})"
+            )
+            .expect("writing to a string cannot fail");
+        }
+    }
+    disclosure
 }
 
 fn uncompared(kind: battuta::Uncompared) -> &'static str {
@@ -1308,6 +1333,7 @@ fn uncompared(kind: battuta::Uncompared) -> &'static str {
         Uncompared::PolyphonicKeyPressure => "polyphonic key pressure",
         Uncompared::ChannelMode => "channel mode message",
         Uncompared::ReleaseVelocity => "release velocity",
+        Uncompared::UnpairedRelease => "unpaired release",
         Uncompared::SysEx => "SysEx",
         Uncompared::Lyric => "lyric",
         Uncompared::Text => "text",

@@ -8,12 +8,10 @@
 //! from `Uncompared`'s variants, so neither is written down anywhere else.
 
 use crate::controller::FIRST_CHANNEL_MODE;
-use crate::error::Result;
 use crate::note::Note;
-use crate::take::Take;
 use midly::{MetaMessage, MidiMessage, TrackEventKind};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// A kind of Piece content `diff` does not compare.
 ///
@@ -34,6 +32,8 @@ pub enum Uncompared {
     /// The velocity a note-off carries. The release itself is compared, as the
     /// end of its note; this byte of it is not.
     ReleaseVelocity,
+    /// A NoteOff or zero-velocity NoteOn with no pending same-track strike (#116).
+    UnpairedRelease,
     #[serde(rename = "sysex")]
     SysEx,
     Lyric,
@@ -47,12 +47,38 @@ pub enum Uncompared {
 }
 
 /// One kind of content `diff` did not compare, where the two Takes differ in
-/// it, and how much of it is counted. Never what differs — #62.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+/// it, and how much of it is counted (#62).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct NotCompared {
     pub kind: Uncompared,
     #[serde(flatten)]
     pub count: Counted,
+    /// Where a disclosure identifies individual locations (#116).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub locations: Vec<NotComparedLocation>,
+}
+
+/// A location where otherwise uncompared content differs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+#[non_exhaustive]
+pub enum NotComparedLocation {
+    UnpairedRelease {
+        track: usize,
+        tick: u32,
+        channel: u8,
+        message: ReleaseMessage,
+        before: usize,
+        after: usize,
+    },
+}
+
+/// The written MIDI form of an unpaired release.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ReleaseMessage {
+    NoteOff { pitch: u8, velocity: u8 },
+    NoteOn { pitch: u8, velocity: u8 },
 }
 
 /// What a `NotCompared` counts, in its own unit.
@@ -119,16 +145,14 @@ pub(crate) fn uncompared(kind: &TrackEventKind) -> Option<Uncompared> {
 /// `matched_to` is `diff`'s matching, each before note's partner by position
 /// among the after notes.
 pub(crate) fn not_compared(
-    before: &Take,
-    after: &Take,
+    before_smf: &midly::Smf,
+    after_smf: &midly::Smf,
     before_notes: &[Note],
     after_notes: &[Note],
     matched_to: &[Option<usize>],
-) -> Result<Vec<NotCompared>> {
-    let before_smf = before.smf()?;
-    let after_smf = after.smf()?;
-    let before_events = events(&before_smf);
-    let after_events = events(&after_smf);
+) -> Vec<NotCompared> {
+    let before_events = events(before_smf, before_notes);
+    let after_events = events(after_smf, after_notes);
 
     let mut found = BTreeMap::new();
     let events_of = |before, after| Counted::Events { before, after };
@@ -156,7 +180,7 @@ pub(crate) fn not_compared(
         .iter()
         .zip(matched_to)
         .filter_map(|(note, partner)| partner.map(|partner| (note, &after_notes[partner])))
-        .filter(|(mine, theirs)| release(&before_smf, mine) != release(&after_smf, theirs))
+        .filter(|(mine, theirs)| release(before_smf, mine) != release(after_smf, theirs))
         .count();
     if notes_differing > 0 {
         found.insert(
@@ -165,10 +189,18 @@ pub(crate) fn not_compared(
         );
     }
 
-    Ok(found
+    found
         .into_iter()
-        .map(|(kind, count)| NotCompared { kind, count })
-        .collect())
+        .map(|(kind, count)| NotCompared {
+            kind,
+            count,
+            locations: if kind == Uncompared::UnpairedRelease {
+                unpaired_release_locations(before_events.get(&kind), after_events.get(&kind))
+            } else {
+                Vec::new()
+            },
+        })
+        .collect()
 }
 
 /// How many of each event, by track and Tick, of each kind not compared.
@@ -177,14 +209,27 @@ type Events<'a> = HashMap<(usize, u32, TrackEventKind<'a>), usize>;
 /// Every event of a kind `diff` does not compare, counted by track, Tick and
 /// content. An end of track counts only where it falls after the event before
 /// it — #62.
-fn events<'a>(smf: &midly::Smf<'a>) -> HashMap<Uncompared, Events<'a>> {
+fn events<'a>(smf: &midly::Smf<'a>, notes: &[Note]) -> HashMap<Uncompared, Events<'a>> {
+    let paired_releases: HashSet<_> = notes
+        .iter()
+        .map(|note| (note.track, note.off_event))
+        .collect();
     let mut found: HashMap<Uncompared, Events<'a>> = HashMap::new();
     for (track, events) in smf.tracks.iter().enumerate() {
         let mut tick = 0u32;
-        for event in events {
+        for (index, event) in events.iter().enumerate() {
             let delta = event.delta.as_int();
             tick += delta;
-            if let Some(kind) = uncompared(&event.kind) {
+            let release = matches!(
+                event.kind,
+                TrackEventKind::Midi { message, .. } if release_message(message).is_some()
+            );
+            let kind = if release && !paired_releases.contains(&(track, index)) {
+                Some(Uncompared::UnpairedRelease)
+            } else {
+                uncompared(&event.kind)
+            };
+            if let Some(kind) = kind {
                 if kind == Uncompared::EndOfTrack && delta == 0 {
                     continue;
                 }
@@ -197,6 +242,52 @@ fn events<'a>(smf: &midly::Smf<'a>) -> HashMap<Uncompared, Events<'a>> {
         }
     }
     found
+}
+
+fn unpaired_release_locations<'a>(
+    before: Option<&Events<'a>>,
+    after: Option<&Events<'a>>,
+) -> Vec<NotComparedLocation> {
+    let mut locations = BTreeMap::new();
+    for (side, events) in [before, after].into_iter().enumerate() {
+        for (&(track, tick, event), &count) in events.into_iter().flatten() {
+            let TrackEventKind::Midi { channel, message } = event else {
+                unreachable!("an unpaired release is a MIDI message");
+            };
+            let message = release_message(message).expect("an unpaired release message");
+            locations
+                .entry((track, tick, channel.as_int(), message))
+                .or_insert([0, 0])[side] = count;
+        }
+    }
+    locations
+        .into_iter()
+        .filter(|(_, [before, after])| before != after)
+        .map(|((track, tick, channel, message), [before, after])| {
+            NotComparedLocation::UnpairedRelease {
+                track,
+                tick,
+                channel,
+                message,
+                before,
+                after,
+            }
+        })
+        .collect()
+}
+
+fn release_message(message: MidiMessage) -> Option<ReleaseMessage> {
+    match message {
+        MidiMessage::NoteOff { key, vel } => Some(ReleaseMessage::NoteOff {
+            pitch: key.as_int(),
+            velocity: vel.as_int(),
+        }),
+        MidiMessage::NoteOn { key, vel } if vel.as_int() == 0 => Some(ReleaseMessage::NoteOn {
+            pitch: key.as_int(),
+            velocity: 0,
+        }),
+        _ => None,
+    }
 }
 
 fn count(events: &Events) -> usize {

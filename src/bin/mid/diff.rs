@@ -13,12 +13,13 @@ use std::path::PathBuf;
 ///
 ///     no determinate differences; not compared: key signature (before 0, after 1)
 ///
-/// That line says only that the Takes differ in that kind, never how. The
-/// counts are of events, except for a release velocity, which is read through
+/// That line names the kinds and counts. The counts are of events, except for a release velocity, which is read through
 /// the notes `diff` matched: `release velocity (2 matched notes differ)`. In
 /// `--json` the same is `not_compared`, one entry per kind with its `kind` and
 /// the `before` and `after` counts of events, or for `release_velocity`
-/// `notes_differing`.
+/// `notes_differing`. Releases with no paired strike on their own track
+/// are counted separately as `unpaired_release`, with track, Tick, channel
+/// and message for each differing release in `locations`.
 ///
 /// Notes are matched in two passes. First by identity — same track, channel,
 /// pitch and start Tick — and then, among whatever is left over, by nearest
@@ -119,7 +120,8 @@ use std::path::PathBuf;
 ///
 /// Where a Take writes such a pair across two tracks, the file states no order
 /// at all and the comparison cannot be made. Those sites are reported as
-/// `unranked` and are not themselves differences. With unranked content, an
+/// `unranked` and are not themselves differences. Written same-track pairs
+/// are still compared at such sites. With unranked content, an
 /// otherwise empty comparison reports no determinate differences and states
 /// that some content was not compared.
 ///
@@ -137,6 +139,9 @@ use std::path::PathBuf;
 /// moved is called one thing in the before Take and another in the after; the
 /// human reading is a description of what happened to the music, and says where
 /// the note is rather than what it is named.
+///
+/// A change in total length, including trailing silence, is reported in Ticks.
+/// In JSON, `length_ticks` holds the before and after lengths, or null when equal.
 ///
 /// Every position printed, on both sides, is read against the before Take's Bar
 /// lines, so that one position is one Tick throughout; where the before Take
@@ -348,6 +353,9 @@ pub fn run(args: Args) -> battuta::Result<()> {
         println!("{line}");
     }
     crate::wording::table(&rows);
+    if let Some(length) = diff.length_ticks {
+        println!("length: {} -> {} Ticks", length.before, length.after);
+    }
     if let Some(not_compared) = &not_compared {
         println!("{not_compared}");
     }

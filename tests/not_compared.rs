@@ -70,9 +70,9 @@ fn on_channel_0(message: MidiMessage) -> TrackEventKind<'static> {
     }
 }
 
-/// `fixtures/expressive.mid`, changed by `change`, written to `dir/name.mid`.
-fn expressive_with(dir: &Path, name: &str, change: impl FnOnce(&mut Tracks)) -> PathBuf {
-    let bytes = std::fs::read(common::EXPRESSIVE).expect("the fixture is readable");
+/// A fixture changed by `change`, written to `dir/name.mid`.
+fn fixture_with(input: &str, dir: &Path, name: &str, change: impl FnOnce(&mut Tracks)) -> PathBuf {
+    let bytes = std::fs::read(input).expect("the fixture is readable");
     let smf = midly::Smf::parse(&bytes).expect("the fixture parses");
     let mut tracks: Tracks = smf
         .tracks
@@ -272,10 +272,13 @@ fn example(kind: &str) -> Option<Example> {
                 });
             },
         }),
-        // Track 3 ends a beat after its last note-off, where it ended at it:
-        // two Takes of different lengths, alike in every other event.
+        "unpaired_release" => example("unpaired release", 0, 1, |tracks| {
+            add(tracks, 2, 240, common::release(240, 69).1);
+        }),
+        // The conductor track ends a beat after its last event, within the
+        // Take's total length of 5760 Ticks.
         "end_of_track" => example("end of track", 0, 1, |tracks| {
-            let (tick, _) = tracks[3].last_mut().expect("track 3 has an end");
+            let (tick, _) = tracks[0].last_mut().expect("track 0 has an end");
             *tick += 480;
         }),
         // `FF 21 01 00`, a MIDI port, on track 1 at Tick 0.
@@ -345,15 +348,18 @@ fn every_kind_not_compared_is_named_rather_than_no_differences() {
             change,
         } = example(&kind)
             .unwrap_or_else(|| panic!("`{kind}` is not compared and has no example here"));
-        let take = expressive_with(dir.path(), &kind, change);
+        let take = fixture_with(common::EXPRESSIVE, dir.path(), &kind, change);
 
-        let diff = diff_json(common::EXPRESSIVE, &take);
+        let mut diff = diff_json(common::EXPRESSIVE, &take);
         for field in DETERMINATE {
             assert_eq!(
                 diff[field],
                 json!([]),
                 "`{kind}` alone made a determinate difference in `{field}`, so it is compared"
             );
+        }
+        if let Some(summary) = diff["not_compared"][0].as_object_mut() {
+            summary.remove("locations");
         }
         assert_eq!(
             diff["not_compared"],
@@ -362,14 +368,149 @@ fn every_kind_not_compared_is_named_rather_than_no_differences() {
         );
 
         assert_eq!(
-            common::human_output(&["diff", common::EXPRESSIVE, take.to_str().expect("a path")]),
+            common::human_output(&["diff", common::EXPRESSIVE, take.to_str().expect("a path")])
+                .lines()
+                .next()
+                .expect("a summary"),
             format!(
-                "no determinate differences; not compared: {words} ({})\n",
+                "no determinate differences; not compared: {words} ({})",
                 count.said()
             ),
             "`{kind}`"
         );
     }
+}
+
+#[test]
+fn cross_track_release_is_disclosed_separately_from_a_note_duration_change() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let before = common::ORCHESTRATED;
+    let added = fixture_with(before, dir.path(), "added", |tracks| {
+        let (tick, release) = common::release(240, 69);
+        add(tracks, 2, tick, release);
+    });
+    let resized = fixture_with(before, dir.path(), "resized", |tracks| {
+        let event = tracks[1]
+            .iter_mut()
+            .find(|event| {
+                event.0 == 480
+                    && matches!(
+                        event.1,
+                        TrackEventKind::Midi {
+                            message: MidiMessage::NoteOff { key, .. },
+                            ..
+                        } if key.as_int() == 69
+                    )
+            })
+            .expect("the fixture releases A4 at Tick 480");
+        event.0 = 240;
+        tracks[1].sort_by_key(|event| event.0);
+    });
+    let added_diff = diff_json(before, &added);
+    assert_eq!(
+        added_diff["not_compared"],
+        json!([{
+            "kind": "unpaired_release", "before": 0, "after": 1,
+            "locations": [{
+                "track": 2, "tick": 240, "channel": 0, "before": 0, "after": 1,
+                "message": { "kind": "note_off", "pitch": 69, "velocity": 0 },
+            }],
+        }])
+    );
+    let human = common::human_output(&["diff", before, added.to_str().expect("a path")]);
+    assert!(
+        human.contains("track 2, Tick 240, channel 0, NoteOff pitch 69 velocity 0"),
+        "{human}"
+    );
+    assert_eq!(added_diff["changed"], json!([]));
+    let resized_diff = diff_json(before, &resized);
+    assert_eq!(resized_diff["changed"][0]["after"]["duration"], 240);
+    assert_eq!(resized_diff["not_compared"], json!([]));
+    assert_eq!(
+        diff_json(before, Path::new(before))["not_compared"],
+        json!([])
+    );
+}
+
+#[test]
+fn removing_only_the_schubert_unpaired_releases_is_disclosed_in_both_directions() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let before = "fixtures/external/vienna4x22-schubert-d783-15.mid";
+    let unmatched = [
+        (37440, 58),
+        (65900, 65),
+        (75110, 64),
+        (85970, 63),
+        (132370, 64),
+        (142200, 65),
+        (193510, 58),
+        (200890, 56),
+        (235070, 51),
+        (265920, 58),
+    ];
+    let trimmed = fixture_with(before, dir.path(), "trimmed", |tracks| {
+        tracks[0].retain(|&(tick, kind)| {
+            !matches!(
+                kind,
+                TrackEventKind::Midi { channel, message: MidiMessage::NoteOff { key, vel } }
+                    if channel.as_int() == 0 && vel.as_int() == 64
+                        && unmatched.contains(&(tick, key.as_int()))
+            )
+        });
+    });
+    for (left, right, before, after) in [
+        (before, trimmed.as_path(), 10, 0),
+        (trimmed.to_str().expect("a path"), Path::new(before), 0, 10),
+    ] {
+        let diff = diff_json(left, right);
+        let locations: Vec<_> = unmatched
+            .iter()
+            .map(|&(tick, pitch)| {
+                json!({
+                    "track": 0, "tick": tick, "channel": 0,
+                    "before": usize::from(before != 0), "after": usize::from(after != 0),
+                    "message": { "kind": "note_off", "pitch": pitch, "velocity": 64 },
+                })
+            })
+            .collect();
+        assert_eq!(
+            diff["not_compared"],
+            json!([{
+                "kind": "unpaired_release", "before": before, "after": after,
+                "locations": locations,
+            }])
+        );
+        for field in DETERMINATE {
+            assert_eq!(diff[field], json!([]));
+        }
+    }
+}
+
+#[test]
+fn a_restatement_or_trailing_silence_can_lengthen_a_take() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let before = common::RESTATED;
+    let restatement = fixture_with(before, dir.path(), "restatement", |tracks| {
+        let (tick, tempo) = common::tempo(6240, 500_000);
+        add(tracks, 0, tick, tempo);
+    });
+    let silence = fixture_with(before, dir.path(), "silence", |tracks| {
+        tracks[0].last_mut().expect("a track end").0 = 6240;
+    });
+    for after in [&restatement, &silence] {
+        let diff = diff_json(before, after);
+        assert_eq!(
+            diff["length_ticks"],
+            json!({ "before": 4800, "after": 6240 })
+        );
+        assert_eq!(diff["tempos"], json!([]));
+        let human = common::human_output(&["diff", before, after.to_str().expect("a path")]);
+        assert!(human.contains("4800 -> 6240 Ticks"), "{human}");
+    }
+    assert_eq!(
+        diff_json(before, Path::new(before))["length_ticks"],
+        Value::Null
+    );
 }
 
 /// `no differences` survives where it is true. The fixture holds kinds `diff`
@@ -391,7 +532,7 @@ fn a_take_compared_with_itself_still_has_no_differences() {
 #[test]
 fn a_difference_and_a_kind_not_compared_are_both_shown() {
     let dir = tempfile::tempdir().expect("temp dir");
-    let take = expressive_with(dir.path(), "both", |tracks| {
+    let take = fixture_with(common::EXPRESSIVE, dir.path(), "both", |tracks| {
         // Track 3's first note, A2 on channel 2 at Tick 0, from velocity 55 to 70.
         let (_, kind) = tracks[3].first_mut().expect("track 3 strikes first");
         *kind = TrackEventKind::Midi {
@@ -445,5 +586,41 @@ fn the_help_says_some_of_the_piece_is_not_compared() {
     assert!(
         help.contains("not compared:"),
         "the help does not say how a kind not compared is reported:\n{help}"
+    );
+}
+
+#[test]
+fn diff_compares_selectable_bar_grids_with_fractional_beats() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let build = |name, numerator, denominator| {
+        common::build_take(
+            &dir.path().join(name),
+            15,
+            &[(0, numerator, denominator)],
+            &[(0, 60, 60)],
+        )
+    };
+    let two_eighths = build("two_eighths.mid", 2, 8);
+    let four_eighths = build("four_eighths.mid", 4, 8);
+    let two_quarters = build("two_quarters.mid", 2, 4);
+    let four_eighths_path = four_eighths.to_str().expect("a path");
+    let different_metronome = fixture_with(four_eighths_path, dir.path(), "metronome", |tracks| {
+        let (_, signature) = tracks[0]
+            .iter_mut()
+            .find(|(_, kind)| matches!(kind, TrackEventKind::Meta(MetaMessage::TimeSignature(..))))
+            .expect("a conductor time signature");
+        *signature = TrackEventKind::Meta(MetaMessage::TimeSignature(4, 3, 12, 8));
+    });
+    assert_eq!(
+        diff_json(two_eighths.to_str().expect("a path"), &four_eighths)["bar_lines_differ"],
+        true
+    );
+    assert_eq!(
+        diff_json(four_eighths_path, &two_quarters)["bar_lines_differ"],
+        true
+    );
+    assert_eq!(
+        diff_json(four_eighths_path, &different_metronome)["bar_lines_differ"],
+        false
     );
 }

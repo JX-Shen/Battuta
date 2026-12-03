@@ -55,5 +55,5 @@ pub use render::{Attribution, Rendering};
 pub use rig::{Audition, Rig};
 pub use take::{Info, NoBars, StatedTempo, Take, Tempo, TimeSignature};
 pub use temporary::clean_up_on_signals;
-pub use uncompared::{Counted, NotCompared, Uncompared};
+pub use uncompared::{Counted, NotCompared, NotComparedLocation, ReleaseMessage, Uncompared};
 pub use unranked::{Against, State, Unranked};

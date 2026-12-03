@@ -26,6 +26,9 @@ pub struct Diff {
     pub removed: Vec<Note>,
     pub changed: Vec<NoteChange>,
 
+    /// The before and after lengths when they differ, including trailing silence (#116).
+    pub length_ticks: Option<LengthDifference>,
+
     /// Where the two Takes put a channel on different Programs. Never a Rig
     /// difference: which Program is selected is in the file, and what it sounds
     /// like is not compared here at all.
@@ -74,9 +77,9 @@ pub struct Diff {
 
     /// Whether the two Takes' Bar lines differ, so that a Tick of the after
     /// Take placed in its own would be placed elsewhere than in the before
-    /// Take's, which every position is read against — #64. A Take with no Bar
-    /// lines and one with some differ. Not a difference either, and `is_empty`
-    /// does not consult it.
+    /// Take's, which every position is read against — #64. The comparison uses
+    /// Ticks and Beats per Bar for every Take with selectable Bars (#116).
+    /// Not a difference either, and `is_empty` does not consult it.
     pub bar_lines_differ: bool,
 
     /// Whether the two Takes read some Tick at different Elapsed times, so
@@ -84,6 +87,13 @@ pub struct Diff {
     /// every Elapsed time is, may be heard elsewhere in the after Take — #73.
     /// Not a difference, and `is_empty` does not consult it.
     pub elapsed_times_differ: bool,
+}
+
+/// The two Takes' lengths in Ticks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct LengthDifference {
+    pub before: u32,
+    pub after: u32,
 }
 
 /// An uncomparable Bend interval. An empty side has no value conflict.
@@ -384,6 +394,7 @@ impl Diff {
             && self.rank_disagreements.is_empty()
             && self.tempos.is_empty()
             && self.bends.is_empty()
+            && self.length_ticks.is_none()
     }
 }
 
@@ -479,9 +490,22 @@ pub fn diff(before: &Take, after: &Take, tolerance: Option<u32>) -> Result<Diff>
     let (programs, unranked_programs) = program_differences(before, after)?;
     let (controllers, unranked_controllers) = controller_differences(before, after)?;
     let (tempos, unranked_tempos) = tempo_differences(before, after)?;
-    let not_compared =
-        crate::uncompared::not_compared(before, after, &before_notes, &after_notes, &matched_to)?;
+    let before_smf = before.smf()?;
+    let after_smf = after.smf()?;
+    let not_compared = crate::uncompared::not_compared(
+        &before_smf,
+        &after_smf,
+        &before_notes,
+        &after_notes,
+        &matched_to,
+    );
+    let before_length = crate::take::length_ticks(&before_smf);
+    let after_length = crate::take::length_ticks(&after_smf);
     Ok(Diff {
+        length_ticks: (before_length != after_length).then_some(LengthDifference {
+            before: before_length,
+            after: after_length,
+        }),
         tolerance_ticks,
         same_tick_only,
         added,
@@ -499,7 +523,7 @@ pub fn diff(before: &Take, after: &Take, tolerance: Option<u32>) -> Result<Diff>
         unranked_bends,
         unranked_state_sites: state_sites(before, after, &before_notes, &after_notes)?,
         not_compared,
-        bar_lines_differ: before.bar_lines() != after.bar_lines(),
+        bar_lines_differ: before.bar_grid(before_ppq).ok() != after.bar_grid(after_ppq).ok(),
         elapsed_times_differ: !before.elapsed_times()?.reads_alike(&after.elapsed_times()?),
     })
 }
@@ -652,25 +676,18 @@ fn tempo_differences(
     before: &Take,
     after: &Take,
 ) -> Result<(Vec<TempoDifference>, Vec<crate::UnrankedComparison<Tempo>>)> {
-    let before_stated = before.stated_tempos()?;
-    let after_stated = after.stated_tempos()?;
-    let comparison = compare(
-        &crate::take::tempo_timeline(&before_stated),
-        &crate::take::tempo_timeline(&after_stated),
-    );
-    let scalars = |stated: &[crate::StatedTempo]| -> Vec<(u32, Option<i64>)> {
-        stated
+    let before_tempos = crate::take::tempo_timeline(&before.stated_tempos()?);
+    let after_tempos = crate::take::tempo_timeline(&after.stated_tempos()?);
+    let comparison = compare(&before_tempos, &after_tempos);
+    let scalars = |timeline: &crate::reading::Timeline<u32>| -> Vec<(u32, Option<i64>)> {
+        timeline
+            .moments
             .iter()
-            .map(|stated| {
-                (
-                    stated.tick,
-                    Some(i64::from(stated.tempo.micros_per_quarter)),
-                )
-            })
+            .map(|(tick, reading)| (*tick, reading.determinate().flatten().map(i64::from)))
             .collect()
     };
-    let before_values = scalars(&before_stated);
-    let after_values = scalars(&after_stated);
+    let before_values = scalars(&before_tempos);
+    let after_values = scalars(&after_tempos);
     let side = |reading: Reading| TempoSide {
         at_start: reading.at_start.map(as_tempo),
         at_end: reading.at_end.map(as_tempo),

@@ -146,6 +146,11 @@ impl Take {
     /// callers: `Info` carries the Bar count, so a `bar_ticks` that asked `info`
     /// for the PPQ would ask itself.
     pub(crate) fn bar_ticks(&self, ppq: u16) -> Result<u32> {
+        self.bar_grid(ppq).map(|(bar_ticks, _)| bar_ticks)
+    }
+
+    /// Ticks per Bar and Beats per Bar, including Bars with fractional Beat lines.
+    pub(crate) fn bar_grid(&self, ppq: u16) -> Result<(u32, u32)> {
         if ppq == 0 {
             return Err(Error::ZeroPpq {
                 path: self.described_path(),
@@ -170,7 +175,7 @@ impl Take {
                 ppq,
             });
         }
-        Ok(quarters_worth / denominator)
+        Ok((quarters_worth / denominator, u32::from(stated.numerator)))
     }
 }
 

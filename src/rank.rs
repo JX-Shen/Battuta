@@ -166,9 +166,9 @@ impl RankedPairKind {
 /// has no placement convention. `relations`
 /// identifies the corresponding pairs whose relative direction changed. #33.
 ///
-/// A Tick and a channel and no track. A Rank runs within one track (ADR-0008),
-/// so a pair split across two carries no order at all, and that site is an
-/// `UnrankedSite` rather than this.
+/// A Rank runs within one track (ADR-0008). A pair split across tracks is
+/// disclosed separately as an `UnrankedSite`, including at a Tick with a
+/// disagreement in a written relation (#116).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RankDisagreement {
     pub tick: u32,
@@ -1325,8 +1325,8 @@ fn claims(smf: &midly::Smf<'_>, notes: &[Note], releases_only: bool) -> Claims {
 /// Where the two Takes place a ranked pair in different orders, and where
 /// neither order could be read.
 ///
-/// Compare corresponding relations at shared determinate sites; disclose
-/// Unranked over the union of both Takes' sites. See #33.
+/// Compare corresponding written relations; disclose Unranked over the union
+/// of both Takes' sites. See #33 and #116.
 pub(crate) fn rank_differences(
     before: &Take,
     after: &Take,
@@ -1378,7 +1378,6 @@ pub(crate) fn rank_differences(
                 in_before,
                 in_after,
             });
-            continue;
         }
         let (Some(mine), Some(theirs)) = (mine, theirs) else {
             continue;
