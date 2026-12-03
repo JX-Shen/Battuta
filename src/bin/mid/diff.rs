@@ -118,6 +118,9 @@ use std::path::PathBuf;
 /// at the site. Notes use the matching described above. Unmatched relations
 /// are not ordering changes.
 ///
+/// Where a stack changes count, the report names the address, the count in
+/// each Take and the note identities the matching paired, removed or added.
+///
 /// Where a Take writes such a pair across two tracks, the file states no order
 /// at all and the comparison cannot be made. Those sites are reported as
 /// `unranked` and are not themselves differences. Written same-track pairs
@@ -275,7 +278,7 @@ pub fn run(args: Args) -> battuta::Result<()> {
                 println!("{not_compared}");
             }
         }
-        show_ambiguous_matches(&report);
+        show_note_matches(&report);
         return Ok(());
     }
 
@@ -362,11 +365,14 @@ pub fn run(args: Args) -> battuta::Result<()> {
     if let Some(not_compared) = &not_compared {
         println!("{not_compared}");
     }
-    show_ambiguous_matches(&report);
+    show_note_matches(&report);
     Ok(())
 }
 
-fn show_ambiguous_matches(report: &battuta::diff::DiffReport) {
+fn show_note_matches(report: &battuta::diff::DiffReport) {
+    for stack in &report.stacked_note_matches {
+        println!("{}", crate::wording::stacked_note_match(stack));
+    }
     for site in &report.ambiguous_note_matches {
         println!(
             "ambiguous note matching on track {} channel {}: Tick {} -> Tick {} admits equally close pitches",

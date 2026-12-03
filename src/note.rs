@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
@@ -70,6 +71,137 @@ pub struct Note {
     /// The written release: a NoteOff velocity, or None for a velocity-zero NoteOn.
     #[serde(skip)]
     pub(crate) release_velocity: Option<u8>,
+}
+
+/// How a paired release is written in the Take (#122).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum NoteRelease {
+    NoteOff { velocity: u8 },
+    VelocityZeroNoteOn,
+}
+
+impl Note {
+    /// The note's paired release, as the file writes it.
+    pub fn release(&self) -> NoteRelease {
+        match self.release_velocity {
+            Some(velocity) => NoteRelease::NoteOff { velocity },
+            None => NoteRelease::VelocityZeroNoteOn,
+        }
+    }
+}
+
+/// Notes sharing their track, channel, pitch and strike Tick with another note
+/// in the listing.
+pub fn notes_in_stacks(notes: &[Note]) -> impl Iterator<Item = &Note> {
+    let mut counts = HashMap::<_, usize>::new();
+    for note in notes {
+        *counts.entry(strike_address(note)).or_default() += 1;
+    }
+    let stacks: HashSet<_> = counts
+        .into_iter()
+        .filter_map(|(address, count)| (count > 1).then_some(address))
+        .collect();
+    notes
+        .iter()
+        .filter(move |note| stacks.contains(&strike_address(note)))
+}
+
+type StrikeAddress = (usize, u8, u8, u32);
+
+pub(crate) fn strike_address(note: &Note) -> StrikeAddress {
+    (note.track, note.channel, note.pitch, note.start)
+}
+
+/// The correspondence used at a stack whose membership count changed (#122).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct StackedNoteMatch {
+    pub track: usize,
+    pub channel: u8,
+    pub pitch: u8,
+    pub tick: u32,
+    pub before_count: usize,
+    pub after_count: usize,
+    /// All matched pairs touching this address, including moves into or out of it.
+    pub pairs: Vec<NotePair>,
+    pub removed: Vec<NoteId>,
+    pub added: Vec<NoteId>,
+}
+
+/// The identities of one matched note in the two Takes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct NotePair {
+    pub before: NoteId,
+    pub after: NoteId,
+}
+
+impl NoteMatching {
+    pub(crate) fn stacked(&self, before: &[Note], after: &[Note]) -> Vec<StackedNoteMatch> {
+        let mut counts = HashMap::<StrikeAddress, [usize; 2]>::new();
+        for (side, notes) in [before, after].into_iter().enumerate() {
+            for note in notes {
+                counts.entry(strike_address(note)).or_default()[side] += 1;
+            }
+        }
+        let mut stacks: BTreeMap<_, _> = counts
+            .into_iter()
+            .filter(|(_, [before, after])| before != after && (*before > 1 || *after > 1))
+            .map(|(address, [before_count, after_count])| {
+                let (track, channel, pitch, tick) = address;
+                (
+                    address,
+                    StackedNoteMatch {
+                        track,
+                        channel,
+                        pitch,
+                        tick,
+                        before_count,
+                        after_count,
+                        pairs: Vec::new(),
+                        removed: Vec::new(),
+                        added: Vec::new(),
+                    },
+                )
+            })
+            .collect();
+        if stacks.is_empty() {
+            return Vec::new();
+        }
+
+        for (note, partner) in before.iter().zip(&self.partners) {
+            let address = strike_address(note);
+            if let Some(other) = partner.map(|index| &after[index]) {
+                let other_address = strike_address(other);
+                for site in [
+                    Some(address),
+                    (address != other_address).then_some(other_address),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if let Some(stack) = stacks.get_mut(&site) {
+                        stack.pairs.push(NotePair {
+                            before: note.id.clone(),
+                            after: other.id.clone(),
+                        });
+                    }
+                }
+            } else if let Some(stack) = stacks.get_mut(&address) {
+                stack.removed.push(note.id.clone());
+            }
+        }
+        for (note, taken) in after.iter().zip(&self.taken) {
+            if !taken {
+                if let Some(stack) = stacks.get_mut(&strike_address(note)) {
+                    stack.added.push(note.id.clone());
+                }
+            }
+        }
+        stacks.into_values().collect()
+    }
 }
 
 /// A pitch under the two conventions a MIDI file does not carry: which letter

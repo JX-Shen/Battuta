@@ -8,7 +8,7 @@ pub use ppq::{PpqTickRefusal, Rescaling};
 use crate::controller::{FIRST_CHANNEL_MODE, RESET_ALL_CONTROLLERS};
 use crate::edit::{apply_checked, same_file, Edit, EditSet, Origins};
 use crate::error::{Error, Result};
-use crate::note::{match_notes, Note};
+use crate::note::{match_notes, strike_address, Note, StackedNoteMatch};
 use crate::rank::{departures, Departure, RankedPairKind};
 use crate::take::{write_atomically, Take};
 use crate::track::{invalid_track_ends, stated_by, valued, ChannelState, Statement};
@@ -67,9 +67,42 @@ pub struct Derived {
     pub tolerance_ticks: u32,
 }
 
+/// The first difference in the verified replay, in track and written event order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ReplayDifference {
+    pub track: usize,
+    pub tick: u32,
+}
+
+/// How closely a verified replay reproduces the target at the source PPQ (#122).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ReplayPrecision {
+    EventForEvent,
+    RankEquivalent { first_difference: ReplayDifference },
+}
+
+/// The facts disclosed with a verified Edit Set.
+#[derive(Debug, Serialize)]
+#[non_exhaustive]
+pub struct DerivationReceipt {
+    pub replay: ReplayPrecision,
+    pub stacked_note_matches: Vec<StackedNoteMatch>,
+}
+
 /// Derive a verified Edit Set from the note identities in two Takes. A
 /// refusal names the differences the normal form could not reproduce.
 pub fn derive(before: &Take, after: &Take, tolerance_ticks: u32) -> Result<Derived> {
+    derive_with_receipt(before, after, tolerance_ticks).map(|(derived, _)| derived)
+}
+
+/// Derive a verified Edit Set and disclose what the verified replay reproduced.
+pub fn derive_with_receipt(
+    before: &Take,
+    after: &Take,
+    tolerance_ticks: u32,
+) -> Result<(Derived, DerivationReceipt)> {
     before.require_complete()?;
     after.require_complete()?;
     let input = before.smf()?;
@@ -99,10 +132,15 @@ pub fn derive(before: &Take, after: &Take, tolerance_ticks: u32) -> Result<Deriv
     } else {
         derive_at_same_coordinates(before, after, &input, &target, tolerance_ticks)
     };
-    result.map(|edit_set| Derived {
-        edit_set,
-        rescaling,
-        tolerance_ticks,
+    result.map(|(edit_set, receipt)| {
+        (
+            Derived {
+                edit_set,
+                rescaling,
+                tolerance_ticks,
+            },
+            receipt,
+        )
     })
 }
 
@@ -112,7 +150,7 @@ fn derive_at_same_coordinates(
     input: &Smf<'_>,
     target: &Smf<'_>,
     tolerance_ticks: u32,
-) -> Result<EditSet> {
+) -> Result<(EditSet, DerivationReceipt)> {
     let mut differences = structural_differences(input, target);
     let reordered = reordered_tracks(&input.tracks, &target.tracks);
     if !reordered.is_empty() {
@@ -125,6 +163,7 @@ fn derive_at_same_coordinates(
     after_notes.retain(|note| note.track < input.tracks.len());
     let tolerance = (tolerance_ticks > 0).then_some(tolerance_ticks);
     let matching = match_notes(&before_notes, &after_notes, tolerance);
+    let stacked_note_matches = matching.stacked(&before_notes, &after_notes);
     let blocked = derive_notes(
         &before_notes,
         &after_notes,
@@ -144,7 +183,14 @@ fn derive_at_same_coordinates(
         after_notes: &after_notes,
         new_orders: &new_orders,
     };
-    verification.replay(EditSet { edits }, differences, blocked, true)
+    let (edit_set, replay) = verification.replay(EditSet { edits }, differences, blocked, true)?;
+    Ok((
+        edit_set,
+        DerivationReceipt {
+            replay,
+            stacked_note_matches,
+        },
+    ))
 }
 
 struct Verification<'a, 'm> {
@@ -163,7 +209,7 @@ impl Verification<'_, '_> {
         mut differences: Vec<UnreachableDifference>,
         mut blocked: BlockedNotes,
         try_resizes: bool,
-    ) -> Result<EditSet> {
+    ) -> Result<(EditSet, ReplayPrecision)> {
         let Self {
             before,
             input,
@@ -265,7 +311,7 @@ impl Verification<'_, '_> {
             return Err(replay_refusal(differences, conflicts, after_notes));
         }
         if differences.is_empty() && blocked.differences.is_empty() {
-            return Ok(edit_set);
+            return Ok((edit_set, replay_precision(&re_read, target)));
         }
         if try_resizes && blocked.differences.is_empty() {
             let resizes = release_round_trips(
@@ -296,6 +342,33 @@ impl Verification<'_, '_> {
         differences.extend(blocked.differences);
         Err(unreachable(differences))
     }
+}
+
+fn replay_precision(replay: &Smf<'_>, target: &Smf<'_>) -> ReplayPrecision {
+    // Verification has already checked the header and track structure.
+    for (track, (replay, target)) in replay.tracks.iter().zip(&target.tracks).enumerate() {
+        let mut replay = events_at_ticks(replay).peekable();
+        let mut target = events_at_ticks(target).peekable();
+        while let (Some(replayed), Some(wanted)) = (replay.peek(), target.peek()) {
+            if replayed != wanted {
+                break;
+            }
+            replay.next();
+            target.next();
+        }
+        if let Some(tick) = replay
+            .peek()
+            .into_iter()
+            .chain(target.peek())
+            .map(|&(tick, _)| tick)
+            .min()
+        {
+            return ReplayPrecision::RankEquivalent {
+                first_difference: ReplayDifference { track, tick },
+            };
+        }
+    }
+    ReplayPrecision::EventForEvent
 }
 
 fn unreachable(mut differences: Vec<UnreachableDifference>) -> Error {
@@ -645,10 +718,6 @@ impl BlockedNotes {
         self.strikes.insert(strike_address(target));
         true
     }
-}
-
-fn strike_address(note: &Note) -> (usize, u8, u8, u32) {
-    (note.track, note.channel, note.pitch, note.start)
 }
 
 fn derive_notes(
@@ -1473,31 +1542,48 @@ pub fn derive_to_edit_set(
     output: &Path,
     tolerance_ticks: u32,
 ) -> DerivationReport {
+    derive_to_edit_set_with_receipt(before, after, output, tolerance_ticks).0
+}
+
+/// Write the verified Edit Set and return its receipt once the write succeeds.
+pub fn derive_to_edit_set_with_receipt(
+    before: &Path,
+    after: &Path,
+    output: &Path,
+    tolerance_ticks: u32,
+) -> (DerivationReport, Option<DerivationReceipt>) {
     let mut rescaling = None;
     let mut tolerance_used = tolerance_ticks;
+    let mut receipt = None;
     let result = (|| {
         if same_file(before, output) || same_file(after, output) {
             return Err(Error::DeriveWriteInPlace(output.to_path_buf()));
         }
-        let derived = match derive(&Take::read(before)?, &Take::read(after)?, tolerance_ticks) {
-            Err(Error::DeriveAfterRescaling {
-                rescaling: applied,
-                source,
-            }) => {
-                rescaling = Some(applied);
-                return Err(*source);
-            }
-            result => result?,
-        };
+        let (derived, verified) =
+            match derive_with_receipt(&Take::read(before)?, &Take::read(after)?, tolerance_ticks) {
+                Err(Error::DeriveAfterRescaling {
+                    rescaling: applied,
+                    source,
+                }) => {
+                    rescaling = Some(applied);
+                    return Err(*source);
+                }
+                result => result?,
+            };
         rescaling = derived.rescaling;
         tolerance_used = derived.tolerance_ticks;
         let mut bytes = serde_json::to_vec_pretty(&derived.edit_set).expect("Edit Sets serialise");
         bytes.push(b'\n');
-        write_atomically(output, &bytes)
+        write_atomically(output, &bytes)?;
+        receipt = Some(verified);
+        Ok(())
     })();
-    DerivationReport {
-        tolerance_ticks: tolerance_used,
-        rescaling,
-        result,
-    }
+    (
+        DerivationReport {
+            tolerance_ticks: tolerance_used,
+            rescaling,
+            result,
+        },
+        receipt,
+    )
 }

@@ -15,10 +15,12 @@ use std::path::PathBuf;
 /// differences are listed by kind, track and Tick.
 ///
 /// Before writing, the Edit Set is applied and the resulting Take is
-/// re-read to verify the events against the target. On refusal or failed
-/// verification the output is left untouched. With --json, the refusal is
-/// a list of objects with kind, track and tick, with null for an unavailable
-/// location.
+/// re-read to verify the events against the target. The receipt says whether
+/// they match event for event at the source PPQ, gives the first track and Tick
+/// where written order differs, and records the correspondence where a stack
+/// changes count. On refusal or failed verification the output is left untouched.
+/// With --json, the refusal is a list of objects with kind, track and tick,
+/// with null for an unavailable location.
 #[derive(clap::Args)]
 #[command(verbatim_doc_comment)]
 pub struct Args {
@@ -42,16 +44,17 @@ pub struct Args {
 }
 
 pub fn run(args: Args) -> battuta::Result<()> {
-    let battuta::derive::DerivationReport {
-        tolerance_ticks,
-        rescaling,
-        result,
-    } = battuta::derive::derive_to_edit_set(
+    let (report, receipt) = battuta::derive::derive_to_edit_set_with_receipt(
         &args.before,
         &args.after,
         &args.output,
         args.tolerance_ticks,
     );
+    let battuta::derive::DerivationReport {
+        tolerance_ticks,
+        rescaling,
+        result,
+    } = report;
     eprintln!("{}", crate::wording::tolerance(tolerance_ticks));
     if let Some(scaling) = rescaling {
         eprintln!("{}", crate::wording::rescaling(scaling));
@@ -67,9 +70,20 @@ pub fn run(args: Args) -> battuta::Result<()> {
             if let Some(scaling) = rescaling {
                 report["rescaling"] = json!(scaling);
             }
+            if let Some(receipt) = receipt {
+                report["replay"] = json!(receipt.replay);
+                report["stacked_note_matches"] = json!(receipt.stacked_note_matches);
+            }
             println!("{}", crate::json(&report));
         }
-    } else if result.is_ok() {
+    } else if let Some(receipt) = receipt {
+        eprintln!(
+            "{}",
+            crate::wording::replay_precision(receipt.replay, rescaling)
+        );
+        for stack in &receipt.stacked_note_matches {
+            eprintln!("{}", crate::wording::stacked_note_match(stack));
+        }
         println!("{}", args.output.display());
     }
     result

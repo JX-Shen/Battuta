@@ -204,13 +204,27 @@ pub fn note(readings: &Readings, note: &Note) -> Vec<String> {
 /// One note as `inspect` lists it: `note` without the channel, because the
 /// listing ends every line with the identity, which carries it and points at
 /// the note on its own.
-pub fn listed(readings: &Readings, note: &Note) -> Vec<String> {
+pub fn listed(
+    readings: &Readings,
+    note: &Note,
+    release: Option<battuta::note::NoteRelease>,
+) -> Vec<String> {
+    use battuta::note::NoteRelease;
+
     let mut row = vec![
         at(readings, note.start),
         track(note.track, &note.track_names),
         pitch(note.pitch),
     ];
-    row.extend(struck(note));
+    let [velocity, mut duration] = struck(note);
+    match release {
+        Some(NoteRelease::NoteOff { velocity }) => {
+            duration.push_str(&format!(", release velocity {velocity}"));
+        }
+        Some(NoteRelease::VelocityZeroNoteOn) => duration.push_str(", release velocity-0 NoteOn"),
+        _ => {}
+    }
+    row.extend([velocity, duration]);
     row
 }
 
@@ -1655,6 +1669,51 @@ pub fn diff_tolerance(diff: &battuta::Diff) -> String {
 
 pub fn length_difference(length: battuta::diff::LengthDifference) -> String {
     format!("length: {} -> {} Ticks", length.before, length.after)
+}
+
+pub fn stacked_note_match(stack: &battuta::note::StackedNoteMatch) -> String {
+    let mut reading = format!(
+        "stacked notes at track {}, channel {}, {}, tick {}  {} → {}",
+        stack.track,
+        stack.channel,
+        pitch(stack.pitch),
+        stack.tick,
+        stack.before_count,
+        stack.after_count
+    );
+    for pair in &stack.pairs {
+        reading.push_str(&format!(", {}→{}", pair.before, pair.after));
+    }
+    for id in &stack.removed {
+        reading.push_str(&format!(", {id} removed"));
+    }
+    for id in &stack.added {
+        reading.push_str(&format!(", {id} added"));
+    }
+    reading
+}
+
+pub fn replay_precision(
+    replay: battuta::derive::ReplayPrecision,
+    rescaling: Option<battuta::derive::Rescaling>,
+) -> String {
+    use battuta::derive::ReplayPrecision;
+
+    let coordinates = if rescaling.is_some() {
+        " at the source PPQ"
+    } else {
+        ""
+    };
+    match replay {
+        ReplayPrecision::EventForEvent => {
+            format!("replay matches the target event for event{coordinates}")
+        }
+        ReplayPrecision::RankEquivalent { first_difference } => format!(
+            "replay matches the target under Rank{coordinates}. First written event difference at track {}, tick {}",
+            first_difference.track, first_difference.tick
+        ),
+        _ => "replay verified".to_string(),
+    }
 }
 
 pub fn rescaling(scaling: battuta::derive::Rescaling) -> String {

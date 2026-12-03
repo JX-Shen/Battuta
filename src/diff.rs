@@ -1,5 +1,5 @@
 use crate::error::{Error, Result};
-use crate::note::{match_notes, AmbiguousNoteMatch, Note, NoteMatching};
+use crate::note::{match_notes, AmbiguousNoteMatch, Note, NoteMatching, StackedNoteMatch};
 use crate::rank::{RankDisagreement, UnrankedSite};
 use crate::take::{Take, Tempo};
 use serde::Serialize;
@@ -441,6 +441,7 @@ pub struct DiffReport {
     /// Sites with more than one voice assignment at the same total pitch
     /// distance, even where note attributes resolve the choice (#121).
     pub ambiguous_note_matches: Vec<AmbiguousNoteMatch>,
+    pub stacked_note_matches: Vec<StackedNoteMatch>,
 }
 
 /// Compare two Takes: what was added, what was removed, and what stayed but
@@ -482,6 +483,7 @@ pub fn diff_report(before: &Take, after: &Take, tolerance: Option<u32>) -> Resul
     let bound = (same_tick_only || tolerance_ticks > 0).then_some(tolerance_ticks);
     let matching = match_notes(&before_notes, &after_notes, bound);
     let ambiguous_note_matches = matching.ambiguous(&before_notes, &after_notes);
+    let stacked_note_matches = matching.stacked(&before_notes, &after_notes);
     let NoteMatching {
         partners: matched_to,
         taken,
@@ -564,6 +566,7 @@ pub fn diff_report(before: &Take, after: &Take, tolerance: Option<u32>) -> Resul
     Ok(DiffReport {
         diff,
         ambiguous_note_matches,
+        stacked_note_matches,
     })
 }
 

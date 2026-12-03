@@ -88,6 +88,9 @@ use std::path::PathBuf;
 /// note-on by note-on — because that order is what fixes the occurrence index in
 /// every identity, and an agent consuming the payload is entitled to see it.
 /// Every line carries its identity, so the two orders name the same notes.
+/// JSON gives each note's written release in `notes[].release`. The human
+/// listing shows it for stacked notes. A NoteOff has an explicit release
+/// velocity, including zero, and a velocity-zero NoteOn has its own reading.
 ///
 /// Bar lines are derived from the time signature the Take states, which in an
 /// ordinary export lives on a different track than the notes. One time signature
@@ -152,13 +155,20 @@ struct Listing<'a> {
     unranked: Vec<battuta::Unranked>,
     unranked_tempos: Vec<battuta::UnrankedSpan<battuta::Tempo>>,
     stated_tempos: Vec<battuta::StatedTempo>,
-    notes: Vec<battuta::Note>,
+    notes: Vec<ListedNote<'a>>,
     /// How many notes started before the passage are still sounding as it
     /// begins, and so are not in `notes` (#67). Nought for a whole Take.
     /// Appended, and nothing above moved.
     held_in: usize,
     truncated: Option<&'a battuta::take::Truncated>,
     first_tick_events: Vec<battuta::TrackChannelEvents>,
+}
+
+#[derive(serde::Serialize)]
+struct ListedNote<'a> {
+    #[serde(flatten)]
+    note: &'a battuta::Note,
+    release: battuta::note::NoteRelease,
 }
 
 pub fn run(args: Args) -> battuta::Result<()> {
@@ -191,7 +201,13 @@ pub fn run(args: Args) -> battuta::Result<()> {
                 unranked,
                 unranked_tempos,
                 stated_tempos,
-                notes,
+                notes: notes
+                    .iter()
+                    .map(|note| ListedNote {
+                        note,
+                        release: note.release(),
+                    })
+                    .collect(),
                 held_in,
                 truncated: take.truncated(),
                 first_tick_events,
@@ -440,10 +456,14 @@ pub fn run(args: Args) -> battuta::Result<()> {
         let mut notes = notes;
         notes.sort_by_key(|note| note.start);
 
+        let stacked: std::collections::HashSet<_> = battuta::note::notes_in_stacks(&notes)
+            .map(|note| &note.id)
+            .collect();
         let rows: Vec<Vec<String>> = notes
             .iter()
             .map(|note| {
-                let mut row = crate::wording::listed(readings, note);
+                let release = stacked.contains(&note.id).then(|| note.release());
+                let mut row = crate::wording::listed(readings, note, release);
                 // Last, and so never padded: it is the one thing on the line meant
                 // to be copied rather than read.
                 row.push(note.id.to_string());

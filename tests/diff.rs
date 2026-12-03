@@ -575,8 +575,9 @@ fn names_which_of_a_collision_changed() {
         "\
 changed  bar 1 beat 1  track 1  channel 0  C4 n1  moved to bar 1 beat 1+120
 changed  bar 1 beat 3  track 1  channel 0  E4 n1  velocity 30 -> 99
+stacked notes at track 1, channel 0, C4, tick 0  2 → 1, t1:c0:p60:s0:n0→t1:c0:p60:s0:n0, t1:c0:p60:s0:n1→t1:c0:p60:s120:n0
 ",
-        "the row does not say which note of the collision changed"
+        "the rows do not say which note changed and where the moved note went"
     );
 }
 
