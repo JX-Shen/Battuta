@@ -11,6 +11,7 @@ use crate::controller::FIRST_CHANNEL_MODE;
 use crate::note::Note;
 use midly::{MetaMessage, MidiMessage, TrackEventKind};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 /// A kind of Piece content `diff` does not compare.
@@ -178,7 +179,7 @@ pub(crate) fn not_compared(
         before_events.get(&Uncompared::SysEx),
         after_events.get(&Uncompared::SysEx),
     ) {
-        if before.len() > 1 && after.len() > 1 {
+        if count(before) > 1 && count(after) > 1 {
             sysex_locations = sysex_order_locations(before_smf, after_smf);
             if !sysex_locations.is_empty() {
                 found
@@ -320,18 +321,27 @@ fn sysex_order_locations(
     before: &midly::Smf<'_>,
     after: &midly::Smf<'_>,
 ) -> Vec<NotComparedLocation> {
-    fn by_site<'a>(smf: &midly::Smf<'a>) -> BTreeMap<(usize, u32), Vec<&'a [u8]>> {
-        let mut sites = BTreeMap::<_, Vec<_>>::new();
+    fn by_site<'a>(smf: &midly::Smf<'a>) -> BTreeMap<(usize, u32), Vec<Cow<'a, [u8]>>> {
+        let mut packets = BTreeMap::<_, Vec<_>>::new();
         for (track, events) in smf.tracks.iter().enumerate() {
             let mut tick = 0;
             for event in events {
                 tick += event.delta.as_int();
-                if let TrackEventKind::SysEx(payload) = event.kind {
-                    sites.entry((track, tick)).or_default().push(payload);
+                if matches!(
+                    event.kind,
+                    TrackEventKind::SysEx(_) | TrackEventKind::Escape(_)
+                ) {
+                    packets.entry((track, tick)).or_default().push(event.kind);
                 }
             }
         }
-        sites
+        packets
+            .into_iter()
+            .filter_map(|(site, events)| {
+                let messages = complete_sysex_at_tick(events);
+                (messages.len() > 1).then_some((site, messages))
+            })
+            .collect()
     }
 
     let after = by_site(after);
@@ -345,22 +355,63 @@ fn sysex_order_locations(
         .collect()
 }
 
+/// Whether complete messages at one track and Tick reversed a causal pair.
+pub(crate) fn sysex_order_changed_at_tick(
+    before: &[TrackEventKind<'_>],
+    after: &[TrackEventKind<'_>],
+) -> bool {
+    sysex_order_changed(
+        &complete_sysex_at_tick(before.iter().copied()),
+        &complete_sysex_at_tick(after.iter().copied()),
+    )
+}
+
+/// Read complete messages within a site. Stand-alone escapes and packets
+/// completing a message at a different Tick are outside this check (#126).
+fn complete_sysex_at_tick<'a>(
+    events: impl IntoIterator<Item = TrackEventKind<'a>>,
+) -> Vec<Cow<'a, [u8]>> {
+    let mut complete = Vec::new();
+    let mut pending: Option<Vec<u8>> = None;
+    for event in events {
+        match event {
+            TrackEventKind::SysEx(payload) if payload.ends_with(&[0xf7]) => {
+                pending = None;
+                complete.push(Cow::Borrowed(payload));
+            }
+            TrackEventKind::SysEx(payload) => pending = Some(payload.to_vec()),
+            TrackEventKind::Escape(part) => {
+                if let Some(mut payload) = pending.take() {
+                    payload.extend_from_slice(part);
+                    if part.ends_with(&[0xf7]) {
+                        complete.push(Cow::Owned(payload));
+                    } else {
+                        pending = Some(payload);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    complete
+}
+
 /// Whether the same payload occurrences at a site reversed a causal pair.
 /// Correspond identical copies in their written order (#126).
-pub(crate) fn sysex_order_changed(before: &[&[u8]], after: &[&[u8]]) -> bool {
+fn sysex_order_changed(before: &[Cow<'_, [u8]>], after: &[Cow<'_, [u8]>]) -> bool {
     if before.len() != after.len() || before == after {
         return false;
     }
     let mut after_positions = HashMap::<_, VecDeque<_>>::new();
     for (index, payload) in after.iter().enumerate() {
         after_positions
-            .entry(*payload)
+            .entry(payload.as_ref())
             .or_default()
             .push_back(index);
     }
     let Some(positions) = before
         .iter()
-        .map(|payload| after_positions.get_mut(payload)?.pop_front())
+        .map(|payload| after_positions.get_mut(payload.as_ref())?.pop_front())
         .collect::<Option<Vec<_>>>()
     else {
         return false;

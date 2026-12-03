@@ -750,3 +750,68 @@ fn identical_or_disjoint_tunings_commute_in_derive() {
         assert_eq!(result, json!({"edits":[]}));
     }
 }
+
+fn with_split_scale_tunings(dir: &Path, name: &str, in_order: [&'static [u8]; 2]) -> PathBuf {
+    fixture_with(SCHUBERT_TUNING, dir, name, |tracks| {
+        let events = &mut tracks[0];
+        let at = events.iter().position(|(tick, _)| *tick >= 400).unwrap();
+        events.splice(
+            at..at,
+            in_order.into_iter().flat_map(|payload| {
+                let (header, continuation) = payload.split_at(7);
+                [
+                    (400, TrackEventKind::SysEx(header)),
+                    (400, TrackEventKind::Escape(continuation)),
+                ]
+            }),
+        );
+    })
+}
+
+#[test]
+fn diff_discloses_reversed_same_tick_tunings_carried_by_separate_packets() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = with_split_scale_tunings(dir.path(), "a", [LOWER_C, RAISE_C]);
+    let b = with_split_scale_tunings(dir.path(), "b", [RAISE_C, LOWER_C]);
+    let receipt = diff_json(a.to_str().unwrap(), &b);
+    assert_eq!(
+        receipt["not_compared"],
+        json!([{"kind":"sysex", "before":2, "after":2, "locations":[{"track":0, "tick":400}]}])
+    );
+
+    let commuting = with_split_scale_tunings(dir.path(), "c", [LOWER_C, OTHER_CHANNEL]);
+    let commuting_swap = with_split_scale_tunings(dir.path(), "d", [OTHER_CHANNEL, LOWER_C]);
+    assert_eq!(
+        diff_json(commuting.to_str().unwrap(), &commuting_swap)["not_compared"],
+        json!([])
+    );
+}
+
+#[test]
+fn derive_refuses_a_reversed_same_tick_tuning_when_its_value_is_in_the_continuation() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = with_split_scale_tunings(dir.path(), "a", [LOWER_C, RAISE_C]);
+    let b = with_split_scale_tunings(dir.path(), "b", [RAISE_C, LOWER_C]);
+    let output = dir.path().join("derived.json");
+    std::fs::write(&output, "keep existing output").unwrap();
+    for (before, after) in [(&a, &b), (&b, &a)] {
+        let result = mid()
+            .args(["derive", "--json"])
+            .arg(before)
+            .arg(after)
+            .arg("-o")
+            .arg(&output)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(1));
+        let receipt: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(
+            receipt["refusal"],
+            json!([{"kind":"sysex_order", "track":0, "tick":400}])
+        );
+        assert_eq!(
+            std::fs::read_to_string(&output).unwrap(),
+            "keep existing output"
+        );
+    }
+}

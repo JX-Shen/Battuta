@@ -12,7 +12,7 @@ use crate::note::{match_notes, Note};
 use crate::rank::{departures, RankedPairKind};
 use crate::take::{write_atomically, Take};
 use crate::track::{invalid_track_ends, stated_by, valued, ChannelState, Statement};
-use crate::uncompared::{sysex_order_changed, uncompared, Uncompared};
+use crate::uncompared::{sysex_order_changed_at_tick, uncompared, Uncompared};
 use midly::{MetaMessage, MidiMessage, Smf, TrackEvent, TrackEventKind};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -971,16 +971,6 @@ fn differences_at<'a>(
     before: &[TrackEventKind<'a>],
     after: &[TrackEventKind<'a>],
 ) -> Vec<UnreachableKind> {
-    fn sysex<'a>(events: &[TrackEventKind<'a>]) -> Vec<&'a [u8]> {
-        events
-            .iter()
-            .filter_map(|event| match event {
-                TrackEventKind::SysEx(payload) => Some(*payload),
-                _ => None,
-            })
-            .collect()
-    }
-
     // Cancel equal events first, including duplicate statements at a site.
     let mut counts = HashMap::<_, (usize, usize)>::new();
     for event in before {
@@ -1003,7 +993,7 @@ fn differences_at<'a>(
         differences.extend(std::iter::repeat_n(kind, removed.max(added)));
     }
 
-    if sysex_order_changed(&sysex(before), &sysex(after)) {
+    if sysex_order_changed_at_tick(before, after) {
         differences.push(UnreachableKind::SysExOrder);
     }
 
