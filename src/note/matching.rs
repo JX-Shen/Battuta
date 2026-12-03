@@ -109,8 +109,9 @@ fn tied_pitch_assignment(
         .map(|pair| pair.1)
         .chain(unmatched_after.iter().copied())
         .collect();
+    // A single pitch on each side leaves just one pitch correspondence.
     if before.iter().all(|pitch| pitch == &before[0])
-        || after.iter().all(|pitch| pitch == &after[0])
+        && after.iter().all(|pitch| pitch == &after[0])
     {
         return false;
     }

@@ -21,17 +21,21 @@ use std::path::PathBuf;
 /// are counted separately as `unpaired_release`, with track, Tick, channel
 /// and message for each differing release in `locations`.
 ///
-/// Notes are matched in two passes. First by identity — same track, channel,
-/// pitch and start Tick — and then, among whatever is left over, by nearest
-/// neighbour within the same track and channel, as long as the two starts are
-/// no further apart than the tolerance. Whatever is still unmatched is Added or
-/// Removed.
+/// Notes on the same track and channel can match when their start Ticks are
+/// within the tolerance. The assignment makes as many pairs as possible, then
+/// minimises total Tick distance, total pitch distance and the total number
+/// of differing note attributes (duration, strike velocity and release message),
+/// in that order. Note order breaks remaining ties.
+/// Unmatched notes are Added or Removed.
 ///
-/// That second pass is the one that says a note *moved* rather than that one
-/// note vanished and another appeared, and the tolerance is the whole of its
-/// evidence: two notes it pairs have different identities, because a note's
-/// pitch and start Tick are part of what names it. So the tolerance is stated
-/// on every diff — on stderr, and in the payload under `--json`.
+/// With `--tolerance 0`, a pair must also share its start Tick and pitch.
+/// Stacks at one address keep their occurrence order. If their counts differ,
+/// the survivors are chosen by fewest differing note attributes, then earliest
+/// occurrences. The tolerance is stated on stderr and in `--json`.
+///
+/// The diff discloses stacked correspondences and simultaneous strikes that
+/// admit another pairing at the same total pitch distance. JSON carries these
+/// under `stacked_note_matches` and `ambiguous_note_matches`.
 ///
 /// Which Program each channel is on is compared too, and reported as a state
 /// rather than as an event: `program bar 3 beat 1 channel 1 unstated -> 60 (GM
@@ -171,16 +175,16 @@ use std::path::PathBuf;
 /// before Take's. `elapsed_times_differ` is true where the two Takes' tempos
 /// read some Tick at a different Elapsed time.
 ///
-/// Every name a track states is quoted beside the track's number, in written
-/// order, as the Take the row is about states them — the after Take for an
-/// added note or an `after` row, the before Take otherwise. A ranked statement
-/// or an uncompared location shows both where the Takes name its track
+/// Note rows quote the track's names beside its number in written order, from
+/// the after Take for an added note and the before Take otherwise. Match
+/// disclosures give the track number. A ranked statement or an uncompared
+/// location shows both names where the Takes name its track
 /// differently: `track 1 "piano" -> "keys"`, with `unnamed` for a Take that
 /// states no name. Otherwise a track with no name prints only its number. A
 /// row about a channel carries none.
 ///
-/// In JSON every object with a `track` carries `track_names`, and
-/// `against_track` carries `against_track_names`. A ranked statement, an
+/// In JSON, note objects carry `track_names`. Match disclosures carry the
+/// numeric `track`. A ranked statement, an
 /// unranked state site and an uncompared location each describe both Takes,
 /// so they carry `before_track_names` and `after_track_names` instead (and the
 /// site `before_against_track_names` and `after_against_track_names`). Each is
@@ -374,10 +378,7 @@ fn show_note_matches(report: &battuta::diff::DiffReport) {
         println!("{}", crate::wording::stacked_note_match(stack));
     }
     for site in &report.ambiguous_note_matches {
-        println!(
-            "ambiguous note matching on track {} channel {}: Tick {} -> Tick {} admits equally close pitches",
-            site.track, site.channel, site.before_tick, site.after_tick
-        );
+        println!("{}", crate::wording::ambiguous_note_match(site));
     }
 }
 

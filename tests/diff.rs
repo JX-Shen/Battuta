@@ -1568,15 +1568,23 @@ fn a_chord_discloses_a_tie_about_which_pitch_was_removed() {
                 .collect()],
         )
     };
-    let before = take("before.mid", &[60, 64, 70]);
-    let after = take("after.mid", &[62, 70]);
-    for (source, target) in [(&before, &after), (&after, &before)] {
-        let comparison = diff_json(source, target, None);
-        assert_eq!(
-            comparison["ambiguous_note_matches"],
-            serde_json::json!([
-                {"track": 0, "channel": 0, "before_tick": 0, "after_tick": 0}
-            ])
-        );
+    for (before_pitches, after_pitches) in [
+        (&[60, 64, 70][..], &[62, 70][..]),
+        (&[60, 64][..], &[62][..]),
+    ] {
+        let before = take("before.mid", before_pitches);
+        let after = take("after.mid", after_pitches);
+        for (source, target, direction) in
+            [(&before, &after, "forward"), (&after, &before, "reverse")]
+        {
+            let comparison = diff_json(source, target, None);
+            assert_eq!(
+                comparison["ambiguous_note_matches"],
+                serde_json::json!([
+                    {"track": 0, "channel": 0, "before_tick": 0, "after_tick": 0}
+                ]),
+                "{direction}, {before_pitches:?} and {after_pitches:?}"
+            );
+        }
     }
 }

@@ -1671,6 +1671,13 @@ pub fn length_difference(length: battuta::diff::LengthDifference) -> String {
     format!("length: {} -> {} Ticks", length.before, length.after)
 }
 
+pub fn ambiguous_note_match(site: &battuta::note::AmbiguousNoteMatch) -> String {
+    format!(
+        "ambiguous note matching on track {} channel {}: Tick {} -> Tick {} admits another pairing at the same total pitch distance",
+        site.track, site.channel, site.before_tick, site.after_tick
+    )
+}
+
 pub fn stacked_note_match(stack: &battuta::note::StackedNoteMatch) -> String {
     let mut reading = format!(
         "stacked notes at track {}, channel {}, {}, tick {}  {} → {}",
