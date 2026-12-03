@@ -1181,13 +1181,18 @@ fn releases_to_front(
     if current.len() != wanted.len() {
         return None;
     }
+    let wanted_notes = note_messages_at(wanted);
     let mut remaining: Vec<_> = current.iter().copied().enumerate().collect();
     let mut placed = Vec::new();
     for (index, event) in wanted.iter().enumerate() {
-        if remaining
+        let candidate: Vec<_> = wanted[..index]
             .iter()
-            .map(|(_, event)| event)
-            .eq(&wanted[index..])
+            .copied()
+            .chain(remaining.iter().map(|&(_, event)| event))
+            .collect();
+        if candidate == wanted
+            || (note_messages_at(&candidate) == wanted_notes
+                && differences_at(&candidate, wanted).is_empty())
         {
             return Some(placed);
         }
@@ -1197,6 +1202,23 @@ fn releases_to_front(
         placed.push(remaining.remove(position).0);
     }
     Some(placed)
+}
+
+/// Keep the full strike and release messages in order at each note address.
+fn note_messages_at<'a>(
+    events: &[TrackEventKind<'a>],
+) -> BTreeMap<EventAddress, Vec<TrackEventKind<'a>>> {
+    let mut notes = BTreeMap::<_, Vec<_>>::new();
+    for &event in events {
+        let address = event_address(event);
+        if matches!(
+            address.0,
+            UnreachableKind::Note | UnreachableKind::Uncompared(Uncompared::ReleaseVelocity)
+        ) {
+            notes.entry(address).or_default().push(event);
+        }
+    }
+    notes
 }
 
 /// Even with equal event multisets, repeated notes can pair differently.

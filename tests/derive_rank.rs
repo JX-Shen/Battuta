@@ -173,6 +173,51 @@ fn existing_releases_can_change_order_without_changing_the_written_velocities() 
 }
 
 #[test]
+fn existing_releases_can_change_order_when_independent_strikes_commute() {
+    use common::event_stream;
+
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.mid");
+    let b = dir.path().join("b.mid");
+    let edits = dir.path().join("derived.json");
+    let replay = dir.path().join("replay.mid");
+    let notes = [
+        (0, 0x90, 60, 40),
+        (5, 0x90, 60, 60),
+        (10, 0x80, 60, 20),
+        (10, 0x90, 72, 70),
+        (10, 0x90, 74, 80),
+        (10, 0x80, 60, 30),
+        (20, 0x80, 72, 0),
+        (20, 0x80, 74, 0),
+    ];
+    build_note_event_take(&a, &[notes.to_vec()]);
+    build_note_event_take(
+        &b,
+        &[vec![
+            notes[0], notes[1], notes[5], notes[2], notes[4], notes[3], notes[6], notes[7],
+        ]],
+    );
+
+    derive(&a, &b, &edits).success();
+    mid()
+        .arg("apply")
+        .args([&a, &edits])
+        .arg("-o")
+        .arg(&replay)
+        .assert()
+        .success();
+
+    let expected = build_note_event_take(
+        &dir.path().join("expected.mid"),
+        &[vec![
+            notes[0], notes[1], notes[5], notes[2], notes[3], notes[4], notes[6], notes[7],
+        ]],
+    );
+    assert_eq!(event_stream(&replay), event_stream(&expected));
+}
+
+#[test]
 fn an_unwritten_release_velocity_stays_unreachable() {
     let dir = tempfile::tempdir().unwrap();
     let a = dir.path().join("a.mid");
