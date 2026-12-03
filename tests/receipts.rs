@@ -116,6 +116,48 @@ fn diff_and_derive_disclose_the_same_survivor_in_a_shrinking_stack() {
         .stderr(predicates::str::contains(format!("{survivor}→{removed}")));
 }
 
+#[test]
+fn a_shrinking_stack_keeps_the_release_even_when_two_edits_are_needed() {
+    let dir = tempfile::tempdir().unwrap();
+    let strike = (0, 0x90, 60, 64);
+    let source = common::build_note_event_take(
+        &dir.path().join("source.mid"),
+        &[vec![
+            strike,
+            (0, 0x90, 60, 65),
+            (20, 0x80, 60, 17),
+            (30, 0x80, 60, 99),
+        ]],
+    );
+    let target = common::build_note_event_take(
+        &dir.path().join("target.mid"),
+        &[vec![strike, (20, 0x80, 60, 99)]],
+    );
+    let edits = dir.path().join("edits.json");
+    let replay = dir.path().join("replay.mid");
+    let removed = "t0:c0:p60:s0:n0";
+    let survivor = "t0:c0:p60:s0:n1";
+    let expected = json!([{
+        "track":0,"channel":0,"pitch":60,"tick":0,"before_count":2,"after_count":1,
+        "pairs":[{"before":survivor,"after":removed}],
+        "removed":[removed],"added":[]
+    }]);
+    let receipt = derive(&source, &target, &edits);
+    assert_eq!(receipt["replay"], json!({"kind":"event_for_event"}));
+    assert_eq!(receipt["stacked_note_matches"], expected);
+    assert_eq!(diff(&source, &target)["stacked_note_matches"], expected);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&std::fs::read(&edits).unwrap()).unwrap(),
+        json!({"edits":[
+            {"kind":"delete_note","id":removed},
+            {"kind":"set_velocity","id":survivor,"velocity":64},
+            {"kind":"resize_note","id":survivor,"delta_ticks":-10}
+        ]})
+    );
+    apply(&source, &edits, &replay);
+    assert_eq!(event_stream(&replay), event_stream(&target));
+}
+
 fn diff(source: &Path, target: &Path) -> Value {
     let result = mid()
         .arg("diff")

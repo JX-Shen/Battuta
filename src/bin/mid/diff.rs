@@ -23,14 +23,14 @@ use std::path::PathBuf;
 ///
 /// Notes on the same track and channel can match when their start Ticks are
 /// within the tolerance. The assignment makes as many pairs as possible, then
-/// minimises total Tick distance, total pitch distance and the total number
-/// of differing note attributes (duration, strike velocity and release message),
-/// in that order. Note order breaks remaining ties.
+/// minimises total Tick distance, total pitch distance, differing release
+/// messages and differences in duration or strike velocity, in that order.
+/// Note order breaks remaining ties.
 /// Unmatched notes are Added or Removed.
 ///
 /// With `--tolerance 0`, a pair must also share its start Tick and pitch.
 /// Stacks at one address keep their occurrence order. If their counts differ,
-/// the survivors are chosen by fewest differing note attributes, then earliest
+/// the same attribute priorities choose the survivors, then earliest
 /// occurrences. The tolerance is stated on stderr and in `--json`.
 ///
 /// The diff discloses stacked correspondences and simultaneous strikes that

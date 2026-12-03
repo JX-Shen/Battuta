@@ -129,7 +129,7 @@ fn tied_pitch_assignment(
                 graph.candidate(
                     i,
                     j,
-                    [pitch_distance(a, b), i128::from((a, b) == pair), 0, 0, 0],
+                    [pitch_distance(a, b), i128::from((a, b) == pair), 0, 0, 0, 0],
                 );
             }
         }
@@ -145,7 +145,8 @@ fn pitch_distance(a: u8, b: u8) -> i128 {
 }
 
 /// Maximum-cardinality matching within the stated Tick bound, ranked by
-/// total Tick distance, pitch distance, differing attributes and order (#121).
+/// total Tick distance, pitch distance, differing release messages, differing
+/// editable attributes and order (#121).
 /// An absent bound pairs the same Tick and pitch, including within a stack.
 pub(crate) fn match_notes(before: &[Note], after: &[Note], tolerance: Option<u32>) -> NoteMatching {
     let mut groups = BTreeMap::<_, (Vec<_>, Vec<_>)>::new();
@@ -306,13 +307,15 @@ fn assign(
         let from = right.partition_point(|&(_, other)| other.start < low);
         let until = right.partition_point(|&(_, other)| other.start <= high);
         for (j, &(_, other)) in right.iter().enumerate().take(until).skip(from) {
+            let [release, editable] = attribute_differences(note, other);
             candidates.push(Candidate {
                 left: i,
                 right: j,
                 cost: [
                     i128::from(note.start.abs_diff(other.start)),
                     pitch_distance(note.pitch, other.pitch),
-                    differing_attributes(note, other) as i128,
+                    release as i128,
+                    editable as i128,
                     i.abs_diff(j) as i128,
                     i as i128 + j as i128,
                 ],
@@ -349,7 +352,8 @@ fn ordered_assignment(
                     let b = address(&right[candidate.right]);
                     // Among optimal distances, prefer as few exact pairs at
                     // this site as possible.
-                    cost[2..].copy_from_slice(&[i128::from(a == site && b == site), 0, 0]);
+                    cost[2..].fill(0);
+                    cost[2] = i128::from(a == site && b == site);
                 }
                 graph.candidate(candidate.left, candidate.right, cost);
             }
@@ -455,8 +459,8 @@ fn ordered_assignment(
 }
 
 type Pair = (usize, usize);
-type Cost = [i128; 5];
-const ZERO: Cost = [0; 5];
+type Cost = [i128; 6];
+const ZERO: Cost = [0; 6];
 
 struct Candidate {
     left: usize,
@@ -471,10 +475,12 @@ struct Solution {
     pairs: Vec<Pair>,
 }
 
-fn differing_attributes(before: &Note, after: &Note) -> usize {
-    usize::from(before.duration != after.duration)
-        + usize::from(before.velocity != after.velocity)
-        + usize::from(before.release_velocity != after.release_velocity)
+fn attribute_differences(before: &Note, after: &Note) -> [usize; 2] {
+    [
+        usize::from(before.release() != after.release()),
+        usize::from(before.duration != after.duration)
+            + usize::from(before.velocity != after.velocity),
+    ]
 }
 
 /// A stack keeps its occurrence order. Where counts differ, minimise the
@@ -500,12 +506,13 @@ fn pair_stack(
     let slack = longer.len() - shorter.len();
     let states = slack + 1;
     let mut choose = vec![false; shorter.len() * states];
-    let mut next = vec![0; states];
-    let mut current = vec![0; states];
+    let mut next = vec![[0; 2]; states];
+    let mut current = vec![[0; 2]; states];
     for (i, &(_, note)) in shorter.iter().enumerate().rev() {
         for skipped in (0..states).rev() {
-            let keep = differing_attributes(note, longer[i + skipped].1) + next[skipped];
-            let skip = current.get(skipped + 1).copied().unwrap_or(usize::MAX);
+            let differences = attribute_differences(note, longer[i + skipped].1);
+            let keep = std::array::from_fn(|tier| differences[tier] + next[skipped][tier]);
+            let skip = current.get(skipped + 1).copied().unwrap_or([usize::MAX; 2]);
             choose[i * states + skipped] = keep <= skip;
             current[skipped] = keep.min(skip);
         }
