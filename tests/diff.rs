@@ -1332,3 +1332,250 @@ fn an_undeterminable_bpm_is_not_a_tempo_extreme() {
     assert_eq!(side["slowest"]["micros_per_quarter"], 750_000);
     assert_eq!(side["fastest_at"], 960);
 }
+
+#[test]
+fn bounded_drum_moves_pair_in_both_directions() {
+    let dir = tempfile::tempdir().unwrap();
+    let before = "fixtures/external/groove-drummer8-funk.mid";
+    let after = derived_from(
+        dir.path(),
+        before,
+        "two-drum-moves",
+        r#"
+          {"kind":"move_note","id":"t0:c9:p38:s4936:n0","delta_ticks":-60},
+          {"kind":"move_note","id":"t0:c9:p36:s5032:n0","delta_ticks":-60}
+        "#,
+    );
+    let before = Path::new(before);
+    for (source, target, source_ticks, target_ticks) in [
+        (before, after.as_path(), [4936, 5032], [4876, 4972]),
+        (after.as_path(), before, [4876, 4972], [4936, 5032]),
+    ] {
+        let comparison = diff_json(source, target, Some("120"));
+        assert!(list(&comparison, "removed").is_empty());
+        assert!(list(&comparison, "added").is_empty());
+        assert_eq!(
+            changed(&comparison),
+            [38, 36]
+                .into_iter()
+                .enumerate()
+                .map(|(i, pitch)| (
+                    format!("t0:c9:p{pitch}:s{}:n0", source_ticks[i]),
+                    format!("t0:c9:p{pitch}:s{}:n0", target_ticks[i]),
+                    vec!["start".to_string()],
+                ))
+                .collect::<Vec<_>>()
+        );
+    }
+    let declined = diff_json(before, &after, Some("59"));
+    for change in list(&declined, "changed") {
+        let source = change["before"]["start"].as_u64().unwrap();
+        let target = change["after"]["start"].as_u64().unwrap();
+        assert!(source.abs_diff(target) <= 59);
+    }
+    assert_eq!(list(&declined, "removed")[0]["id"], "t0:c9:p36:s5032:n0");
+    assert_eq!(list(&declined, "added")[0]["id"], "t0:c9:p38:s4876:n0");
+}
+
+#[test]
+fn commuting_strikes_pair_by_total_pitch_distance_in_either_written_order() {
+    use common::build_note_event_take;
+
+    let dir = tempfile::tempdir().unwrap();
+    let after = build_note_event_take(
+        &dir.path().join("after.mid"),
+        &[vec![
+            (0, 0x90, 60, 85),
+            (0, 0x90, 57, 64),
+            (20, 0x80, 57, 17),
+            (30, 0x80, 60, 99),
+        ]],
+    );
+    for strikes in [
+        [(0, 0x90, 58, 85), (0, 0x90, 55, 64)],
+        [(0, 0x90, 55, 64), (0, 0x90, 58, 85)],
+    ] {
+        let before = build_note_event_take(
+            &dir.path().join("before.mid"),
+            &[strikes
+                .into_iter()
+                .chain([(20, 0x80, 55, 17), (30, 0x80, 58, 99)])
+                .collect()],
+        );
+        let comparison = diff_json(&before, &after, None);
+        let mut pairs = changed(&comparison);
+        pairs.sort();
+        assert_eq!(
+            pairs,
+            vec![
+                (
+                    "t0:c0:p55:s0:n0".into(),
+                    "t0:c0:p57:s0:n0".into(),
+                    vec!["pitch".into()]
+                ),
+                (
+                    "t0:c0:p58:s0:n0".into(),
+                    "t0:c0:p60:s0:n0".into(),
+                    vec!["pitch".into()]
+                ),
+            ]
+        );
+        assert_eq!(comparison["ambiguous_note_matches"], serde_json::json!([]));
+    }
+}
+
+#[test]
+fn a_descending_chord_discloses_equal_distance_and_uses_the_note_attributes() {
+    use common::build_note_event_take;
+
+    let dir = tempfile::tempdir().unwrap();
+    let before = build_note_event_take(
+        &dir.path().join("before.mid"),
+        &[vec![
+            (0, 0x90, 67, 64),
+            (0, 0x90, 69, 85),
+            (20, 0x80, 67, 17),
+            (30, 0x80, 69, 99),
+        ]],
+    );
+    let after = build_note_event_take(
+        &dir.path().join("after.mid"),
+        &[vec![
+            (0, 0x90, 62, 85),
+            (0, 0x90, 64, 64),
+            (20, 0x80, 64, 17),
+            (30, 0x80, 62, 99),
+        ]],
+    );
+    for (source, target) in [(&before, &after), (&after, &before)] {
+        let comparison = diff_json(source, target, None);
+        let mut pairs = changed(&comparison);
+        pairs.sort();
+        let pitches = if source == &before {
+            [(67, 64), (69, 62)]
+        } else {
+            [(62, 69), (64, 67)]
+        };
+        assert_eq!(
+            pairs,
+            pitches.map(|(from, to)| (
+                format!("t0:c0:p{from}:s0:n0"),
+                format!("t0:c0:p{to}:s0:n0"),
+                vec!["pitch".into()],
+            ))
+        );
+        assert_eq!(
+            comparison["ambiguous_note_matches"],
+            serde_json::json!([
+                {"track": 0, "channel": 0, "before_tick": 0, "after_tick": 0}
+            ])
+        );
+        mid()
+            .arg("diff")
+            .args([source, target])
+            .assert()
+            .success()
+            .stdout(predicates::str::contains("ambiguous note matching"));
+    }
+}
+
+#[test]
+fn stacked_matching_at_zero_prefers_the_unchanged_survivor() {
+    use common::build_note_event_take;
+
+    let dir = tempfile::tempdir().unwrap();
+    let strike = (0, 0x90, 60, 64);
+    let before = build_note_event_take(
+        &dir.path().join("before.mid"),
+        &[vec![strike, strike, (10, 0x80, 60, 17), (20, 0x80, 60, 99)]],
+    );
+    let after = build_note_event_take(
+        &dir.path().join("after.mid"),
+        &[vec![strike, (20, 0x80, 60, 99)]],
+    );
+    for (source, target, only_one_side) in
+        [(&before, &after, "removed"), (&after, &before, "added")]
+    {
+        let comparison = diff_json(source, target, Some("0"));
+        assert_eq!(list(&comparison, only_one_side)[0]["id"], "t0:c0:p60:s0:n0");
+        assert!(changed(&comparison).is_empty());
+        assert!(list(&comparison, "not_compared").is_empty());
+    }
+}
+
+#[test]
+fn equal_stacks_keep_the_written_occurrences() {
+    use common::build_note_event_take;
+
+    let dir = tempfile::tempdir().unwrap();
+    let take = |name, first, second, nearby: Option<u32>| {
+        build_note_event_take(
+            &dir.path().join(name),
+            &[[
+                (0, 0x90, 60, first),
+                (0, 0x90, 60, second),
+                (10, 0x80, 60, 0),
+                (10, 0x80, 60, 0),
+            ]
+            .into_iter()
+            .chain(
+                nearby
+                    .into_iter()
+                    .flat_map(|tick| [(tick, 0x90, 61, 72), (tick + 5, 0x80, 61, 0)]),
+            )
+            .collect()],
+        )
+    };
+    for (before_tick, after_tick, tolerance) in [
+        (None, None, Some("0")),
+        (None, None, None),
+        (Some(40), Some(45), None),
+    ] {
+        let before = take("before.mid", 40, 60, before_tick);
+        let after = take("after.mid", 60, 40, after_tick);
+        let comparison = diff_json(&before, &after, tolerance);
+        let mut expected = [0, 1]
+            .map(|occurrence| {
+                (
+                    format!("t0:c0:p60:s0:n{occurrence}"),
+                    format!("t0:c0:p60:s0:n{occurrence}"),
+                    vec!["velocity".into()],
+                )
+            })
+            .to_vec();
+        if let Some((from, to)) = before_tick.zip(after_tick) {
+            expected.push((
+                format!("t0:c0:p61:s{from}:n0"),
+                format!("t0:c0:p61:s{to}:n0"),
+                vec!["start".into()],
+            ));
+        }
+        assert_eq!(changed(&comparison), expected);
+    }
+}
+
+#[test]
+fn a_chord_discloses_a_tie_about_which_pitch_was_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let take = |name, pitches: &[u8]| {
+        common::build_note_event_take(
+            &dir.path().join(name),
+            &[pitches
+                .iter()
+                .map(|&pitch| (0, 0x90, pitch, 64))
+                .chain(pitches.iter().map(|&pitch| (10, 0x80, pitch, 0)))
+                .collect()],
+        )
+    };
+    let before = take("before.mid", &[60, 64, 70]);
+    let after = take("after.mid", &[62, 70]);
+    for (source, target) in [(&before, &after), (&after, &before)] {
+        let comparison = diff_json(source, target, None);
+        assert_eq!(
+            comparison["ambiguous_note_matches"],
+            serde_json::json!([
+                {"track": 0, "channel": 0, "before_tick": 0, "after_tick": 0}
+            ])
+        );
+    }
+}

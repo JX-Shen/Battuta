@@ -65,9 +65,8 @@ fn stacked_notes_keep_the_input_identities_through_replay() {
 
     let actual = derived["edits"].as_array().unwrap();
     let expected = [
-        json!({"kind": "delete_note", "id": "t0:c0:p60:s0:n2"}),
-        json!({"kind": "set_velocity", "id": "t0:c0:p60:s0:n1", "velocity": 100}),
-        json!({"kind": "resize_note", "id": "t0:c0:p60:s0:n1", "delta_ticks": 120}),
+        json!({"kind": "delete_note", "id": "t0:c0:p60:s0:n1"}),
+        json!({"kind": "set_velocity", "id": "t0:c0:p60:s0:n2", "velocity": 100}),
         json!({"kind": "add_note", "track": 0, "channel": 0, "pitch": 62,
             "start": 480, "duration": 120, "velocity": 60}),
     ];

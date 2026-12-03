@@ -745,6 +745,7 @@ impl Take {
                     velocity: p.velocity,
                     on_event: p.on_event,
                     off_event: p.off_event,
+                    release_velocity: p.release_velocity,
                 };
                 *occurrence += 1;
                 note
@@ -770,6 +771,7 @@ struct Pairing {
     velocity: u8,
     on_event: usize,
     off_event: usize,
+    release_velocity: Option<u8>,
 }
 
 fn pair_track(
@@ -817,6 +819,10 @@ fn pair_track(
                     velocity: open_note.velocity,
                     on_event: open_note.on_event,
                     off_event: event_index,
+                    release_velocity: match message {
+                        MidiMessage::NoteOff { vel, .. } => Some(vel.as_int()),
+                        _ => None,
+                    },
                 });
             }
             _ => {}

@@ -208,19 +208,11 @@ pub(crate) fn not_compared(
         }
     }
 
-    let release = |smf: &midly::Smf, note: &Note| match smf.tracks[note.track][note.off_event].kind
-    {
-        TrackEventKind::Midi {
-            message: MidiMessage::NoteOff { vel, .. },
-            ..
-        } => Some(vel.as_int()),
-        _ => None,
-    };
     let notes_differing = before_notes
         .iter()
         .zip(matched_to)
         .filter_map(|(note, partner)| partner.map(|partner| (note, &after_notes[partner])))
-        .filter(|(mine, theirs)| release(before_smf, mine) != release(after_smf, theirs))
+        .filter(|(mine, theirs)| mine.release_velocity != theirs.release_velocity)
         .count();
     if notes_differing > 0 {
         found.insert(

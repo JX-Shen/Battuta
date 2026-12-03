@@ -59,7 +59,9 @@ fn diff_help_states_the_tolerance_and_its_default() {
         .stdout(predicates::str::contains("sixteenth"))
         .stdout(predicates::str::contains("120"))
         // That the exact-only reading is still reachable.
-        .stdout(predicates::str::contains("0 matches by identity alone"));
+        .stdout(predicates::str::contains(
+            "0 pairs only at the same Tick and pitch",
+        ));
 }
 
 #[test]

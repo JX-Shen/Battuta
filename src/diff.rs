@@ -1,5 +1,5 @@
 use crate::error::{Error, Result};
-use crate::note::{match_notes, Note};
+use crate::note::{match_notes, AmbiguousNoteMatch, Note, NoteMatching};
 use crate::rank::{RankDisagreement, UnrankedSite};
 use crate::take::{Take, Tempo};
 use serde::Serialize;
@@ -432,28 +432,34 @@ impl Diff {
 /// `--tolerance`.
 const DEFAULT_TOLERANCE_DIVISOR: u32 = 4;
 
+/// A comparison and its note-matching disclosures.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct DiffReport {
+    #[serde(flatten)]
+    pub diff: Diff,
+    /// Sites with more than one voice assignment at the same total pitch
+    /// distance, even where note attributes resolve the choice (#121).
+    pub ambiguous_note_matches: Vec<AmbiguousNoteMatch>,
+}
+
 /// Compare two Takes: what was added, what was removed, and what stayed but
-/// changed.
-///
-/// Matching is two passes (#6, under ADR-0004). First by identity — same track, channel,
-/// pitch and start Tick — and then, among whatever is left, greedily by
-/// nearest neighbour within the same track and channel, bounded by `tolerance`.
-/// Whatever is still unmatched is Added or Removed.
-///
-/// The second pass is where this says something content addressing cannot. Two
-/// notes matched there have *different identities*, and pairing them is a claim
-/// that they are nonetheless the same note, moved. The tolerance is the whole of
-/// the evidence for that claim, which is why it is a stated parameter and is
-/// reported back on the `Diff`.
-///
-/// `tolerance` of `None` takes the default, which is a note value and so needs
-/// the Take to say how many Ticks it is. `Some(0)` asks for the first pass
-/// alone: matching by identity and nothing else.
-///
-/// Two Takes that count a different number of Ticks to the quarter note are
-/// refused rather than compared. Every number here is a Tick, and Ticks in the
-/// two files would not be the same unit — see `Error::PpqMismatch`.
+/// changed. See [diff_report] for the matching and its disclosures.
 pub fn diff(before: &Take, after: &Take, tolerance: Option<u32>) -> Result<Diff> {
+    diff_report(before, after, tolerance).map(|report| report.diff)
+}
+
+/// Compare two Takes and disclose where the correspondence uses a tie-break.
+///
+/// Notes are matched on the same track and channel within the Tick tolerance.
+/// The assignment pairs as many notes as possible, then minimises total Tick
+/// distance, pitch distance and differences in note attributes (#121).
+/// Unmatched notes are added or removed.
+///
+/// A missing tolerance defaults to a sixteenth note in the Takes' PPQ. An
+/// explicit zero limits matching to the same Tick and pitch, with occurrence
+/// chosen within a stack. The two Takes must state the same PPQ.
+pub fn diff_report(before: &Take, after: &Take, tolerance: Option<u32>) -> Result<DiffReport> {
     before.require_complete()?;
     after.require_complete()?;
     let before_ppq = before.ppq()?;
@@ -474,7 +480,12 @@ pub fn diff(before: &Take, after: &Take, tolerance: Option<u32>) -> Result<Diff>
 
     let same_tick_only = tolerance.is_none() && tolerance_ticks == 0;
     let bound = (same_tick_only || tolerance_ticks > 0).then_some(tolerance_ticks);
-    let (matched_to, taken) = match_notes(&before_notes, &after_notes, bound);
+    let matching = match_notes(&before_notes, &after_notes, bound);
+    let ambiguous_note_matches = matching.ambiguous(&before_notes, &after_notes);
+    let NoteMatching {
+        partners: matched_to,
+        taken,
+    } = matching;
 
     let mut removed = Vec::new();
     let mut changed = Vec::new();
@@ -485,10 +496,7 @@ pub fn diff(before: &Take, after: &Take, tolerance: Option<u32>) -> Result<Diff>
         };
         let other = &after_notes[candidate];
         let changes = changes_between(note, other);
-        // A matched pair that differs in nothing is not a difference. This is
-        // reachable from the second pass as well as the first: two notes alike
-        // in everything but their occurrence index have different identities and
-        // are the same note.
+        // A change of occurrence alone is not a change to the note.
         if !changes.is_empty() {
             changed.push(NoteChange {
                 before: note.clone(),
@@ -527,7 +535,7 @@ pub fn diff(before: &Take, after: &Take, tolerance: Option<u32>) -> Result<Diff>
     );
     let before_length = crate::take::length_ticks(&before_smf);
     let after_length = crate::take::length_ticks(&after_smf);
-    Ok(Diff {
+    let diff = Diff {
         length_ticks: (before_length != after_length).then_some(LengthDifference {
             before: before_length,
             after: after_length,
@@ -552,6 +560,10 @@ pub fn diff(before: &Take, after: &Take, tolerance: Option<u32>) -> Result<Diff>
         not_compared,
         bar_lines_differ: before.bar_grid(before_ppq).ok() != after.bar_grid(after_ppq).ok(),
         elapsed_times_differ: !before.elapsed_times()?.reads_alike(&after.elapsed_times()?),
+    };
+    Ok(DiffReport {
+        diff,
+        ambiguous_note_matches,
     })
 }
 

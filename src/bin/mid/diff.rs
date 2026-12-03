@@ -199,7 +199,7 @@ pub struct Args {
     /// moved. Defaults to a sixteenth note — the Take's ticks per quarter note
     /// divided by four, so 120 at the usual 480. Below 4 PPQ, the default
     /// pairs only at the same Tick and JSON sets `same_tick_only`. An explicit
-    /// 0 matches by identity alone.
+    /// 0 pairs only at the same Tick and pitch, including within a stack.
     #[arg(long, value_name = "TICKS")]
     tolerance: Option<u32>,
 
@@ -211,17 +211,18 @@ pub struct Args {
 pub fn run(args: Args) -> battuta::Result<()> {
     let before = battuta::Take::read(&args.before)?;
     let after = battuta::Take::read(&args.after)?;
-    let diff = battuta::diff::diff(&before, &after, args.tolerance)?;
+    let report = battuta::diff::diff_report(&before, &after, args.tolerance)?;
+    let diff = &report.diff;
 
     // The library decides *that* the tolerance is part of the answer — it is a
     // field of the `Diff` — and this decides what it says and where it goes.
     // Stderr, so that `--json` on stdout stays one JSON document and a pipeline
     // redirecting the payload cannot drop the disclosure with it. The same
     // reasoning as the Rig disclosure; see ADR-0005.
-    eprintln!("{}", crate::wording::diff_tolerance(&diff));
+    eprintln!("{}", crate::wording::diff_tolerance(diff));
 
     if args.json {
-        println!("{}", crate::json(&diff));
+        println!("{}", crate::json(&report));
         return Ok(());
     }
 
@@ -248,7 +249,7 @@ pub fn run(args: Args) -> battuta::Result<()> {
 
     if diff.is_empty() {
         let sites = unranked_rows(readings, &diff.unranked_sites);
-        let states = unranked_state_rows(readings, &diff);
+        let states = unranked_state_rows(readings, diff);
         if !sites.is_empty() || !states.is_empty() {
             for line in frame() {
                 println!("{line}");
@@ -274,6 +275,7 @@ pub fn run(args: Args) -> battuta::Result<()> {
                 println!("{not_compared}");
             }
         }
+        show_ambiguous_matches(&report);
         return Ok(());
     }
 
@@ -349,7 +351,7 @@ pub fn run(args: Args) -> battuta::Result<()> {
     // Last, and after the differences rather than among them, because they are
     // not differences.
     rows.extend(unranked_rows(readings, &diff.unranked_sites));
-    rows.extend(unranked_state_rows(readings, &diff));
+    rows.extend(unranked_state_rows(readings, diff));
     for line in frame() {
         println!("{line}");
     }
@@ -360,7 +362,17 @@ pub fn run(args: Args) -> battuta::Result<()> {
     if let Some(not_compared) = &not_compared {
         println!("{not_compared}");
     }
+    show_ambiguous_matches(&report);
     Ok(())
+}
+
+fn show_ambiguous_matches(report: &battuta::diff::DiffReport) {
+    for site in &report.ambiguous_note_matches {
+        println!(
+            "ambiguous note matching on track {} channel {}: Tick {} -> Tick {} admits equally close pitches",
+            site.track, site.channel, site.before_tick, site.after_tick
+        );
+    }
 }
 
 fn unranked_state_rows(

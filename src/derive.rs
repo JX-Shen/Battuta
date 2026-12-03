@@ -124,9 +124,14 @@ fn derive_at_same_coordinates(
     let mut after_notes = after.notes()?;
     after_notes.retain(|note| note.track < input.tracks.len());
     let tolerance = (tolerance_ticks > 0).then_some(tolerance_ticks);
-    let (mut matched, taken) = match_notes(&before_notes, &after_notes, tolerance);
-    keep_stacked_survivors((&before_notes, input), (&after_notes, target), &mut matched);
-    let blocked = derive_notes(&before_notes, &after_notes, matched, taken, &mut edits);
+    let matching = match_notes(&before_notes, &after_notes, tolerance);
+    let blocked = derive_notes(
+        &before_notes,
+        &after_notes,
+        matching.partners,
+        matching.taken,
+        &mut edits,
+    );
     let (corrections, new_orders) = rank_changes(input, target);
     derive_channel_state(input, target, &corrections, &mut edits);
     derive_tempos(input, target, &mut edits);
@@ -646,55 +651,6 @@ fn strike_address(note: &Note) -> (usize, u8, u8, u32) {
     (note.track, note.channel, note.pitch, note.start)
 }
 
-/// When deletion renumbers a stack, keep the exact pairs that survive (#120).
-fn keep_stacked_survivors(
-    (before, input): (&[Note], &Smf<'_>),
-    (after, target): (&[Note], &Smf<'_>),
-    matched: &mut [Option<usize>],
-) {
-    let mut stacks = BTreeMap::<_, Vec<_>>::new();
-    for (index, note) in before.iter().enumerate() {
-        stacks.entry(strike_address(note)).or_default().push(index);
-    }
-    for (address, stack) in stacks {
-        if stack.len() < 2 || stack.iter().all(|&index| matched[index].is_some()) {
-            continue;
-        }
-        let mut survivors: Vec<_> = stack.iter().filter_map(|&index| matched[index]).collect();
-        if survivors.is_empty()
-            || survivors
-                .iter()
-                .any(|&index| strike_address(&after[index]) != address)
-        {
-            continue;
-        }
-        survivors.sort_unstable();
-        let mut source = stack.iter().copied();
-        let kept: Option<Vec<_>> = survivors
-            .into_iter()
-            .map(|index| {
-                let note = &after[index];
-                source
-                    .find(|&source| {
-                        let other = &before[source];
-                        (other.velocity, other.duration) == (note.velocity, note.duration)
-                            && input.tracks[other.track][other.off_event].kind
-                                == target.tracks[note.track][note.off_event].kind
-                    })
-                    .map(|source| (source, index))
-            })
-            .collect();
-        if let Some(kept) = kept {
-            for index in stack {
-                matched[index] = None;
-            }
-            for (source, target) in kept {
-                matched[source] = Some(target);
-            }
-        }
-    }
-}
-
 fn derive_notes(
     before: &[Note],
     after: &[Note],
@@ -712,7 +668,7 @@ fn derive_notes(
             Some(index) if strike_address(&after[index]) == strike_address(note) => {
                 let target = &after[index];
                 if !blocked.skip_zero_duration(Some(note), target) {
-                    change_note(note, target, false, edits);
+                    change_note(note, target, edits);
                 }
             }
             Some(index) => moved_from[index] = Some(note),
@@ -724,7 +680,7 @@ fn derive_notes(
     for (index, note) in after.iter().enumerate() {
         if let Some(source) = moved_from[index] {
             if !blocked.skip_zero_duration(Some(source), note) {
-                change_note(source, note, true, edits);
+                change_note(source, note, edits);
             }
         } else if !taken[index] && !blocked.skip_zero_duration(None, note) {
             edits.push(Edit::AddNote {
@@ -740,7 +696,8 @@ fn derive_notes(
     blocked
 }
 
-fn change_note(note: &Note, target: &Note, moved: bool, edits: &mut Vec<Edit>) {
+fn change_note(note: &Note, target: &Note, edits: &mut Vec<Edit>) {
+    let moved = note.start != target.start;
     let mut resize = (note.duration != target.duration).then(|| Edit::ResizeNote {
         id: note.id.clone(),
         delta_ticks: i64::from(target.duration) - i64::from(note.duration),
@@ -755,12 +712,12 @@ fn change_note(note: &Note, target: &Note, moved: bool, edits: &mut Vec<Edit>) {
             id: note.id.clone(),
             delta_ticks: i64::from(target.start) - i64::from(note.start),
         });
-        if note.pitch != target.pitch {
-            edits.push(Edit::TransposeNote {
-                id: note.id.clone(),
-                semitones: i64::from(target.pitch) - i64::from(note.pitch),
-            });
-        }
+    }
+    if note.pitch != target.pitch {
+        edits.push(Edit::TransposeNote {
+            id: note.id.clone(),
+            semitones: i64::from(target.pitch) - i64::from(note.pitch),
+        });
     }
     if target.velocity != note.velocity {
         edits.push(Edit::SetVelocity {

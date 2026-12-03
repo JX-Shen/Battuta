@@ -7,10 +7,9 @@ use std::path::PathBuf;
 /// Takes must have the same format and track structure. Each track must have
 /// exactly one End-of-Track event, as its last event. When the PPQs differ by
 /// an integer factor, the target is read at the source PPQ if every event can
-/// be placed there exactly. A note keeps its identity across both Takes if
-/// only velocity or duration changes. A note present in just one Take is a
-/// deletion or addition by default. A positive tolerance pairs such notes
-/// as moves, a judgement based on their start Ticks in the source PPQ.
+/// be placed there exactly. Notes at the same Tick and pitch can pair by
+/// default. A positive tolerance admits moves and transpositions, bounded
+/// by the difference in start Ticks in the source PPQ.
 /// Controller, Program and Tempo statements are reached at their own addresses.
 /// Event order within a Tick follows the same Rank rules as diff. Unreachable
 /// differences are listed by kind, track and Tick.
@@ -33,7 +32,7 @@ pub struct Args {
     #[arg(short = 'o', long = "output")]
     output: PathBuf,
 
-    /// Maximum distance between start Ticks for pairing as a move. 0 switches off pairing.
+    /// Maximum distance between start Ticks. 0 pairs only at the same Tick and pitch.
     #[arg(long = "tolerance", value_name = "TICKS", default_value_t = 0)]
     tolerance_ticks: u32,
 
