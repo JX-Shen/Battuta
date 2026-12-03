@@ -33,17 +33,21 @@ use std::path::{Path, PathBuf};
 /// found only there — two changes each sound alone and impossible together — is
 /// reported as found, not as the complete list of what stands in the way.
 ///
-/// Then the events sharing each Tick are put in order. A side that moved one
-/// event of a pair — a resize moves a note's release, even one that brings it
-/// back to where it was — and holds both at that Tick decides their order. A
-/// pair neither side moved keeps the common Take's order. A pair that first
-/// meets in the combined Take is ordered by where the notes they belong to begin
-/// in the common Take. Where the two sides wrote a pair in opposite orders, the
-/// combination is refused only if the order is one the file gives a meaning to,
-/// which is exactly an order `mid diff` compares — see `mid diff --help` for
-/// which those are. Any other such pair is ordered as a pair
-/// that first meets is, and the site is disclosed, so that you can narrow an
-/// Edit Set if you mean the other order.
+/// Then the events sharing each Tick are put in order. A side that moved an
+/// event of a pair and holds both at a changed Tick establishes their order.
+/// A replay that leaves that track and Tick unchanged establishes no order
+/// there, even if a resize moved a release away and back. When neither side
+/// moved either event at a changed Tick, the common Take's order stands.
+/// A pair that first meets in the combined Take is ordered by where its notes
+/// begin in the common Take. Where the sides establish opposite orders for
+/// a ranked pair, the combination is refused (see `mid diff --help`). An
+/// unranked disagreement uses the convention for first meetings and the site
+/// is disclosed.
+///
+/// Every kept note must retain its complete release message. The combination
+/// is refused when the established orders cannot preserve those messages,
+/// or when an earlier strike would newly finish after a later strike of the
+/// same channel and pitch on another track while their notes overlap.
 ///
 /// A track's end moves only where a lengthened note now finishes past it, and
 /// every end that moved is reported with where it was and where it is.
@@ -224,7 +228,7 @@ fn refusal(error: &battuta::Error) -> Value {
         }),
         Error::CoreInvalid(source) => json!({
             "kind": "core_invalid",
-            "detail": source.to_string(),
+            "detail": crate::wording::error_detail(source),
         }),
         _ => json!({
             "kind": "combination_failed",

@@ -1775,6 +1775,36 @@ pub fn error_detail(error: &battuta::Error) -> String {
             take.display(),
             error_detail(source),
         ),
+        Error::CoreInvalid(source) => format!(
+            "each Alternative is sound and the two cannot be made together: {} This was found \
+             building the combined Take and is reported as found, which is not a claim that nothing \
+             else stands in the way. Nothing has been written.",
+            error_detail(source),
+        ),
+        Error::CombinedReleaseOrder {
+            tick,
+            first,
+            second,
+            via,
+        } => {
+            let path = if via.is_empty() {
+                String::new()
+            } else {
+                let notes = via.iter().map(ToString::to_string).collect::<Vec<_>>();
+                format!(" through {}", notes.join(", "))
+            };
+            format!(
+                "at tick {tick}, note {first} needs to release before {second} to keep its release \
+                 message, but the Alternatives require the opposite order{path}."
+            )
+        }
+        Error::CombinedReleaseChanged(id) => {
+            format!("the finished Take pairs note {id} with a different release message.")
+        }
+        Error::CombinedSharedChannelReleaseOrder { first, second } => format!(
+            "note {first} would finish after {second}, one note ending inside another on the same \
+             channel and pitch across tracks. A release cannot identify which note it ends."
+        ),
         _ => error.to_string(),
     }
 }
