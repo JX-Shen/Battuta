@@ -84,13 +84,29 @@ pub struct Audition {
     pub rig: PathBuf,
 }
 
-/// The playback and render paths both require a shared timeline (#99).
+/// Check the source Take before preparing anything for playback or rendering.
 pub(crate) fn take_for_rig(path: &Path) -> Result<Take> {
     let take = Take::read(path)?;
-    if take.smf()?.header.format == midly::Format::Sequential {
+    take.require_complete()?;
+    let smf = take.smf()?;
+    if smf.header.format == midly::Format::Sequential {
         return Err(Error::NoSharedTimeline {
             path: path.to_path_buf(),
         });
+    }
+    // FluidSynth 2.6.0 refuses SMF F7 events, including continuations (#109).
+    for (track, events) in smf.tracks.iter().enumerate() {
+        let mut tick = 0;
+        for event in events {
+            tick += event.delta.as_int();
+            if matches!(event.kind, midly::TrackEventKind::Escape(_)) {
+                return Err(Error::RigCannotReadF7 {
+                    path: path.to_path_buf(),
+                    track,
+                    tick,
+                });
+            }
+        }
     }
     Ok(take)
 }

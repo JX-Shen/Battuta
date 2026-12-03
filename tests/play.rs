@@ -660,14 +660,17 @@ fn a_passage_inherits_the_state_before_it_and_leaves_the_rest_behind() {
         &[(0, 240, 60), (1440, 240, 62)],
     );
 
-    let played = play(
-        dir.path(),
-        &[take.to_str().expect("path is UTF-8"), "--bars", "2:2"],
-    );
-    assert!(played.output.status.success(), "{}", played.stderr());
+    // Test the cut directly: the Rig boundary refuses any source carrying F7 (#109).
+    let passage = dir.path().join("passage.mid");
+    battuta::Take::read(&take)
+        .unwrap()
+        .passage("2:2".parse().unwrap())
+        .unwrap()
+        .write(&passage)
+        .unwrap();
 
     assert_eq!(
-        kinds_in(&played.handed),
+        kinds_in(&passage),
         [
             "a note",
             "channel pressure",

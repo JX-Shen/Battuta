@@ -208,8 +208,16 @@ fn hands_fluidsynth_what_play_hands_it_and_the_file_to_write() {
             "-T",
             "wav",
             soundfont,
-            FIXTURE
+            &rendered.argv[8]
         ]
+    );
+    assert_eq!(
+        std::fs::read(&rendered.handed).unwrap(),
+        std::fs::read(FIXTURE).unwrap()
+    );
+    assert!(
+        !Path::new(&rendered.argv[8]).exists(),
+        "temporary Take survived render"
     );
     assert_eq!(
         wav.parent(),
@@ -299,14 +307,19 @@ fn rendering_one_take_twice_writes_one_file_twice() {
         common::fake_fluidsynth(second.path()),
     );
     assert!(a.output.status.success() && b.output.status.success());
-    let without_the_temporary_name = |argv: &[String]| {
+    let without_temporary_names = |argv: &[String]| {
         let mut argv = argv.to_vec();
+        argv.pop();
         argv.remove(4);
         argv
     };
     assert_eq!(
-        without_the_temporary_name(&a.argv),
-        without_the_temporary_name(&b.argv)
+        without_temporary_names(&a.argv),
+        without_temporary_names(&b.argv)
+    );
+    assert_eq!(
+        std::fs::read(&a.handed).unwrap(),
+        std::fs::read(&b.handed).unwrap()
     );
     assert_eq!(a.rendered(), b.rendered());
 }
@@ -743,5 +756,207 @@ done
             assert!(!writing.exists(), "render left its temporary WAV");
         }
         assert_eq!(std::fs::read(&wav).unwrap(), original);
+    }
+}
+
+#[test]
+fn an_incomplete_take_never_reaches_the_rig_or_replaces_the_wav() {
+    let dir = tempfile::tempdir().unwrap();
+    let take = dir.path().join("missing-track.mid");
+    let original = std::fs::read("fixtures/orchestrated.mid").unwrap();
+    std::fs::write(&take, &original[..149]).unwrap();
+    let wav = dir.path().join("existing.wav");
+    let existing = wave(SAMPLES);
+    std::fs::write(&wav, &existing).unwrap();
+    let fake = common::fake_fluidsynth(dir.path());
+    std::fs::write(
+        fake.dir.join("fluidsynth"),
+        "#!/bin/sh\n: > \"$BATTUTA_TEST_SYNTH_CALLED\"\n",
+    )
+    .unwrap();
+    let rig = common::fake_soundfont(&dir.path().join("rig.sf2"));
+
+    for name in ["play", "render"] {
+        for bars in [false, true] {
+            let mut command = mid();
+            command
+                .arg(name)
+                .arg(&take)
+                .arg("--rig")
+                .arg(&rig)
+                .env("PATH", &fake.dir)
+                .env("BATTUTA_TEST_SYNTH_CALLED", &fake.log);
+            if name == "render" {
+                command.arg("-o").arg(&wav);
+            }
+            if bars {
+                command.args(["--bars", "2:2"]);
+            }
+            command
+                .assert()
+                .failure()
+                .stderr(predicates::str::contains("missing track"));
+            assert!(!fake.log.exists(), "FluidSynth was invoked");
+            assert_eq!(std::fs::read(&wav).unwrap(), existing);
+        }
+    }
+
+    let mut complete = original[..149].to_vec();
+    complete[10..12].copy_from_slice(&3u16.to_be_bytes());
+    std::fs::write(&take, complete).unwrap();
+    let rendered = render(dir.path(), &[take.to_str().unwrap(), "--bars", "2:2"]);
+    assert!(rendered.output.status.success(), "{}", rendered.stderr());
+}
+
+#[test]
+fn a_path_replaced_during_render_cannot_split_the_digest_from_the_pcm() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let a = Path::new(FIXTURE).canonicalize().unwrap();
+    let b = Path::new("fixtures/orchestrated.mid")
+        .canonicalize()
+        .unwrap();
+    let input = dir.path().join("working.mid");
+    let wave_a = dir.path().join("a.wav");
+    let wave_b = dir.path().join("b.wav");
+    std::fs::write(&wave_a, wave(&[1, 2, 3, 4])).unwrap();
+    std::fs::write(&wave_b, wave(&[5, 6, 7, 8])).unwrap();
+    let rig = common::fake_soundfont(&dir.path().join("rig.sf2"));
+    let synth = dir.path().join("fluidsynth");
+    std::fs::write(
+        &synth,
+        r#"#!/bin/sh
+if [ "$1" = --version ]; then
+    if [ -n "$BATTUTA_TEST_REPLACE" ]; then
+        /bin/cp "$BATTUTA_TEST_B" "$BATTUTA_TEST_INPUT.next" || exit 1
+        /bin/mv "$BATTUTA_TEST_INPUT.next" "$BATTUTA_TEST_INPUT" || exit 1
+    fi
+    echo "FluidSynth runtime version 2.6.0"
+    exit 0
+fi
+if /usr/bin/cmp -s "$9" "$BATTUTA_TEST_A"; then
+    /bin/cp "$BATTUTA_TEST_WAVE_A" "$5"
+elif /usr/bin/cmp -s "$9" "$BATTUTA_TEST_B"; then
+    /bin/cp "$BATTUTA_TEST_WAVE_B" "$5"
+else
+    exit 1
+fi
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&synth, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let render = |take: &Path, name: &str, replace: bool| {
+        let output = dir.path().join(name);
+        let mut command = mid();
+        command
+            .arg("render")
+            .arg(take)
+            .arg("--rig")
+            .arg(&rig)
+            .arg("-o")
+            .arg(&output)
+            .env("PATH", dir.path())
+            .env("BATTUTA_TEST_A", &a)
+            .env("BATTUTA_TEST_B", &b)
+            .env("BATTUTA_TEST_INPUT", &input)
+            .env("BATTUTA_TEST_WAVE_A", &wave_a)
+            .env("BATTUTA_TEST_WAVE_B", &wave_b);
+        if replace {
+            command.env("BATTUTA_TEST_REPLACE", "1");
+        }
+        command.assert().success();
+        std::fs::read(output).unwrap()
+    };
+
+    let baseline_a = render(&a, "baseline-a.wav", false);
+    let baseline_b = render(&b, "baseline-b.wav", false);
+    assert_ne!(chunks(&baseline_a)[1], chunks(&baseline_b)[1]);
+    std::fs::copy(&a, &input).unwrap();
+    let raced = render(&input, "during-save.wav", true);
+    assert_eq!(sha256(&input), sha256(&b), "the original path must change");
+    assert_eq!(chunks(&raced)[1], chunks(&baseline_a)[1]);
+    assert!(info(&raced, b"ICMT").unwrap().contains(&sha256(&a)));
+}
+
+#[test]
+fn f7_events_are_refused_before_starting_the_rig() {
+    use midly::{MetaMessage, Smf, TrackEvent, TrackEventKind};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = std::fs::read(FIXTURE).unwrap();
+    let wav = dir.path().join("existing.wav");
+    let existing = wave(SAMPLES);
+    std::fs::write(&wav, &existing).unwrap();
+    let ran = dir.path().join("ran");
+    let synth = dir.path().join("fluidsynth");
+    std::fs::write(&synth, "#!/bin/sh\n: > \"$MARKER\"\n").unwrap();
+    std::fs::set_permissions(&synth, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let rig = common::fake_soundfont(&dir.path().join("chosen.sf2"));
+
+    for (file, messages) in [
+        (
+            "continued.mid",
+            vec![
+                (
+                    400,
+                    TrackEventKind::SysEx(&[0x7f, 0x7f, 0x08, 0x08, 0x00, 0x00, 0x01]),
+                ),
+                (
+                    800,
+                    TrackEventKind::Escape(&[64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 0xf7]),
+                ),
+            ],
+        ),
+        ("escape.mid", vec![(1200, TrackEventKind::Escape(&[0xf8]))]),
+    ] {
+        let mut smf = Smf::parse(&fixture).unwrap();
+        let track = smf.tracks.len();
+        let mut messages: Vec<_> = messages
+            .into_iter()
+            .map(|(delta, kind)| TrackEvent {
+                delta: midly::num::u28::new(delta),
+                kind,
+            })
+            .collect();
+        messages.push(TrackEvent {
+            delta: 0.into(),
+            kind: TrackEventKind::Meta(MetaMessage::EndOfTrack),
+        });
+        smf.tracks.push(messages);
+        let take = dir.path().join(file);
+        smf.save(&take).unwrap();
+
+        for name in ["play", "render"] {
+            for bars in [None, Some("1:2"), Some("2:2")] {
+                let mut command = mid();
+                command
+                    .arg(name)
+                    .arg(&take)
+                    .arg("--rig")
+                    .arg(&rig)
+                    .env("PATH", dir.path())
+                    .env("MARKER", &ran);
+                if name == "render" {
+                    command.arg("-o").arg(&wav);
+                }
+                if let Some(bars) = bars {
+                    command.args(["--bars", bars]);
+                }
+                command
+                    .assert()
+                    .failure()
+                    .stderr(predicates::str::contains(format!(
+                        "track {track}, tick 1200"
+                    )))
+                    .stderr(predicates::str::contains(
+                        "current Rig cannot read MIDI event F7",
+                    ));
+                assert!(!ran.exists(), "{name} invoked FluidSynth");
+                assert_eq!(std::fs::read(&wav).unwrap(), existing);
+            }
+        }
     }
 }

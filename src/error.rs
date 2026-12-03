@@ -61,6 +61,13 @@ pub enum Error {
     )]
     NoSharedTimeline { path: PathBuf },
 
+    #[error("{path}: track {track}, tick {tick}: the current Rig cannot read MIDI event F7")]
+    RigCannotReadF7 {
+        path: PathBuf,
+        track: usize,
+        tick: u32,
+    },
+
     #[error(
         "{path} states a time signature whose denominator is 2^{power}, which is not a note value"
     )]

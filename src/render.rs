@@ -94,7 +94,7 @@ pub fn render(
 
     let attribution = Attribution {
         battuta: env!("CARGO_PKG_VERSION").to_string(),
-        take_sha256: sha256_of(take)?,
+        take_sha256: format!("{:x}", Sha256::digest(parsed.bytes())),
         soundfont: rig
             .soundfont
             .file_name()
@@ -104,10 +104,8 @@ pub fn render(
         fluidsynth: fluidsynth_version()?,
     };
 
-    let passage = passage
-        .map(|passage| TemporaryTake::holding(&passage))
-        .transpose()?;
-    let rendered = passage.as_ref().map_or(take, TemporaryTake::path);
+    let input = TemporaryTake::holding(passage.as_ref().unwrap_or(&parsed))?;
+    let rendered = input.path();
 
     let written = |source: std::io::Error| Error::Write {
         path: output.to_path_buf(),
