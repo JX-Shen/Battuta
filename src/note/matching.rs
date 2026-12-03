@@ -338,11 +338,19 @@ fn ordered_assignment(
 ) -> Vec<Pair> {
     let address = |&(_, note): &IndexedNote<'_>| (note.start, note.pitch);
     let len = (left.len(), right.len());
-    let solve = |candidates: &[Candidate], excluded: &BTreeSet<Pair>| {
+    let solve = |candidates: &[Candidate], excluded: &BTreeSet<Pair>, testing_site| {
         let mut graph = Assignment::new(len.0, len.1);
         for candidate in candidates {
             if !excluded.contains(&(candidate.left, candidate.right)) {
-                graph.candidate(candidate.left, candidate.right, candidate.cost);
+                let mut cost = candidate.cost;
+                if let Some(site) = testing_site {
+                    let a = address(&left[candidate.left]);
+                    let b = address(&right[candidate.right]);
+                    // Among optimal distances, prefer as few exact pairs at
+                    // this site as possible.
+                    cost[2..].copy_from_slice(&[i128::from(a == site && b == site), 0, 0]);
+                }
+                graph.candidate(candidate.left, candidate.right, cost);
             }
         }
         graph.solution()
@@ -362,7 +370,8 @@ fn ordered_assignment(
         None
     };
 
-    let initial = solve(&candidates, &BTreeSet::new());
+    let none_excluded = BTreeSet::new();
+    let initial = solve(&candidates, &none_excluded, None);
     if crossing(&initial.pairs).is_none() {
         return initial.pairs;
     }
@@ -389,20 +398,44 @@ fn ordered_assignment(
     for note in right {
         counts.entry(address(note)).or_default().1 += 1;
     }
+    let mut exact = BTreeMap::<_, (usize, bool)>::new();
+    for &(i, j) in &initial.pairs {
+        let site = address(&left[i]);
+        if site == address(&right[j]) {
+            let (count, crossed) = exact.entry(site).or_default();
+            *count += 1;
+            *crossed |= left[i].1.occurrence != right[j].1.occurrence;
+        }
+    }
+    let fixed: BTreeSet<_> = exact
+        .into_iter()
+        .filter_map(|(site, (count, crossed))| {
+            if counts[&site] != (count, count) {
+                return None;
+            }
+            // Pin only a group for which every distance-optimal result
+            // matches the whole stack at this address. Then its only ordered
+            // assignment pairs corresponding occurrences.
+            let forced = !external.contains(&site)
+                || (crossed
+                    && solve(&candidates, &none_excluded, Some(site)).cost[2] == count as i128);
+            forced.then_some(site)
+        })
+        .collect();
     candidates.retain(|candidate| {
         let a = &left[candidate.left];
         let b = &right[candidate.right];
-        let site = address(a);
-        let (before, after) = counts[&site];
-        external.contains(&site) || before != after || a.1.occurrence == b.1.occurrence
+        let from = address(a);
+        let to = address(b);
+        (!fixed.contains(&from) && !fixed.contains(&to))
+            || (from == to && a.1.occurrence == b.1.occurrence)
     });
 
     // The cheapest unrestricted assignment bounds each branch. An ordered
     // assignment cannot contain both edges of a crossing, so one of these
     // branches contains every possible ordered solution.
-    let excluded = BTreeSet::new();
-    let root = solve(&candidates, &excluded);
-    let mut queue = BinaryHeap::from([Reverse((root, excluded))]);
+    let root = solve(&candidates, &none_excluded, None);
+    let mut queue = BinaryHeap::from([Reverse((root, none_excluded))]);
     let mut visited = BTreeSet::new();
     while let Some(Reverse((solution, excluded))) = queue.pop() {
         let Some([a, b]) = crossing(&solution.pairs) else {
@@ -412,7 +445,7 @@ fn ordered_assignment(
             let mut excluded = excluded.clone();
             excluded.insert(pair);
             if visited.insert(excluded.clone()) {
-                let solution = solve(&candidates, &excluded);
+                let solution = solve(&candidates, &excluded, None);
                 queue.push(Reverse((solution, excluded)));
             }
         }
