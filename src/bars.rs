@@ -122,6 +122,10 @@ impl Take {
     /// The one shared capability behind every `--bars`: `inspect` filters notes
     /// by this span, and playing a passage is built from it.
     pub fn tick_span(&self, bars: BarRange) -> Result<TickSpan> {
+        self.tick_span_and_length(bars).map(|(span, _)| span)
+    }
+
+    pub(crate) fn tick_span_and_length(&self, bars: BarRange) -> Result<(TickSpan, u32)> {
         let info = self.info()?;
         let bar_ticks = self.bar_ticks(info.ppq)?;
         let bar_count = bar_count(info.length_ticks, bar_ticks);
@@ -134,10 +138,13 @@ impl Take {
         }
         // Unreachable past the guard above, and clamping rather than wrapping is
         // the safe direction if it ever became reachable.
-        Ok(TickSpan {
-            start: (bars.first - 1).saturating_mul(bar_ticks),
-            end: bars.last.saturating_mul(bar_ticks),
-        })
+        Ok((
+            TickSpan {
+                start: (bars.first - 1).saturating_mul(bar_ticks),
+                end: bars.last.saturating_mul(bar_ticks),
+            },
+            info.length_ticks,
+        ))
     }
 
     /// The length of one Bar, in Ticks. Never zero.

@@ -19,6 +19,9 @@ use std::path::PathBuf;
 /// FluidSynth is handed is a temporary file, and nothing is left behind when
 /// the command ends, Ctrl-C included.
 ///
+/// A selection ending in an unfilled final bar is padded to the end of the bar.
+/// Use the whole Take to compare trailing silence.
+///
 /// Inheriting is a collapse, and one shape of it is refused rather than
 /// played. Everything the Take had already set arrives at the passage's first
 /// Tick, from however many Ticks away — so two events the Take ordered by
@@ -26,7 +29,7 @@ use std::path::PathBuf;
 /// two, nothing orders them: a Program on one track and the notes it governs
 /// on another have no order the file states, and the passage would say less
 /// than the Take did about something you are about to form an opinion from.
-/// The refusal names both tracks and the channel, and nothing is written. A
+/// The refusal names both tracks and source Ticks. Nothing is written. A
 /// site the Take *already* left open is played, not refused — that one is the
 /// author's, and `mid inspect` is where it is reported.
 ///

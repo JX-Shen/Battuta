@@ -697,6 +697,61 @@ fn commute(first: MidiMessage, second: MidiMessage) -> bool {
     })
 }
 
+/// Real-time Scale/Octave Tuning messages that disagree on a shared target
+/// do not commute. Uses CA-021/RP-020 and complete SMF SysEx payloads,
+/// including EOX (#113).
+pub(crate) fn sysex_tunings_conflict(first: &[u8], second: &[u8]) -> bool {
+    let Some((first, second)) = scale_tuning(first).zip(scale_tuning(second)) else {
+        return false;
+    };
+    (first.device == second.device || first.device == 0x7f || second.device == 0x7f)
+        && first.channels & second.channels != 0
+        && first.offsets != second.offsets
+}
+
+struct ScaleTuning {
+    device: u8,
+    channels: u16,
+    offsets: [i32; 12],
+}
+
+fn scale_tuning(bytes: &[u8]) -> Option<ScaleTuning> {
+    let [0x7f, device, 0x08, form, high, middle, low, data @ .., 0xf7] = bytes else {
+        return None;
+    };
+    if *device > 0x7f
+        || *high > 0x03
+        || *middle > 0x7f
+        || *low > 0x7f
+        || data.iter().any(|byte| *byte > 0x7f)
+    {
+        return None;
+    }
+
+    let channels = u16::from(*high) << 14 | u16::from(*middle) << 7 | u16::from(*low);
+    // Both encodings are expressed in 1/8192 cent.
+    let mut offsets = [0; 12];
+    match (*form, data.len()) {
+        (0x08, 12) => {
+            for (offset, &value) in offsets.iter_mut().zip(data) {
+                *offset = (i32::from(value) - 64) * 8192;
+            }
+        }
+        (0x09, 24) => {
+            for (offset, pair) in offsets.iter_mut().zip(data.chunks_exact(2)) {
+                let value = i32::from(pair[0]) << 7 | i32::from(pair[1]);
+                *offset = (value - 8192) * 100;
+            }
+        }
+        _ => return None,
+    }
+    Some(ScaleTuning {
+        device: *device,
+        channels,
+        offsets,
+    })
+}
+
 pub(crate) fn participates(message: &MidiMessage) -> bool {
     Part::of(message).is_some()
 }

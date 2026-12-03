@@ -435,6 +435,27 @@ pub enum Error {
     },
 
     #[error(
+        "this passage cannot carry the complete SysEx message with its written packet timing: \
+         track {track}, tick {tick}."
+    )]
+    PassageCannotCarrySysEx { track: usize, tick: u32 },
+
+    #[error(
+        "this passage would put a SysEx message from tick {sysex_tick} on track {sysex_track} \
+         and {against} from tick {other_tick} on track {other_track} at its first Tick. The Take \
+         orders those messages by Tick. On different tracks the passage would state no order \
+         between them. Nothing has been written.\n\n\
+         Play the whole Take or choose a passage that does not collapse these messages."
+    )]
+    PassageWouldLoseSysExOrder {
+        sysex_track: usize,
+        sysex_tick: u32,
+        other_track: usize,
+        other_tick: u32,
+        against: &'static str,
+    },
+
+    #[error(
         "this passage would inherit a {state} for channel {channel} from tick {from} on track \
          {stating}, and track {sounding} carries {against} of that channel at tick {at}, where \
          the passage begins. The Take orders those two by Tick. The passage puts both at its \

@@ -41,6 +41,9 @@ use std::path::PathBuf;
 /// refused in the same words — the collapse `mid play --help` describes
 /// included.
 ///
+/// A selection ending in an unfilled final bar is padded to the end of the bar.
+/// Use the whole Take to compare trailing silence.
+///
 /// `-o` is required. The file is written beside its destination and renamed
 /// onto it, so the destination holds what it held before or the whole rendered
 /// file, and never the Take or the soundfont. Nothing temporary is left behind,

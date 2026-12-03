@@ -689,3 +689,366 @@ fn distinct_state_addresses_do_not_conflict_and_the_temp_failure_probe_is_live()
     );
     assert!(!fake.log.exists());
 }
+
+fn events_at_ticks<'a>(track: &[midly::TrackEvent<'a>]) -> Vec<(u32, TrackEventKind<'a>)> {
+    let mut tick = 0;
+    track
+        .iter()
+        .map(|event| {
+            tick += event.delta.as_int();
+            (tick, event.kind)
+        })
+        .collect()
+}
+
+fn play_passage(path: &std::path::Path, bars: &str, dir: &std::path::Path) -> Vec<u8> {
+    let fake = fake_fluidsynth(dir);
+    let rig = common::fake_soundfont(&dir.join("rig.sf2"));
+    let output = mid()
+        .arg("play")
+        .arg(path)
+        .args(["--bars", bars, "--rig"])
+        .arg(rig)
+        .env("PATH", &fake.dir)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    std::fs::read(&fake.handed).unwrap()
+}
+
+#[test]
+fn the_end_of_the_take_keeps_its_controllers_in_written_order() {
+    for tick in [1919, 1920] {
+        let dir = tempfile::tempdir().unwrap();
+        let take = passage_case(
+            &dir.path().join("end.mid"),
+            &[vec![
+                common::strike(960, 60),
+                common::control_change(1200, 64, 127),
+                common::release(1440, 60),
+                common::control_change(tick, 64, 0),
+                common::control_change(tick, 11, 0),
+            ]],
+        );
+        let bytes = play_passage(&take, "2:2", dir.path());
+        let handed = midly::Smf::parse(&bytes).unwrap();
+        assert_eq!(
+            events_at_ticks(&handed.tracks[1]),
+            vec![
+                common::strike(0, 60),
+                common::control_change(240, 64, 127),
+                common::release(480, 60),
+                common::control_change(tick - 960, 64, 0),
+                common::control_change(tick - 960, 11, 0),
+                (960, TrackEventKind::Meta(MetaMessage::EndOfTrack)),
+            ]
+        );
+    }
+}
+
+#[test]
+fn an_unpaired_release_keeps_its_written_track_order_and_encoding() {
+    let dir = tempfile::tempdir().unwrap();
+    let note = |tick, message| {
+        (
+            tick,
+            TrackEventKind::Midi {
+                channel: 7.into(),
+                message,
+            },
+        )
+    };
+    let real_off = note(
+        1000,
+        MidiMessage::NoteOff {
+            key: 50.into(),
+            vel: 42.into(),
+        },
+    );
+    let zero_on = note(
+        1000,
+        MidiMessage::NoteOn {
+            key: 51.into(),
+            vel: 0.into(),
+        },
+    );
+    let marker = (1000, TrackEventKind::Meta(MetaMessage::Marker(b"cut")));
+    let take = passage_case(
+        &dir.path().join("release.mid"),
+        &[
+            vec![
+                common::strike(900, 52),
+                real_off,
+                marker,
+                zero_on,
+                common::release(1100, 52),
+            ],
+            vec![
+                note(
+                    960,
+                    MidiMessage::NoteOn {
+                        key: 50.into(),
+                        vel: 64.into(),
+                    },
+                ),
+                note(
+                    1120,
+                    MidiMessage::NoteOff {
+                        key: 50.into(),
+                        vel: 0.into(),
+                    },
+                ),
+            ],
+        ],
+    );
+    let bytes = play_passage(&take, "2:2", dir.path());
+    let handed = midly::Smf::parse(&bytes).unwrap();
+    assert_eq!(
+        events_at_ticks(&handed.tracks[1]),
+        vec![
+            (40, real_off.1),
+            (40, marker.1),
+            (40, zero_on.1),
+            (960, TrackEventKind::Meta(MetaMessage::EndOfTrack)),
+        ]
+    );
+    assert_eq!(events_at_ticks(&handed.tracks[2])[1].0, 160);
+}
+
+#[test]
+fn only_final_program_statements_compete_without_a_bank_select_or_reader() {
+    let dir = tempfile::tempdir().unwrap();
+    let programs = vec![state(0, 0, "program", 40), state(720, 0, "program", 60)];
+    let notes = vec![common::strike(1000, 60), common::release(1440, 60)];
+    let mut restatement = vec![state(840, 0, "program", 60)];
+    let path = dir.path().join("program.mid");
+    let take = passage_case(
+        &path,
+        &[programs.clone(), restatement.clone(), notes.clone()],
+    );
+    let bytes = play_passage(&take, "2:2", dir.path());
+    let handed = midly::Smf::parse(&bytes).unwrap();
+    assert_eq!(
+        &events_at_ticks(&handed.tracks[1])[..2],
+        &[state(0, 0, "program", 40), state(0, 0, "program", 60)]
+    );
+
+    restatement[0] = state(840, 0, "program", 61);
+    let take = passage_case(
+        &path,
+        &[programs.clone(), restatement.clone(), notes.clone()],
+    );
+    assert!(matches!(
+        battuta::Take::read(&take)
+            .unwrap()
+            .passage("2:2".parse().unwrap()),
+        Err(battuta::Error::PassageWouldLoseStateOrder {
+            first_value: 60,
+            second_value: 61,
+            ..
+        })
+    ));
+
+    restatement[0] = state(840, 0, "program", 60);
+    for guarded in [common::control_change(720, 0, 3), common::strike(960, 60)] {
+        let mut guarded_track = programs.clone();
+        guarded_track.push(guarded);
+        if guarded.0 == 960 {
+            guarded_track.push(common::release(1440, 60));
+        }
+        let take = passage_case(&path, &[guarded_track, restatement.clone()]);
+        assert!(battuta::Take::read(&take)
+            .unwrap()
+            .passage("2:2".parse().unwrap())
+            .is_err());
+    }
+}
+
+const TUNING_START: TrackEventKind<'static> = TrackEventKind::SysEx(&[0x7f, 0x7f, 8, 8, 0]);
+const TUNING_MIDDLE: TrackEventKind<'static> = TrackEventKind::Escape(&[0, 1, 64, 64, 64, 64]);
+const TUNING_END: TrackEventKind<'static> =
+    TrackEventKind::Escape(&[14, 64, 64, 64, 64, 64, 64, 64, 0xf7]);
+
+#[test]
+fn a_passage_keeps_each_packet_of_a_complete_sysex_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("tuning.mid");
+    let output = dir.path().join("passage.mid");
+    let standalone_escape = TrackEventKind::Escape(&[0xf8]);
+    for (source, expected) in [
+        ([1000, 1040, 1080], [40, 80, 120]),
+        ([400, 400, 400], [0, 0, 0]),
+    ] {
+        let take = passage_case(
+            &input,
+            &[
+                vec![
+                    (source[0], TUNING_START),
+                    (source[1], TUNING_MIDDLE),
+                    (source[2], TUNING_END),
+                ],
+                vec![(600, standalone_escape), (1200, standalone_escape)],
+            ],
+        );
+        battuta::Take::read(&take)
+            .unwrap()
+            .passage("2:2".parse().unwrap())
+            .unwrap()
+            .write(&output)
+            .unwrap();
+        let bytes = std::fs::read(&output).unwrap();
+        let smf = midly::Smf::parse(&bytes).unwrap();
+        let end = (960, TrackEventKind::Meta(MetaMessage::EndOfTrack));
+        assert_eq!(
+            events_at_ticks(&smf.tracks[1]),
+            vec![
+                (expected[0], TUNING_START),
+                (expected[1], TUNING_MIDDLE),
+                (expected[2], TUNING_END),
+                end,
+            ]
+        );
+        assert_eq!(
+            events_at_ticks(&smf.tracks[2]),
+            vec![(240, standalone_escape), end]
+        );
+    }
+}
+
+#[test]
+fn a_passage_refuses_to_drop_or_retime_sysex_packets() {
+    let dir = tempfile::tempdir().unwrap();
+    for (packets, named_tick) in [
+        (
+            vec![
+                (400, TUNING_START),
+                (800, TUNING_MIDDLE),
+                (1200, TUNING_END),
+            ],
+            800,
+        ),
+        (vec![(400, TUNING_START), (800, TUNING_END)], 800),
+        (vec![(1800, TUNING_START), (2000, TUNING_END)], 2000),
+        (vec![(1800, TUNING_START)], 1800),
+    ] {
+        let take = passage_case(&dir.path().join("uncarryable.mid"), &[packets]);
+        let error = battuta::Take::read(&take)
+            .unwrap()
+            .passage("2:2".parse().unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("SysEx") && error.contains("track 1"),
+            "{error}"
+        );
+        assert!(error.contains(&format!("tick {named_tick}")), "{error}");
+    }
+}
+
+#[test]
+fn a_passage_refuses_to_collapse_sysex_order_across_tracks() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ordered.mid");
+    let gm_on = (240, TrackEventKind::SysEx(&[0x7e, 0x7f, 9, 1, 0xf7]));
+    let cc = common::control_change(960, 7, 0);
+    let down = TrackEventKind::SysEx(&[
+        0x7f, 0x7f, 8, 8, 0, 0, 1, 64, 64, 64, 64, 14, 64, 64, 64, 64, 64, 64, 64, 0xf7,
+    ]);
+    let up = TrackEventKind::SysEx(&[
+        0x7f, 0x7f, 8, 8, 0, 0, 1, 64, 64, 64, 64, 114, 64, 64, 64, 64, 64, 64, 64, 0xf7,
+    ]);
+    for (first, second) in [
+        (gm_on, cc),
+        ((240, down), (480, up)),
+        ((240, up), (480, down)),
+    ] {
+        for tracks in [
+            vec![vec![first], vec![second]],
+            vec![vec![second], vec![first]],
+        ] {
+            let take = passage_case(&path, &tracks);
+            let fake = fake_fluidsynth(dir.path());
+            let output = mid()
+                .arg("play")
+                .arg(take)
+                .args(["--bars", "2:2"])
+                .env("PATH", &fake.dir)
+                .env_remove("BATTUTA_SOUNDFONT")
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(1), "{output:?}");
+            let error = String::from_utf8(output.stderr).unwrap();
+            for phrase in ["SysEx", "track 1", "track 2", "tick 240"] {
+                assert!(error.contains(phrase), "{error}");
+            }
+            assert!(error.contains(&format!("tick {}", second.0)), "{error}");
+            assert!(!fake.handed.exists());
+        }
+
+        let take = passage_case(&path, &[vec![first, second]]);
+        let bytes = play_passage(&take, "2:2", dir.path());
+        let handed = midly::Smf::parse(&bytes).unwrap();
+        assert_eq!(
+            &events_at_ticks(&handed.tracks[1])[..2],
+            &[(0, first.1), (0, second.1)]
+        );
+        std::fs::remove_file(dir.path().join("handed.mid")).unwrap();
+
+        let take = passage_case(&path, &[vec![first], vec![(first.0, second.1)]]);
+        assert!(battuta::Take::read(&take)
+            .unwrap()
+            .passage("2:2".parse().unwrap())
+            .is_ok());
+    }
+}
+
+#[test]
+fn both_audition_commands_explain_padding_and_trailing_silence() {
+    for command in ["play", "render"] {
+        let help = common::human_output(&[command, "--help"]);
+        assert!(help.contains("padded to the end of the bar"), "{help}");
+        assert!(help.contains("trailing silence"), "{help}");
+        assert!(help.contains("whole Take to compare"), "{help}");
+    }
+}
+
+#[test]
+fn a_passage_checks_tuning_values_only_where_targets_overlap() {
+    const FLAT: [u8; 20] = [
+        0x7f, 0x7f, 8, 8, 0, 0, 1, 14, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 0xf7,
+    ];
+    const SHARP_OTHER_CHANNEL: [u8; 20] = {
+        let mut tuning = FLAT;
+        tuning[6] = 2;
+        tuning[7] = 114;
+        tuning
+    };
+    const FLAT_HIGH_RESOLUTION: [u8; 32] = [
+        0x7f, 0x7f, 8, 9, 0, 0, 1, 32, 0, 64, 0, 64, 0, 64, 0, 64, 0, 64, 0, 64, 0, 64, 0, 64, 0,
+        64, 0, 64, 0, 64, 0, 0xf7,
+    ];
+    const SHARP_HIGH_RESOLUTION: [u8; 32] = {
+        let mut tuning = FLAT_HIGH_RESOLUTION;
+        tuning[7] = 96;
+        tuning
+    };
+    let dir = tempfile::tempdir().unwrap();
+    for (other, safe) in [
+        (SHARP_OTHER_CHANNEL.as_slice(), true),
+        (FLAT_HIGH_RESOLUTION.as_slice(), true),
+        (SHARP_HIGH_RESOLUTION.as_slice(), false),
+    ] {
+        let take = passage_case(
+            &dir.path().join("tuning-address.mid"),
+            &[
+                vec![(240, TrackEventKind::SysEx(&FLAT))],
+                vec![(480, TrackEventKind::SysEx(other))],
+                vec![common::strike(960, 60), common::release(1440, 60)],
+            ],
+        );
+        let result = battuta::Take::read(&take)
+            .unwrap()
+            .passage("2:2".parse().unwrap());
+        assert_eq!(result.is_ok(), safe, "{result:?}");
+    }
+}

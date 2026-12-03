@@ -624,7 +624,7 @@ fn a_passage_inherits_the_state_before_it_and_leaves_the_rest_behind() {
             0,
             on_channel(MidiMessage::ChannelAftertouch { vel: u7::new(64) }),
         ),
-        (0, TrackEventKind::SysEx(&[0x7e, 0x7f, 0x09, 0x01])),
+        (0, TrackEventKind::SysEx(&[0x7e, 0x7f, 0x09, 0x01, 0xf7])),
         (0, meta(MetaMessage::Tempo(u24::new(400_000)))),
         (0, meta(MetaMessage::KeySignature(2, false))),
         (0, meta(MetaMessage::TrackName(b"right hand"))),

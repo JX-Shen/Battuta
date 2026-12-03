@@ -13,6 +13,7 @@ use crate::take::Take;
 use crate::track::with_delta_times;
 use crate::unranked::State;
 use midly::{MetaMessage, MidiMessage, TrackEvent, TrackEventKind};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 
 impl Take {
@@ -25,39 +26,54 @@ impl Take {
     /// It carries the notes that start inside the range, whole, and the state
     /// the Take had already set by the time the range began (#4). Non-note
     /// events travel inside the range and through the last kept release (#100).
+    /// If the range ends at the Take's final Tick, those closing events travel
+    /// too (#113).
     pub fn passage(&self, bars: BarRange) -> Result<Take> {
-        let span = self.tick_span(bars)?;
+        let (span, take_end) = self.tick_span_and_length(bars)?;
         let mut smf = self.smf()?;
 
-        // Both events of a note travel or neither does. A note-off left behind
-        // by a note that started before the passage would release a note that
-        // nothing in the passage ever struck.
-        let mut kept: Vec<HashSet<usize>> = vec![HashSet::new(); smf.tracks.len()];
+        // Both events of a paired note travel or neither does. An omitted
+        // note's release must not look like an unpaired release.
+        let mut notes = vec![NoteSelection::default(); smf.tracks.len()];
         let mut last_kept_release = None;
         for note in self.notes()? {
             if span.start <= note.start && note.start < span.end {
-                kept[note.track].insert(note.on_event);
-                kept[note.track].insert(note.off_event);
+                notes[note.track].kept.insert(note.on_event);
+                notes[note.track].kept.insert(note.off_event);
                 last_kept_release = last_kept_release.max(Some(note.start + note.duration));
+            } else {
+                notes[note.track].omitted_releases.insert(note.off_event);
             }
         }
 
+        // Keep non-note events on the Take's closing Bar line as well (#113).
+        let closing = last_kept_release.max((span.end == take_end).then_some(take_end));
+
         // What each track puts at the passage's first Tick, gathered across all
         // of them, because the question it answers is a cross-track one.
-        let mut landings: Vec<Landing> = Vec::new();
+        let mut landings = Vec::new();
+        let mut sysex_landings = Vec::new();
         for (index, track) in smf.tracks.iter_mut().enumerate() {
             *track = restricted(
                 track,
                 span,
-                last_kept_release,
-                &kept[index],
+                closing,
+                &notes[index],
                 index,
                 &mut landings,
+                &mut sysex_landings,
             )?;
         }
+        keeps_the_sysex_orders(&sysex_landings, &landings)?;
         keeps_the_orders_the_take_stated(&landings)?;
         Take::from_smf(&smf)
     }
+}
+
+#[derive(Clone, Default)]
+struct NoteSelection {
+    kept: HashSet<usize>,
+    omitted_releases: HashSet<usize>,
 }
 
 /// One event the passage puts at its first Tick, and the Tick it held before.
@@ -73,6 +89,66 @@ struct Landing {
     /// The Tick this event held in the Take the passage was cut from.
     from: u32,
     reset: bool,
+}
+
+struct SysExLanding<'a> {
+    track: usize,
+    from: u32,
+    payload: Cow<'a, [u8]>,
+}
+
+fn keeps_the_sysex_orders(sysex: &[SysExLanding<'_>], landings: &[Landing]) -> Result<()> {
+    for (index, message) in sysex.iter().enumerate() {
+        let loses_order_with = |track, from| track != message.track && from != message.from;
+        let refusal = |other_track, other_tick, against| Error::PassageWouldLoseSysExOrder {
+            sysex_track: message.track,
+            sysex_tick: message.from,
+            other_track,
+            other_tick,
+            against,
+        };
+        if let Some(other) = sysex[index + 1..].iter().find(|other| {
+            loses_order_with(other.track, other.from)
+                && rank::sysex_tunings_conflict(&message.payload, &other.payload)
+        }) {
+            return Err(refusal(other.track, other.from, "another SysEx tuning"));
+        }
+
+        // General MIDI System On resets channel state (#113).
+        if matches!(&*message.payload, [0x7e, device, 0x09, 0x01, 0xf7] if *device <= 0x7f) {
+            if let Some(other) = landings
+                .iter()
+                .find(|other| loses_order_with(other.track, other.from) && other.message.is_some())
+            {
+                return Err(refusal(other.track, other.from, "a channel message"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn final_programs(landings: &[Landing]) -> BTreeMap<(Option<u8>, usize), usize> {
+    let mut observed = HashSet::new();
+    let mut final_programs = BTreeMap::new();
+    for (index, landing) in landings.iter().enumerate() {
+        let Some(message) = landing.message else {
+            continue;
+        };
+        match message {
+            MidiMessage::ProgramChange { .. } => {
+                final_programs.insert((landing.channel, landing.track), index);
+            }
+            MidiMessage::Controller { controller, .. } if matches!(controller.as_int(), 0 | 32) => {
+                observed.insert(landing.channel);
+            }
+            _ if rank::is_strike(&message) => {
+                observed.insert(landing.channel);
+            }
+            _ => {}
+        }
+    }
+    final_programs.retain(|(channel, _), _| !observed.contains(channel));
+    final_programs
 }
 
 /// Refuse a passage that would state no order where the Take stated one.
@@ -96,8 +172,29 @@ struct Landing {
 /// A pair that shared a Tick in the Take already is left alone: it arrived
 /// unranked and the passage has taken nothing away.
 fn keeps_the_orders_the_take_stated(landings: &[Landing]) -> Result<()> {
+    // The earlier Programs are still carried. Only the final statements compete
+    // when there is no Bank Select or strike at the landing on that channel (#113).
+    let final_programs = final_programs(landings);
+    let compared = landings
+        .iter()
+        .enumerate()
+        .filter(|(_, landing)| {
+            landing.state.is_some()
+                || landing.reset
+                || landing.message.as_ref().is_some_and(rank::participates)
+        })
+        .filter_map(|(index, landing)| match landing.message {
+            Some(MidiMessage::ProgramChange { .. })
+                if final_programs
+                    .get(&(landing.channel, landing.track))
+                    .is_some_and(|last| *last != index) =>
+            {
+                None
+            }
+            _ => Some(landing),
+        });
     let mut by_channel: BTreeMap<Option<u8>, BTreeMap<usize, Vec<&Landing>>> = BTreeMap::new();
-    for landing in landings {
+    for landing in compared.clone() {
         by_channel
             .entry(landing.channel)
             .or_default()
@@ -105,7 +202,7 @@ fn keeps_the_orders_the_take_stated(landings: &[Landing]) -> Result<()> {
             .or_default()
             .push(landing);
     }
-    for state in landings {
+    for state in compared {
         let others = by_channel[&state.channel]
             .iter()
             .filter(|(track, _)| **track != state.track)
@@ -187,6 +284,12 @@ fn keeps_the_orders_the_take_stated(landings: &[Landing]) -> Result<()> {
     Ok(())
 }
 
+struct PendingSysEx {
+    from: u32,
+    at: Option<u32>,
+    landing_payload: Option<Vec<u8>>,
+}
+
 /// One track of a Take, restricted to a passage and moved to Tick 0.
 ///
 /// The Take's own end-of-track is replaced with one at the track's last carried
@@ -199,14 +302,26 @@ fn keeps_the_orders_the_take_stated(landings: &[Landing]) -> Result<()> {
 fn restricted<'a>(
     track: &[TrackEvent<'a>],
     span: TickSpan,
-    last_kept_release: Option<u32>,
-    kept_notes: &HashSet<usize>,
+    closing: Option<u32>,
+    notes: &NoteSelection,
     index_of_track: usize,
     landings: &mut Vec<Landing>,
+    sysex_landings: &mut Vec<SysExLanding<'a>>,
 ) -> Result<Vec<TrackEvent<'a>>> {
-    let mut inherited: Vec<TrackEventKind<'a>> = Vec::new();
-    let mut inside: Vec<(u32, TrackEventKind<'a>)> = Vec::new();
+    let mut events: Vec<(u32, TrackEventKind<'a>)> = Vec::new();
     let mut tick = 0u32;
+    let mut sysex: Option<PendingSysEx> = None;
+    let mut sysex_lands = |from, payload| {
+        sysex_landings.push(SysExLanding {
+            track: index_of_track,
+            from,
+            payload,
+        });
+    };
+    let cannot_carry = |tick| Error::PassageCannotCarrySysEx {
+        track: index_of_track,
+        tick,
+    };
 
     // Everything the passage puts at its own first Tick, whether it was carried
     // there by inheritance or was already at the Tick the passage begins on.
@@ -244,47 +359,109 @@ fn restricted<'a>(
         let reset = matches!(kind, TrackEventKind::Midi {
             message: MidiMessage::Controller { controller, .. }, ..
         } if controller.as_int() == crate::controller::RESET_ALL_CONTROLLERS);
-        if message.as_ref().is_some_and(rank::participates) || state.is_some() || reset {
-            landings.push(Landing {
-                track: index_of_track,
-                channel,
-                message,
-                state,
-                from,
-                reset,
-            });
-        }
+        landings.push(Landing {
+            track: index_of_track,
+            channel,
+            message,
+            state,
+            from,
+            reset,
+        });
     };
 
     for (index, event) in track.iter().enumerate() {
         tick += event.delta.as_int();
-        if is_a_note(&event.kind) {
+        if let TrackEventKind::Midi {
+            message: message @ (MidiMessage::NoteOn { .. } | MidiMessage::NoteOff { .. }),
+            ..
+        } = event.kind
+        {
             // Whether this note is in the passage was settled by where it
             // starts. One that runs past the last Bar line keeps its note-off
             // wherever that falls: it was struck in this passage, and
             // shortening it here would make `play` disagree with the duration
             // `inspect` reports for the same note.
-            if kept_notes.contains(&index) {
+            // An unpaired release is a message in its own right (#113).
+            let unpaired_release = !rank::is_strike(&message)
+                && !notes.omitted_releases.contains(&index)
+                && span.start <= tick
+                && tick < span.end;
+            if notes.kept.contains(&index) || unpaired_release {
                 let at = tick.saturating_sub(span.start);
                 lands(at, &event.kind, tick);
-                inside.push((at, event.kind));
+                events.push((at, event.kind));
             }
-        } else if matches!(event.kind, TrackEventKind::Meta(MetaMessage::EndOfTrack)) {
             continue;
-        } else if tick < span.start {
-            if outlives_its_moment(&event.kind) {
-                lands(0, &event.kind, tick);
-                inherited.push(event.kind);
+        }
+        if matches!(event.kind, TrackEventKind::Meta(MetaMessage::EndOfTrack)) {
+            continue;
+        }
+
+        let mut at = if tick < span.start {
+            outlives_its_moment(&event.kind).then_some(0)
+        } else {
+            (tick < span.end || closing.is_some_and(|closing| tick <= closing))
+                .then_some(tick - span.start)
+        };
+
+        // A continuation belongs to the preceding F0 on this track, up to the
+        // F7 terminator. Carry the packets with their offsets intact (#113).
+        match event.kind {
+            TrackEventKind::SysEx(bytes) => {
+                if let Some(pending) = sysex.take() {
+                    if pending.at.is_some() {
+                        return Err(cannot_carry(pending.from));
+                    }
+                }
+                if bytes.ends_with(&[0xf7]) {
+                    if at == Some(0) {
+                        sysex_lands(tick, Cow::Borrowed(bytes));
+                    }
+                } else {
+                    sysex = Some(PendingSysEx {
+                        from: tick,
+                        at,
+                        landing_payload: (at == Some(0)).then(|| bytes.to_vec()),
+                    });
+                }
             }
-        } else if tick < span.end || last_kept_release.is_some_and(|release| tick <= release) {
-            lands(tick - span.start, &event.kind, tick);
-            inside.push((tick - span.start, event.kind));
+            TrackEventKind::Escape(bytes) => {
+                if let Some(pending) = sysex.as_mut() {
+                    if tick < span.start {
+                        at = Some(0);
+                    }
+                    if let Some(first_at) = pending.at {
+                        if at != first_at.checked_add(tick - pending.from) {
+                            return Err(cannot_carry(tick));
+                        }
+                    }
+                    if at != Some(0) {
+                        pending.landing_payload = None;
+                    }
+                    if let Some(payload) = &mut pending.landing_payload {
+                        payload.extend_from_slice(bytes);
+                    }
+                    if bytes.ends_with(&[0xf7]) {
+                        if let Some(payload) = pending.landing_payload.take() {
+                            sysex_lands(pending.from, Cow::Owned(payload));
+                        }
+                        sysex = None;
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        if let Some(at) = at {
+            lands(at, &event.kind, tick);
+            events.push((at, event.kind));
         }
     }
-
-    let mut events: Vec<(u32, TrackEventKind<'a>)> =
-        inherited.into_iter().map(|kind| (0, kind)).collect();
-    events.extend(inside);
+    if let Some(pending) = sysex {
+        if pending.at.is_some() {
+            return Err(cannot_carry(pending.from));
+        }
+    }
 
     // The passage is as long as the Bars it names, even when nothing sounds in
     // the last of them: a Bar of silence at the end is part of the passage.
@@ -297,16 +474,6 @@ fn restricted<'a>(
     events.push((end, TrackEventKind::Meta(MetaMessage::EndOfTrack)));
 
     with_delta_times(events)
-}
-
-fn is_a_note(kind: &TrackEventKind) -> bool {
-    matches!(
-        kind,
-        TrackEventKind::Midi {
-            message: MidiMessage::NoteOn { .. } | MidiMessage::NoteOff { .. },
-            ..
-        }
-    )
 }
 
 /// Whether an event sets something that is still true after it — the state a
@@ -323,10 +490,9 @@ fn is_a_note(kind: &TrackEventKind) -> bool {
 /// contain: notes, a note's aftertouch, an SMPTE offset for a start the passage
 /// is not, sequencer-specific data no device ever hears, and the text events
 /// that name a place — a marker reading "Chorus" is about the Bar it sits in,
-/// not about every Bar after it. `Escape` is left behind too: it is raw bytes
-/// escaping the format's own framing, so nothing can be said about what it
-/// sets, and a guess about undefined bytes is a guess played into someone's
-/// ears. Whatever the format grows next is left behind for the same reason.
+/// not about every Bar after it. A stand-alone `Escape` is raw bytes outside
+/// the format's own framing. An `Escape` continuing a SysEx travels as part of
+/// that message (#113).
 fn outlives_its_moment(kind: &TrackEventKind) -> bool {
     match kind {
         TrackEventKind::Midi { message, .. } => matches!(
