@@ -202,3 +202,84 @@ fn assert_two_controller_conflicts(
     );
     assert!(!output.exists());
 }
+
+#[test]
+fn deleting_then_setting_a_controller_can_change_the_exposed_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let before = build_state_tracks(
+        &dir.path().join("before.mid"),
+        &[vec![
+            control_change(0, 64, 11),
+            control_change(0, 64, 11),
+            control_change(0, 64, 11),
+            control_change(5, 11, 30),
+            control_change(5, 11, 40),
+        ]],
+    );
+    let after = build_state_tracks(
+        &dir.path().join("after.mid"),
+        &[vec![
+            control_change(0, 64, 11),
+            control_change(0, 64, 80),
+            control_change(5, 11, 90),
+        ]],
+    );
+    let edits = dir.path().join("derived.json");
+    let replay = dir.path().join("replay.mid");
+
+    mid()
+        .arg("derive")
+        .args([&before, &after])
+        .arg("-o")
+        .arg(&edits)
+        .assert()
+        .success();
+    mid()
+        .arg("apply")
+        .args([&before, &edits])
+        .arg("-o")
+        .arg(&replay)
+        .assert()
+        .success();
+    assert_eq!(event_stream(&replay), event_stream(&after));
+}
+
+#[test]
+fn a_moved_selector_can_replace_one_written_after_its_data_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let before = build_state_tracks(
+        &dir.path().join("before.mid"),
+        &[vec![
+            control_change(0, 100, 2),
+            control_change(5, 100, 1),
+            control_change(10, 6, 76),
+            control_change(10, 100, 1),
+        ]],
+    );
+    let after = build_state_tracks(
+        &dir.path().join("after.mid"),
+        &[vec![
+            control_change(5, 100, 1),
+            control_change(10, 100, 2),
+            control_change(10, 6, 76),
+        ]],
+    );
+    let edits = dir.path().join("derived.json");
+    let replay = dir.path().join("replay.mid");
+
+    mid()
+        .arg("derive")
+        .args([&before, &after])
+        .arg("-o")
+        .arg(&edits)
+        .assert()
+        .success();
+    mid()
+        .arg("apply")
+        .args([&before, &edits])
+        .arg("-o")
+        .arg(&replay)
+        .assert()
+        .success();
+    assert_eq!(event_stream(&replay), event_stream(&after));
+}

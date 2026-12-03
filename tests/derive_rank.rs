@@ -145,11 +145,14 @@ fn stacked_strikes_keep_their_note_identities() {
 }
 
 #[test]
-fn swapping_releases_of_overlapping_notes_changes_release_velocities() {
+fn existing_releases_can_change_order_without_changing_the_written_velocities() {
+    use common::event_stream;
+
     let dir = tempfile::tempdir().unwrap();
     let a = dir.path().join("a.mid");
     let b = dir.path().join("b.mid");
     let edits = dir.path().join("derived.json");
+    let replay = dir.path().join("replay.mid");
     let notes = [
         (0, 0x90, 60, 40),
         (5, 0x90, 60, 60),
@@ -158,6 +161,32 @@ fn swapping_releases_of_overlapping_notes_changes_release_velocities() {
     ];
     build_note_event_take(&a, &[notes.to_vec()]);
     build_note_event_take(&b, &[vec![notes[0], notes[1], notes[3], notes[2]]]);
+    derive(&a, &b, &edits).success();
+    mid()
+        .arg("apply")
+        .args([&a, &edits])
+        .arg("-o")
+        .arg(&replay)
+        .assert()
+        .success();
+    assert_eq!(event_stream(&replay), event_stream(&b));
+}
+
+#[test]
+fn an_unwritten_release_velocity_stays_unreachable() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.mid");
+    let b = dir.path().join("b.mid");
+    let edits = dir.path().join("derived.json");
+    let mut notes = [
+        (0, 0x90, 60, 40),
+        (5, 0x90, 60, 60),
+        (10, 0x80, 60, 20),
+        (10, 0x80, 60, 30),
+    ];
+    build_note_event_take(&a, &[notes.to_vec()]);
+    notes[3].3 = 31;
+    build_note_event_take(&b, &[notes.to_vec()]);
     let refusal = derive(&a, &b, &edits).failure();
     let report: Value = serde_json::from_slice(&refusal.get_output().stdout).unwrap();
     assert_eq!(
@@ -380,4 +409,114 @@ fn derive_reports_release_velocity_and_conflicts_on_two_channels_at_one_tick() {
         ])
     );
     assert!(!output.exists());
+}
+
+#[test]
+fn deleting_a_stacked_strike_can_leave_the_later_strikes_release() {
+    use common::event_stream;
+
+    let dir = tempfile::tempdir().unwrap();
+    let before = dir.path().join("before.mid");
+    let after = dir.path().join("after.mid");
+    let changed = dir.path().join("changed.mid");
+    let edits = dir.path().join("derived.json");
+    let replay = dir.path().join("replay.mid");
+    let strike = (0, 0x90, 38, 80);
+    build_note_event_take(
+        &before,
+        &[vec![strike, strike, (10, 0x80, 38, 0), (10, 0x80, 38, 64)]],
+    );
+    build_note_event_take(&after, &[vec![strike, (10, 0x80, 38, 64)]]);
+    build_note_event_take(&changed, &[vec![strike, (10, 0x80, 38, 65)]]);
+
+    derive(&before, &after, &edits).success();
+    mid()
+        .arg("apply")
+        .args([&before, &edits])
+        .arg("-o")
+        .arg(&replay)
+        .assert()
+        .success();
+    assert_eq!(event_stream(&replay), event_stream(&after));
+    derive(&before, &changed, &edits)
+        .failure()
+        .stdout(predicates::str::contains("release_velocity"));
+}
+
+#[test]
+fn a_transposed_strike_can_keep_its_written_order_against_a_program() {
+    use common::{build_state_tracks, event_stream, program_change, release, strike};
+
+    let dir = tempfile::tempdir().unwrap();
+    let program = program_change(0, 73);
+    let before = build_state_tracks(
+        &dir.path().join("before.mid"),
+        &[vec![strike(0, 76), program, release(10, 76)]],
+    );
+    let after = build_state_tracks(
+        &dir.path().join("after.mid"),
+        &[vec![strike(0, 78), program, release(10, 78)]],
+    );
+    let conventional = build_state_tracks(
+        &dir.path().join("conventional.mid"),
+        &[vec![program, strike(0, 76), release(10, 76)]],
+    );
+    let edits = dir.path().join("derived.json");
+    let replay = dir.path().join("replay.mid");
+    let derive_transposition = |from: &Path| {
+        mid()
+            .arg("derive")
+            .args([from, &after])
+            .args(["--tolerance", "1", "--json"])
+            .arg("-o")
+            .arg(&edits)
+            .assert()
+    };
+    derive_transposition(&before).success();
+    mid()
+        .arg("apply")
+        .args([&before, &edits])
+        .arg("-o")
+        .arg(&replay)
+        .assert()
+        .success();
+    assert_eq!(event_stream(&replay), event_stream(&after));
+    derive_transposition(&conventional)
+        .failure()
+        .stdout(predicates::str::contains("event_order"));
+}
+
+#[test]
+fn a_release_can_move_ahead_of_repeated_damper_statements() {
+    use common::{build_state_tracks, control_change, event_stream, release, strike};
+
+    let dir = tempfile::tempdir().unwrap();
+    let pedal = control_change(10, 64, 122);
+    let lift = release(10, 74);
+    let first = strike(0, 74);
+    let second = strike(10, 69);
+    let end = release(20, 69);
+    let before = build_state_tracks(
+        &dir.path().join("before.mid"),
+        &[vec![first, pedal, lift, second, pedal, end]],
+    );
+    let after = build_state_tracks(
+        &dir.path().join("after.mid"),
+        &[vec![first, lift, pedal, second, pedal, end]],
+    );
+    let edits = dir.path().join("derived.json");
+    let replay = dir.path().join("replay.mid");
+
+    derive(&before, &after, &edits).success();
+    mid()
+        .arg("apply")
+        .args([&before, &edits])
+        .arg("-o")
+        .arg(&replay)
+        .assert()
+        .success();
+    assert_eq!(event_stream(&replay), event_stream(&after));
+    derive(&after, &before, &edits)
+        .failure()
+        .stdout(predicates::str::contains("event_order"));
 }

@@ -1153,17 +1153,17 @@ fn participant_address(message: MidiMessage) -> MidiMessage {
     }
 }
 
-type Departure = (RankedPairKind, RankedEvent, RankedEvent);
+pub(crate) type Departure = (RankedPairKind, RankedEvent, RankedEvent);
 
 /// Counter-rule relations. Pairs with no placement convention use the written
 /// direction for checking replay, without making that direction a convention.
 pub(crate) fn departures(
     events: &[TrackEventKind<'_>],
-) -> (HashSet<RankedEvent>, HashSet<Departure>) {
+) -> (HashMap<RankedEvent, usize>, HashSet<Departure>) {
     let mut occurrences = HashMap::new();
     let mut groups = BTreeMap::new();
     let mut departures = HashSet::new();
-    let mut ranked = HashSet::new();
+    let mut ranked = HashMap::new();
     for (at, event) in events.iter().enumerate() {
         let TrackEventKind::Midi { channel, message } = *event else {
             continue;
@@ -1180,7 +1180,7 @@ pub(crate) fn departures(
             occurrence: *occurrence,
         };
         *occurrence += 1;
-        ranked.insert(current);
+        ranked.insert(current, at);
         groups
             .entry((channel, part))
             .or_insert_with(Vec::new)

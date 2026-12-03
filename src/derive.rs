@@ -6,10 +6,10 @@ mod ppq;
 pub use ppq::{PpqTickRefusal, Rescaling};
 
 use crate::controller::{FIRST_CHANNEL_MODE, RESET_ALL_CONTROLLERS};
-use crate::edit::{apply_checked, same_file, Edit, EditSet};
+use crate::edit::{apply_checked, same_file, Edit, EditSet, Origins};
 use crate::error::{Error, Result};
 use crate::note::{match_notes, Note};
-use crate::rank::{departures, RankedPairKind};
+use crate::rank::{departures, Departure, RankedPairKind};
 use crate::take::{write_atomically, Take};
 use crate::track::{invalid_track_ends, stated_by, valued, ChannelState, Statement};
 use crate::uncompared::{sysex_order_changed_at_tick, uncompared, Uncompared};
@@ -123,112 +123,174 @@ fn derive_at_same_coordinates(
     let before_notes = before.notes()?;
     let mut after_notes = after.notes()?;
     after_notes.retain(|note| note.track < input.tracks.len());
-    let mut blocked = derive_notes(&before_notes, &after_notes, tolerance_ticks, &mut edits);
+    let tolerance = (tolerance_ticks > 0).then_some(tolerance_ticks);
+    let (mut matched, taken) = match_notes(&before_notes, &after_notes, tolerance);
+    keep_stacked_survivors((&before_notes, input), (&after_notes, target), &mut matched);
+    let blocked = derive_notes(&before_notes, &after_notes, matched, taken, &mut edits);
     let (corrections, new_orders) = rank_changes(input, target);
-    differences.extend(new_orders);
     derive_channel_state(input, target, &corrections, &mut edits);
     derive_tempos(input, target, &mut edits);
 
-    let edit_set = EditSet { edits };
-    let mut conflicts = Vec::new();
-    let replay = apply_checked(before, &edit_set, &[], &mut |error| {
-        conflicts.push(error);
-        Ok(())
-    });
-    let (replay, origins) = match replay {
-        Ok(replay) => replay,
-        Err(source) => {
-            // Without a candidate, compare differences without a planned Edit
-            // directly between the input and the target.
-            let planned = planned_state_addresses(&edit_set.edits);
-            differences.extend(event_differences(
-                input,
-                target,
-                |_, track, _, tick, event| {
-                    let address = event_address(event);
-                    !matches!(
-                        address.0,
-                        UnreachableKind::Note
-                            | UnreachableKind::TrackEnd
-                            | UnreachableKind::Uncompared(Uncompared::ReleaseVelocity)
-                    ) && !planned.contains(&(track, tick, address))
-                },
-            ));
-            differences.extend(blocked.differences);
-            return Err(replay_refusal(
-                differences,
-                conflicts.into_iter().chain([source]),
-                &after_notes,
-            ));
-        }
+    let verification = Verification {
+        before,
+        input,
+        target,
+        before_notes: &before_notes,
+        after_notes: &after_notes,
+        new_orders: &new_orders,
     };
+    verification.replay(EditSet { edits }, differences, blocked, true)
+}
 
-    // A construction refusal can still leave a readable candidate. Compare
-    // its events for other differences, and avoid reporting the same failure
-    // again as a changed note pairing (#83).
-    for error in &conflicts {
-        match error {
-            Error::NotesIndistinguishable {
-                track,
-                channel,
-                pitch,
-                first,
-                second,
-            } => {
-                blocked.strikes.extend([
-                    (*track, *channel, *pitch, *first),
-                    (*track, *channel, *pitch, *second),
-                ]);
+struct Verification<'a, 'm> {
+    before: &'a Take,
+    input: &'a Smf<'m>,
+    target: &'a Smf<'m>,
+    before_notes: &'a [Note],
+    after_notes: &'a [Note],
+    new_orders: &'a [NewOrder],
+}
+
+impl Verification<'_, '_> {
+    fn replay(
+        &self,
+        mut edit_set: EditSet,
+        mut differences: Vec<UnreachableDifference>,
+        mut blocked: BlockedNotes,
+        try_resizes: bool,
+    ) -> Result<EditSet> {
+        let Self {
+            before,
+            input,
+            target,
+            after_notes,
+            new_orders,
+            ..
+        } = *self;
+        let mut conflicts = Vec::new();
+        let replay = apply_checked(before, &edit_set, &[], &mut |error| {
+            conflicts.push(error);
+            Ok(())
+        });
+        let (replay, origins) = match replay {
+            Ok(replay) => replay,
+            Err(source) => {
+                differences.extend(new_orders.iter().map(NewOrder::location));
+                // Without a candidate, compare differences without a planned Edit
+                // directly between the input and the target.
+                let planned = planned_state_addresses(&edit_set.edits);
+                differences.extend(event_differences(
+                    input,
+                    target,
+                    |_, track, _, tick, event| {
+                        let address = event_address(event);
+                        !matches!(
+                            address.0,
+                            UnreachableKind::Note
+                                | UnreachableKind::TrackEnd
+                                | UnreachableKind::Uncompared(Uncompared::ReleaseVelocity)
+                        ) && !planned.contains(&(track, tick, address))
+                    },
+                ));
+                differences.extend(blocked.differences);
+                return Err(replay_refusal(
+                    differences,
+                    conflicts.into_iter().chain([source]),
+                    after_notes,
+                ));
             }
-            Error::NoteReleaseChanged { id, .. } | Error::NoteEventsLost(id) => {
-                if let Some(note) = after_notes.iter().find(|note| note.id.to_string() == *id) {
-                    blocked.strikes.insert(strike_address(note));
+        };
+
+        // A construction refusal can still leave a readable candidate. Compare
+        // its events for other differences, and avoid reporting the same failure
+        // again as a changed note pairing (#83).
+        for error in &conflicts {
+            match error {
+                Error::NotesIndistinguishable {
+                    track,
+                    channel,
+                    pitch,
+                    first,
+                    second,
+                } => {
+                    blocked.strikes.extend([
+                        (*track, *channel, *pitch, *first),
+                        (*track, *channel, *pitch, *second),
+                    ]);
+                }
+                Error::NoteReleaseChanged { id, .. } | Error::NoteEventsLost(id) => {
+                    if let Some(note) = after_notes.iter().find(|note| note.id.to_string() == *id) {
+                        blocked.strikes.insert(strike_address(note));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let re_read = replay.smf()?;
+        let structural = differences.clone();
+        differences.extend(
+            new_orders
+                .iter()
+                .filter(|order| !order.carried(input, &re_read, &origins))
+                .map(|order| order.location()),
+        );
+        let mut replay_differences =
+            event_differences(&re_read, target, |source, track, index, _, _| {
+                if source {
+                    origins[track][index]
+                        .is_none_or(|original| !blocked.source.contains(&(track, original)))
+                } else {
+                    !blocked.target.contains(&(track, index))
+                }
+            });
+        replay_differences.retain(|difference| {
+            difference.kind != UnreachableKind::EventOrder || !differences.contains(difference)
+        });
+        differences.extend(replay_differences);
+        note_order_differences(
+            &replay,
+            &re_read,
+            after_notes,
+            target,
+            &blocked,
+            &mut differences,
+        )?;
+        if !conflicts.is_empty() {
+            differences.extend(blocked.differences);
+            return Err(replay_refusal(differences, conflicts, after_notes));
+        }
+        if differences.is_empty() && blocked.differences.is_empty() {
+            return Ok(edit_set);
+        }
+        if try_resizes && blocked.differences.is_empty() {
+            let resizes = release_round_trips(
+                self.before_notes,
+                &replay,
+                &re_read,
+                target,
+                &origins,
+                &differences,
+            )?;
+            if !resizes.is_empty() {
+                edit_set.edits.extend(resizes);
+                if let Ok(verified) = self.replay(edit_set, structural, blocked.clone(), false) {
+                    return Ok(verified);
                 }
             }
-            _ => {}
         }
-    }
-    let re_read = replay.smf()?;
-    let mut replay_differences =
-        event_differences(&re_read, target, |source, track, index, _, _| {
-            if source {
-                origins[track][index]
-                    .is_none_or(|original| !blocked.source.contains(&(track, original)))
-            } else {
-                !blocked.target.contains(&(track, index))
-            }
-        });
-    replay_differences.retain(|difference| {
-        difference.kind != UnreachableKind::EventOrder || !differences.contains(difference)
-    });
-    differences.extend(replay_differences);
-    note_order_differences(
-        &replay,
-        &re_read,
-        &after_notes,
-        target,
-        &blocked,
-        &mut differences,
-    )?;
-    if !conflicts.is_empty() {
+        // A positive-duration note's strike is fully stated by the normal form.
+        // Failure to reproduce it after a successful apply is a verification defect.
+        if differences
+            .iter()
+            .any(|difference| difference.kind == UnreachableKind::Note)
+        {
+            differences.extend(blocked.differences);
+            differences.sort_unstable();
+            return Err(Error::DeriveVerificationFailed { differences });
+        }
         differences.extend(blocked.differences);
-        return Err(replay_refusal(differences, conflicts, &after_notes));
+        Err(unreachable(differences))
     }
-    if differences.is_empty() && blocked.differences.is_empty() {
-        return Ok(edit_set);
-    }
-    // A positive-duration note's strike is fully stated by the normal form.
-    // Failure to reproduce it after a successful apply is a verification defect.
-    if differences
-        .iter()
-        .any(|difference| difference.kind == UnreachableKind::Note)
-    {
-        differences.extend(blocked.differences);
-        differences.sort_unstable();
-        return Err(Error::DeriveVerificationFailed { differences });
-    }
-    differences.extend(blocked.differences);
-    Err(unreachable(differences))
 }
 
 fn unreachable(mut differences: Vec<UnreachableDifference>) -> Error {
@@ -548,7 +610,7 @@ fn replay_blocker(error: &Error, notes: &[Note]) -> Option<(UnreachableDifferenc
     Some((UnreachableDifference::at(kind, track, tick), channel))
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct BlockedNotes {
     differences: Vec<UnreachableDifference>,
     source: BTreeSet<(usize, usize)>,
@@ -584,14 +646,62 @@ fn strike_address(note: &Note) -> (usize, u8, u8, u32) {
     (note.track, note.channel, note.pitch, note.start)
 }
 
+/// When deletion renumbers a stack, keep the exact pairs that survive (#120).
+fn keep_stacked_survivors(
+    (before, input): (&[Note], &Smf<'_>),
+    (after, target): (&[Note], &Smf<'_>),
+    matched: &mut [Option<usize>],
+) {
+    let mut stacks = BTreeMap::<_, Vec<_>>::new();
+    for (index, note) in before.iter().enumerate() {
+        stacks.entry(strike_address(note)).or_default().push(index);
+    }
+    for (address, stack) in stacks {
+        if stack.len() < 2 || stack.iter().all(|&index| matched[index].is_some()) {
+            continue;
+        }
+        let mut survivors: Vec<_> = stack.iter().filter_map(|&index| matched[index]).collect();
+        if survivors.is_empty()
+            || survivors
+                .iter()
+                .any(|&index| strike_address(&after[index]) != address)
+        {
+            continue;
+        }
+        survivors.sort_unstable();
+        let mut source = stack.iter().copied();
+        let kept: Option<Vec<_>> = survivors
+            .into_iter()
+            .map(|index| {
+                let note = &after[index];
+                source
+                    .find(|&source| {
+                        let other = &before[source];
+                        (other.velocity, other.duration) == (note.velocity, note.duration)
+                            && input.tracks[other.track][other.off_event].kind
+                                == target.tracks[note.track][note.off_event].kind
+                    })
+                    .map(|source| (source, index))
+            })
+            .collect();
+        if let Some(kept) = kept {
+            for index in stack {
+                matched[index] = None;
+            }
+            for (source, target) in kept {
+                matched[source] = Some(target);
+            }
+        }
+    }
+}
+
 fn derive_notes(
     before: &[Note],
     after: &[Note],
-    tolerance_ticks: u32,
+    matched: Vec<Option<usize>>,
+    taken: Vec<bool>,
     edits: &mut Vec<Edit>,
 ) -> BlockedNotes {
-    let tolerance = (tolerance_ticks > 0).then_some(tolerance_ticks);
-    let (matched, taken) = match_notes(before, after, tolerance);
     let mut moved_from = vec![None; after.len()];
     let mut blocked = BlockedNotes::default();
     for (note, target) in before.iter().zip(matched) {
@@ -599,7 +709,7 @@ fn derive_notes(
             None => edits.push(Edit::DeleteNote {
                 id: note.id.clone(),
             }),
-            Some(index) if after[index].id == note.id => {
+            Some(index) if strike_address(&after[index]) == strike_address(note) => {
                 let target = &after[index];
                 if !blocked.skip_zero_duration(Some(note), target) {
                     change_note(note, target, false, edits);
@@ -696,41 +806,89 @@ fn derive_channel_state(
         }
 
         let mut sets = Vec::new();
+        let mut removed = BTreeMap::<_, Vec<_>>::new();
         for ((tick, statement), ChannelValues { before, after }) in addresses {
-            let original_shadowed = &before[..before.len().saturating_sub(1)];
-            if let Some((&(position, value), target_shadowed)) = after.split_last() {
-                if original_shadowed
-                    .iter()
-                    .copied()
-                    .eq(target_shadowed.iter().map(|&(_, value)| value))
-                    && (before.last() != Some(&value)
-                        || corrections.contains(&(track, tick, statement)))
-                {
-                    sets.push((position, set_channel_state(track, tick, statement, value)));
-                    continue;
-                }
-            }
-            if let ChannelState::Controller(controller) = statement.state {
-                if !before.is_empty()
-                    && original_shadowed
+            let delete = match statement.state {
+                ChannelState::Controller(number) if before.len() == after.len() + 1 => Some(number),
+                _ => None,
+            };
+            let remaining = &before[..before.len() - usize::from(delete.is_some())];
+            let replacement =
+                if let Some((&(position, value), target_shadowed)) = after.split_last() {
+                    let shadowed = remaining.split_last().map_or(&[][..], |(_, prefix)| prefix);
+                    if !shadowed
                         .iter()
                         .copied()
-                        .eq(after.iter().map(|&(_, value)| value))
-                {
-                    edits.push(Edit::DeleteController {
-                        track: track as i64,
-                        tick: i64::from(tick),
-                        channel: i64::from(statement.channel),
-                        controller: i64::from(controller),
-                    });
+                        .eq(target_shadowed.iter().map(|&(_, value)| value))
+                    {
+                        continue;
+                    }
+                    (remaining.last() != Some(&value)
+                        || corrections.contains(&(track, tick, statement)))
+                    .then_some((position, value))
+                } else {
+                    if !remaining.is_empty() {
+                        continue;
+                    }
+                    None
+                };
+
+            // Removing the last Controller can expose a statement to set (#120).
+            if let Some(controller) = delete {
+                if replacement.is_none() && crate::rank::prepares_controller(controller) {
+                    let value = *before.last().expect("the deleted Controller was stated");
+                    removed
+                        .entry((statement, value))
+                        .or_default()
+                        .push((tick, edits.len()));
                 }
+                edits.push(Edit::DeleteController {
+                    track: track as i64,
+                    tick: i64::from(tick),
+                    channel: i64::from(statement.channel),
+                    controller: i64::from(controller),
+                });
+            }
+            if let Some((position, value)) = replacement {
+                sets.push((
+                    position,
+                    tick,
+                    statement,
+                    value,
+                    delete.is_none() && !remaining.is_empty(),
+                ));
             }
         }
 
         // When several statements land at one Tick, apply places them in the
         // order the Edit Set asks for. Read that order from the target.
-        sets.sort_unstable_by_key(|&(position, _)| position);
-        edits.extend(sets.into_iter().map(|(_, edit)| edit));
+        sets.sort_unstable_by_key(|&(position, ..)| position);
+        let mut moved = BTreeSet::new();
+        for (_, tick, statement, value, occupied) in sets {
+            // Setting an occupied preparation keeps its Rank. Moving the
+            // removed statement places it before its reader (#120).
+            if occupied && corrections.contains(&(track, tick, statement)) {
+                if let ChannelState::Controller(controller) = statement.state {
+                    let sources = removed.entry((statement, value)).or_default();
+                    if let [(from, deletion)] = sources.as_slice() {
+                        moved.insert(*deletion);
+                        edits.push(Edit::MoveController {
+                            track: track as i64,
+                            tick: i64::from(*from),
+                            channel: i64::from(statement.channel),
+                            controller: i64::from(controller),
+                            delta_ticks: i64::from(tick) - i64::from(*from),
+                        });
+                        sources.clear();
+                        continue;
+                    }
+                }
+            }
+            edits.push(set_channel_state(track, tick, statement, value));
+        }
+        for index in moved.into_iter().rev() {
+            edits.remove(index);
+        }
     }
 }
 
@@ -768,7 +926,7 @@ type ChannelAddress = (usize, u32, Statement);
 type EventAddress = (UnreachableKind, u8, u8);
 
 fn planned_state_addresses(edits: &[Edit]) -> BTreeSet<(usize, u32, EventAddress)> {
-    edits
+    let mut addresses: BTreeSet<_> = edits
         .iter()
         .filter_map(|edit| {
             let (track, tick, kind, channel, parameter) = match *edit {
@@ -808,15 +966,28 @@ fn planned_state_addresses(edits: &[Edit]) -> BTreeSet<(usize, u32, EventAddress
                 (kind, channel as u8, parameter as u8),
             ))
         })
-        .collect()
+        .collect();
+    for edit in edits {
+        if let Edit::MoveController {
+            track,
+            channel,
+            controller,
+            tick,
+            delta_ticks,
+        } = *edit
+        {
+            let address = (UnreachableKind::Controller, channel as u8, controller as u8);
+            addresses.extend(
+                [tick, tick + delta_ticks].map(|tick| (track as usize, tick as u32, address)),
+            );
+        }
+    }
+    addresses
 }
 
 /// Read new counter-rule pairs and repairs of existing pairs independently
 /// of apply: an authored Edit Set can also land a new counter-rule pair (#91).
-fn rank_changes(
-    before: &Smf<'_>,
-    after: &Smf<'_>,
-) -> (BTreeSet<ChannelAddress>, Vec<UnreachableDifference>) {
+fn rank_changes(before: &Smf<'_>, after: &Smf<'_>) -> (BTreeSet<ChannelAddress>, Vec<NewOrder>) {
     let mut corrections = BTreeSet::new();
     let mut refusals = Vec::new();
     for (track, (before, after)) in before.tracks.iter().zip(&after.tracks).enumerate() {
@@ -833,22 +1004,23 @@ fn rank_changes(
             );
             let (_, old) = departures(&before);
             let (target_events, new) = departures(&after);
-            if new
+            let pairs: Vec<_> = new
                 .difference(&old)
-                .any(|(pair, _, _)| pair.has_placement_convention())
-            {
-                refusals.push(UnreachableDifference::at(
-                    UnreachableKind::EventOrder,
-                    track,
-                    tick,
-                ));
+                .filter(|(pair, _, _)| pair.has_placement_convention())
+                .copied()
+                .collect();
+            if !pairs.is_empty() {
+                refusals.push(NewOrder { track, tick, pairs });
             }
             for &(pair, governing, governed) in old.difference(&new) {
-                if !matches!(
-                    pair,
-                    RankedPairKind::ProgramBeforeStrike | RankedPairKind::DamperAfterRelease
-                ) || !target_events.contains(&governing)
-                    || !target_events.contains(&governed)
+                let can_restate = pair.is_preparation()
+                    || matches!(
+                        pair,
+                        RankedPairKind::ProgramBeforeStrike | RankedPairKind::DamperAfterRelease
+                    );
+                if !can_restate
+                    || !target_events.contains_key(&governing)
+                    || !target_events.contains_key(&governed)
                 {
                     continue;
                 }
@@ -857,12 +1029,174 @@ fn rank_changes(
                     message: governing.message,
                 };
                 if let Some((statement, _)) = channel_statement(&event) {
+                    // Restating the last damper cannot move one it shadows.
+                    if pair == RankedPairKind::DamperAfterRelease
+                        && after[target_events[&governing] + 1..]
+                            .iter()
+                            .any(|event| stated_by(event) == Some(statement))
+                    {
+                        continue;
+                    }
                     corrections.insert((track, tick, statement));
                 }
             }
         }
     }
     (corrections, refusals)
+}
+
+struct NewOrder {
+    track: usize,
+    tick: u32,
+    pairs: Vec<Departure>,
+}
+
+impl NewOrder {
+    fn location(&self) -> UnreachableDifference {
+        UnreachableDifference::at(UnreachableKind::EventOrder, self.track, self.tick)
+    }
+
+    /// A changed address can still refer to the same carried pair (#120).
+    fn carried(&self, input: &Smf<'_>, replay: &Smf<'_>, origins: &Origins) -> bool {
+        let (first_input, input_events) = events_at_site(&input.tracks[self.track], self.tick);
+        let (first_replay, replay_events) = events_at_site(&replay.tracks[self.track], self.tick);
+        let (input_positions, input_pairs) = departures(&input_events);
+        let (replay_positions, replay_pairs) = departures(&replay_events);
+        let carried: HashSet<_> = input_pairs
+            .into_iter()
+            .map(|(kind, a, b)| {
+                (
+                    kind,
+                    first_input + input_positions[&a],
+                    first_input + input_positions[&b],
+                )
+            })
+            .collect();
+        self.pairs.iter().all(|&pair @ (kind, a, b)| {
+            if !replay_pairs.contains(&pair) {
+                return false;
+            }
+            let source = |event| origins[self.track][first_replay + replay_positions[&event]];
+            match (source(a), source(b)) {
+                (Some(a), Some(b)) => carried.contains(&(kind, a, b)),
+                _ => false,
+            }
+        })
+    }
+}
+
+fn events_at_site<'a>(track: &[TrackEvent<'a>], tick: u32) -> (usize, Vec<TrackEventKind<'a>>) {
+    let mut events = events_at_ticks(track)
+        .enumerate()
+        .skip_while(|&(_, (at, _))| at < tick)
+        .take_while(|&(_, (at, _))| at == tick)
+        .peekable();
+    let first = events.peek().map_or(0, |&(index, _)| index);
+    (first, events.map(|(_, (_, event))| event).collect())
+}
+
+/// Existing releases can be placed at the front of their Tick in reverse
+/// order by taking them away and returning them (#120, #121).
+fn release_round_trips(
+    before_notes: &[Note],
+    replay: &Take,
+    replay_smf: &Smf<'_>,
+    target: &Smf<'_>,
+    origins: &Origins,
+    differences: &[UnreachableDifference],
+) -> Result<Vec<Edit>> {
+    let sites: BTreeSet<_> = differences
+        .iter()
+        .filter(|difference| {
+            matches!(
+                difference.kind,
+                UnreachableKind::EventOrder
+                    | UnreachableKind::Uncompared(Uncompared::ReleaseVelocity)
+            )
+        })
+        .filter_map(|difference| difference.track.zip(difference.tick))
+        .collect();
+    if sites.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let originals: HashMap<_, _> = before_notes
+        .iter()
+        .map(|note| ((note.track, note.off_event), &note.id))
+        .collect();
+    let releases: HashMap<_, _> = replay
+        .notes()?
+        .into_iter()
+        .filter_map(|note| {
+            let origin = origins[note.track][note.off_event]?;
+            let id = originals.get(&(note.track, origin))?;
+            let delta = if note.start + note.duration < u32::MAX {
+                1
+            } else if note.duration > 1 {
+                -1
+            } else {
+                return None;
+            };
+            (note.duration > 0).then_some(((note.track, note.off_event), (*id, delta)))
+        })
+        .collect();
+
+    let mut edits = Vec::new();
+    for (track, tick) in sites {
+        let (first, current) = events_at_site(&replay_smf.tracks[track], tick);
+        let (_, wanted) = events_at_site(&target.tracks[track], tick);
+        // Placing a release must leave causal pairs without a convention as
+        // written (ADR-0008, #98).
+        let (_, old_order) = departures(&current);
+        let (_, new_order) = departures(&wanted);
+        if old_order
+            .symmetric_difference(&new_order)
+            .any(|(pair, _, _)| !pair.has_placement_convention())
+        {
+            continue;
+        }
+        let Some(indices) = releases_to_front(&current, &wanted, |index| {
+            releases.contains_key(&(track, first + index))
+        }) else {
+            continue;
+        };
+        for index in indices.into_iter().rev() {
+            let (id, delta_ticks) = releases[&(track, first + index)];
+            edits.extend(
+                [delta_ticks, -delta_ticks].map(|delta_ticks| Edit::ResizeNote {
+                    id: id.clone(),
+                    delta_ticks,
+                }),
+            );
+        }
+    }
+    Ok(edits)
+}
+
+fn releases_to_front(
+    current: &[TrackEventKind<'_>],
+    wanted: &[TrackEventKind<'_>],
+    can_resize: impl Fn(usize) -> bool,
+) -> Option<Vec<usize>> {
+    if current.len() != wanted.len() {
+        return None;
+    }
+    let mut remaining: Vec<_> = current.iter().copied().enumerate().collect();
+    let mut placed = Vec::new();
+    for (index, event) in wanted.iter().enumerate() {
+        if remaining
+            .iter()
+            .map(|(_, event)| event)
+            .eq(&wanted[index..])
+        {
+            return Some(placed);
+        }
+        let position = remaining
+            .iter()
+            .position(|&(source, kind)| kind == *event && can_resize(source))?;
+        placed.push(remaining.remove(position).0);
+    }
+    Some(placed)
 }
 
 /// Even with equal event multisets, repeated notes can pair differently.
