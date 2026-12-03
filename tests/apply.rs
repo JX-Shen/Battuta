@@ -652,6 +652,96 @@ fn a_transposed_note_changes_pitch_and_nothing_else() {
     assert_eq!(common::note_ids(&common::inspect_json(&out)), expected);
 }
 
+// #112: compare events to the input and bytes to this writer's empty replay.
+fn assert_zero_transpose_keeps_the_take(input: &Path, id: &str) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let output = dir.path().join("transposed.mid");
+    let empty_replay = dir.path().join("empty-replay.mid");
+    let transpose = edit_set(
+        dir.path(),
+        "zero-transpose",
+        &format!(r#"{{"kind":"transpose_note","id":"{id}","semitones":0}}"#),
+    );
+    let empty = empty_edit_set(dir.path());
+
+    for (edits, out) in [(&transpose, &output), (&empty, &empty_replay)] {
+        mid()
+            .arg("apply")
+            .arg(input)
+            .arg(edits)
+            .arg("-o")
+            .arg(out)
+            .assert()
+            .success();
+    }
+    assert!(
+        event_stream(&output) == event_stream(input),
+        "zero transpose of {id} changed the written events in {}",
+        input.display()
+    );
+    assert!(
+        std::fs::read(output).unwrap() == std::fs::read(empty_replay).unwrap(),
+        "zero transpose of {id} encoded differently from an empty Edit Set"
+    );
+}
+
+#[test]
+fn zero_transpose_keeps_the_piano_release_after_the_damper() {
+    assert_zero_transpose_keeps_the_take(
+        Path::new("fixtures/external/cc0-midis-overture.mid"),
+        "t8:c7:p86:s76320:n0",
+    );
+}
+
+#[test]
+fn zero_transpose_keeps_the_groove_strike_before_both_releases() {
+    assert_zero_transpose_keeps_the_take(
+        Path::new("fixtures/external/groove-drummer8-funk.mid"),
+        "t0:c9:p38:s5722:n0",
+    );
+}
+
+#[test]
+fn zero_transpose_keeps_an_isolated_same_tick_note_paired() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let input = common::build_note_event_take(
+        &dir.path().join("paired.mid"),
+        &[vec![(120, 0x90, 60, 90), (120, 0x80, 60, 0)]],
+    );
+    assert_zero_transpose_keeps_the_take(&input, "t0:c0:p60:s120:n0");
+}
+
+fn assert_zero_transpose_refused(edits: &str, diagnostic: &str) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let output = dir.path().join("refused.mid");
+    mid()
+        .args(["apply", FIXTURE])
+        .arg(edit_set(dir.path(), "bad-target", edits))
+        .arg("-o")
+        .arg(&output)
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(diagnostic));
+    assert!(!output.exists(), "an invalid target produced a Take");
+}
+
+#[test]
+fn zero_transpose_refuses_a_missing_target() {
+    assert_zero_transpose_refused(
+        r#"{"kind":"transpose_note","id":"t1:c0:p68:s0:n0","semitones":0}"#,
+        "no note in the input Take has the identity t1:c0:p68:s0:n0",
+    );
+}
+
+#[test]
+fn zero_transpose_refuses_a_deleted_target() {
+    assert_zero_transpose_refused(
+        r#"{"kind":"delete_note","id":"t1:c0:p69:s0:n0"},
+           {"kind":"transpose_note","id":"t1:c0:p69:s0:n0","semitones":0}"#,
+        "an earlier Edit in this Edit Set deleted t1:c0:p69:s0:n0",
+    );
+}
+
 /// Moving a note changes when *both* of its events happen, which changes the
 /// delta times of everything after them. The assertion that bites is not the
 /// moved note's own start but that nothing else moved: a delta re-encoded

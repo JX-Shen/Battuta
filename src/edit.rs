@@ -1051,8 +1051,8 @@ fn change_note(track: &mut Rewrite, change: Change, note: &Note) -> Result<()> {
         // readable at all.
         Change::Transpose(semitones) => {
             // Keep the requested sum exact before checking the MIDI range. #81.
-            let landed =
-                i128::from(track.key(note.on_event).ok_or_else(lost)?) + i128::from(semitones);
+            let current_pitch = track.key(note.on_event).ok_or_else(lost)?;
+            let landed = i128::from(current_pitch) + i128::from(semitones);
             let pitch = u8::try_from(landed)
                 .ok()
                 .filter(|pitch| *pitch <= 127)
@@ -1061,9 +1061,12 @@ fn change_note(track: &mut Rewrite, change: Change, note: &Note) -> Result<()> {
                     semitones,
                     landed,
                 })?;
-            for (index, placement) in both_events(note) {
-                track.set_key(index, pitch).ok_or_else(lost)?;
-                track.place_again(index, placement);
+            // Re-place both events only when the pitch changes. #112.
+            if pitch != current_pitch {
+                for (index, placement) in both_events(note) {
+                    track.set_key(index, pitch).ok_or_else(lost)?;
+                    track.place_again(index, placement);
+                }
             }
         }
 
