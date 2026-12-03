@@ -395,7 +395,7 @@ fn rank_fields_preserve_the_existing_diff_payload() {
     assert!(payload["tolerance_ticks"].is_u64());
     assert_eq!(
         payload.as_object().unwrap().get("length_ticks"),
-        Some(&Value::Null)
+        Some(&serde_json::Value::Null)
     );
 }
 
