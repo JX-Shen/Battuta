@@ -21,6 +21,12 @@ use std::path::PathBuf;
 /// so, because which instrument that number *sounds* like depends on the bank,
 /// and the bank is the Rig.
 ///
+/// The starting reading is the value in force after the first Tick. To see
+/// what happened within that Tick, `first_tick_events` in JSON lists each
+/// track's statements and the note events on their channels in written order.
+/// Tracks have no Rank between them. The human listing shows the sequence
+/// where it adds to the starting reading and collapses repeated values.
+///
 /// Under that, what each channel holds for a Controller, and how far each is
 /// bent — the same reading and for the same reason: a value that holds until
 /// something says otherwise is in force at the passage's first note whether or
@@ -148,10 +154,17 @@ struct Listing<'a> {
     /// Appended, and nothing above moved.
     held_in: usize,
     truncated: Option<&'a battuta::take::Truncated>,
+    first_tick_events: Vec<battuta::TrackChannelEvents>,
 }
 
 pub fn run(args: Args) -> battuta::Result<()> {
     let take = battuta::Take::read(&args.take)?;
+    let start = args
+        .bars
+        .map(|bars| take.tick_span(bars))
+        .transpose()?
+        .map_or(0, |span| span.start);
+    let first_tick_events = take.channel_events_at(start)?;
     let notes = take.notes_in(args.bars)?;
     let held_in = take.notes_held_into(args.bars)?;
     let programs = take.programs_in(args.bars)?;
@@ -175,6 +188,7 @@ pub fn run(args: Args) -> battuta::Result<()> {
                 notes,
                 held_in,
                 truncated: take.truncated(),
+                first_tick_events,
             })
         );
         return Ok(());
@@ -248,13 +262,14 @@ pub fn run(args: Args) -> battuta::Result<()> {
                 )]);
             }
         }
-        if !programs.stated.is_empty() {
+        let rows: Vec<Vec<String>> = programs
+            .stated
+            .iter()
+            .filter(|stated| stated.tick > start)
+            .map(|stated| crate::wording::stated_program(readings, stated))
+            .collect();
+        if !rows.is_empty() {
             println!();
-            let rows: Vec<Vec<String>> = programs
-                .stated
-                .iter()
-                .map(|stated| crate::wording::stated_program(readings, stated))
-                .collect();
             crate::wording::table(&rows);
         }
         println!();
@@ -285,7 +300,13 @@ pub fn run(args: Args) -> battuta::Result<()> {
                     // own first Tick, and the cell would be one fact printed
                     // twice.
                     let stated = controllers.stated.iter().any(|stated| {
-                        stated.channel == held.channel && stated.controller == held.controller
+                        stated.channel == held.channel
+                            && stated.controller == held.controller
+                            && (stated.tick > start
+                                || held.value
+                                    != (battuta::Reading::Determinate {
+                                        value: stated.value,
+                                    }))
                     });
                     crate::wording::controller(readings, held, stated)
                 })
@@ -302,13 +323,14 @@ pub fn run(args: Args) -> battuta::Result<()> {
                 )]);
             }
         }
-        if !controllers.stated.is_empty() {
+        let rows: Vec<Vec<String>> = controllers
+            .stated
+            .iter()
+            .filter(|stated| stated.tick > start)
+            .map(|stated| crate::wording::stated_controller(readings, stated))
+            .collect();
+        if !rows.is_empty() {
             println!();
-            let rows: Vec<Vec<String>> = controllers
-                .stated
-                .iter()
-                .map(|stated| crate::wording::stated_controller(readings, stated))
-                .collect();
             crate::wording::table(&rows);
         }
         println!();
@@ -336,10 +358,14 @@ pub fn run(args: Args) -> battuta::Result<()> {
                 // value already beside it, and the clause would be one fact
                 // printed twice — `controller` withholds its extremes on the
                 // same test.
-                let inside = bends
-                    .stated
-                    .iter()
-                    .any(|stated| stated.channel == held.channel);
+                let inside = bends.stated.iter().any(|stated| {
+                    stated.channel == held.channel
+                        && (stated.tick > start
+                            || held.value
+                                != (battuta::Reading::Determinate {
+                                    value: stated.value,
+                                }))
+                });
                 crate::wording::bend(readings, held, inside)
             })
             .collect();
@@ -360,15 +386,22 @@ pub fn run(args: Args) -> battuta::Result<()> {
                 crate::wording::table(&[row]);
             }
         }
-        if !bends.stated.is_empty() {
+        let rows: Vec<Vec<String>> = bends
+            .stated
+            .iter()
+            .filter(|stated| stated.tick > start)
+            .map(|stated| crate::wording::stated_bend(readings, stated))
+            .collect();
+        if !rows.is_empty() {
             println!();
-            let rows: Vec<Vec<String>> = bends
-                .stated
-                .iter()
-                .map(|stated| crate::wording::stated_bend(readings, stated))
-                .collect();
             crate::wording::table(&rows);
         }
+        println!();
+    }
+
+    let rows = crate::wording::first_tick_events(readings, &first_tick_events);
+    if !rows.is_empty() {
+        crate::wording::table(&rows);
         println!();
     }
 

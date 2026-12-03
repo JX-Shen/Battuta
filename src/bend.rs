@@ -192,7 +192,7 @@ impl Take {
                         all.iter()
                             .filter(|stated| {
                                 stated.channel == channel
-                                    && start < stated.tick
+                                    && start <= stated.tick
                                     && end.is_none_or(|end| stated.tick < end)
                             })
                             .map(|stated| (stated.tick, stated.value)),
@@ -230,7 +230,7 @@ impl Take {
         let stated = self
             .stated_bends()?
             .into_iter()
-            .filter(|stated| start < stated.tick && end.is_none_or(|end| stated.tick < end))
+            .filter(|stated| start <= stated.tick && end.is_none_or(|end| stated.tick < end))
             .collect();
         Ok(Bends {
             bends: held,

@@ -154,7 +154,7 @@ impl Take {
             .collect();
         let stated = all
             .into_iter()
-            .filter(|stated| start < stated.tick && end.is_none_or(|end| stated.tick < end))
+            .filter(|stated| start <= stated.tick && end.is_none_or(|end| stated.tick < end))
             .collect();
         Ok(Programs { programs, stated })
     }

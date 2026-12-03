@@ -32,6 +32,8 @@ channel 2  unstated
 
 no controllers stated
 
+bar 1 beat 1  track 1  channel 0  program 40 (GM violin) → A4 strike
+
 bar 1 beat 1  track 1  A4  velocity 70  duration 480  t1:c0:p69:s0:n0
 bar 1 beat 1  track 2  D3  velocity 60  duration 480  t2:c1:p50:s0:n0
 bar 1 beat 1  track 3  D2  velocity 55  duration 480  t3:c2:p38:s0:n0
@@ -84,12 +86,8 @@ bar 3 beat 1  track 2  channel 1  program 60 (GM french horn)"
     );
 }
 
-/// A Program stated at the passage's own first Tick is state, not event.
-///
-/// Bar 3 is where channel 1 switches, so `--bars 3:4` opens on program 60. It is
-/// in force from the first Tick of the passage, which is what a listener hears
-/// and what `play` hands the synthesiser — so it is said once, as the state, and
-/// not again as something that happens during the passage.
+/// Bar 3 opens with Program 60 in force on channel 1 once its first Tick is
+/// done. The written sequence also shows that it precedes the strike. See #118.
 #[test]
 fn a_program_stated_at_the_first_tick_is_the_state_it_begins_in() {
     let listed = common::human_output(&["inspect", ORCHESTRATED, "--bars", "3:4"]);
@@ -102,8 +100,8 @@ channel 1  program 60 (GM french horn)
 channel 2  unstated"
     );
     assert!(
-        !notes.contains("channel 1  program 60"),
-        "said once, as a state, not twice: {notes}"
+        notes.contains("bar 3 beat 1  track 2  channel 1  program 60 (GM french horn) → D3 strike"),
+        "{notes}"
     );
 }
 
@@ -194,11 +192,16 @@ fn json_carries_the_orchestration_as_numbers() {
             .collect::<Vec<_>>(),
         vec![(Some(0), Some(40)), (Some(1), None), (Some(2), None)]
     );
-    assert_eq!(stated.len(), 1);
-    assert_eq!(stated[0]["track"].as_u64(), Some(2));
-    assert_eq!(stated[0]["channel"].as_u64(), Some(1));
-    assert_eq!(stated[0]["tick"].as_u64(), Some(2880));
-    assert_eq!(stated[0]["program"].as_u64(), Some(60));
+    assert_eq!(
+        stated,
+        serde_json::json!([
+            {"track":1,"track_names":[],"channel":0,"tick":0,"program":40},
+            {"track":2,"track_names":[],"channel":1,"tick":2880,"program":60},
+        ])
+        .as_array()
+        .unwrap()
+        .as_slice()
+    );
 
     assert!(
         !json.to_lowercase().contains("violin"),

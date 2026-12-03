@@ -93,10 +93,8 @@ bar 6 beat 2  track 2  C#4  velocity 38  duration 955   t2:c1:p61:s7680:n0
 /// how a reader narrows it. Where the debt for a mechanically large change is
 /// owed is `diff` (ADR-0007, and #11).
 ///
-/// The value in force at the passage's own first Tick is the state, not an
-/// event, so the 40 stated at Bar 2 Beat 1 appears above and not below — the cut
-/// `programs_in` makes, for the same reason: it is what a listener hears from
-/// the moment the passage starts.
+/// The opening value of 40 also appears in the state. The human listing folds
+/// the single opening statement into that row.
 #[test]
 fn lists_every_place_the_passage_states_a_controller() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -337,8 +335,8 @@ fn reports_a_controller_difference_as_a_span_over_what_is_in_force() {
 ///
 /// The peak in the same assertion is the wobble surviving: the curve reads 76,
 /// 80, 78, 84, 90, 88, 96 through Bar 2 and the highest of them is 96, not the
-/// end of the first stretch that happened to be rising. Nothing in it goes
-/// below the 40 the passage opens on, so that is the lowest, where it begins.
+/// end of the first stretch that happened to be rising. The two statements at
+/// the opening Tick also count, including the brief 30 before the 40. See #118.
 #[test]
 fn holds_the_last_of_two_values_written_at_one_address() {
     let json = common::json_output(&["inspect", common::EXPRESSIVE, "--bars", "2:2", "--json"]);
@@ -351,7 +349,7 @@ fn holds_the_last_of_two_values_written_at_one_address() {
             "value": {"kind":"determinate", "value":40},
             "peak": {"kind":"complete", "value":96, "at":2760},
             "unranked": [],
-            "lowest": {"kind":"complete", "value":40, "at":1440},
+            "lowest": {"kind":"complete", "value":30, "at":1440},
             "resets": [],
         })),
         "the state does not hold the second of the two values: {controllers:#?}"
@@ -653,6 +651,8 @@ no programs stated
 channel 0  CC11 (expression controller)  40
 channel 0  CC20                          7
 
+bar 2 beat 1  track 1  channel 0  CC11=40 → CC20=7 → A4 strike
+
 bar 2 beat 1  track 1  A4  velocity 64  duration 480  t1:c0:p69:s1440:n0
 "
     );
@@ -705,6 +705,8 @@ channel 0  CC20                                             7
 channel 0  CC39 (lsb for control 7 (channel volume))        3
 channel 0  CC74 (sound controller 5 (default: brightness))  64
 channel 0  CC75 (sound controller 6 (default: decay time))  20
+
+bar 2 beat 1  track 1  channel 0  CC7=90 → CC20=7 → CC39=3 → CC74=64 → CC75=20 → A4 strike
 
 bar 2 beat 1  track 1  A4  velocity 64  duration 480  t1:c0:p69:s1440:n0
 "

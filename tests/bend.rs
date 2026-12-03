@@ -478,40 +478,30 @@ fn inspect_and_diff_state_a_bends_extremes_alike() {
     }
 }
 
-/// The payload gains two lists and moves nothing.
-///
 /// #29's compatibility constraint. A consumer reading `controllers` or `notes`
-/// finds them under the same names, holding the same things.
+/// finds them under the same names when a new reading is added.
 #[test]
-fn the_payload_gains_two_lists_and_moves_nothing() {
+fn the_payload_keeps_its_existing_readings_when_it_adds_fields() {
     let dir = tempfile::tempdir().expect("temp dir");
     let take = bent(dir.path(), "keys.mid", &[(0, -1000), (2400, 3000)]);
     let payload = payload(&take, "3:4");
 
-    let mut keys: Vec<&str> = payload
-        .as_object()
-        .expect("the payload is an object")
-        .keys()
-        .map(String::as_str)
-        .collect();
-    keys.sort_unstable();
-    assert_eq!(
-        keys,
-        vec![
-            "bends",
-            "controllers",
-            // #67's count of notes sounding into the passage, added the same way.
-            "held_in",
-            "notes",
-            "programs",
-            "stated_bends",
-            "stated_controllers",
-            "stated_programs",
-            "truncated", // #97 checks the file before reporting what it read.
-            "unranked",
-            "unranked_tempos",
-        ]
-    );
+    let object = payload.as_object().expect("the payload is an object");
+    for key in [
+        "bends",
+        "controllers",
+        "held_in",
+        "notes",
+        "programs",
+        "stated_bends",
+        "stated_controllers",
+        "stated_programs",
+        "truncated",
+        "unranked",
+        "unranked_tempos",
+    ] {
+        assert!(object.contains_key(key), "missing {key}");
+    }
     assert_eq!(
         payload["stated_bends"],
         serde_json::json!([{

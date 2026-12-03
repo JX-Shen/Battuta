@@ -1193,6 +1193,66 @@ pub fn stated_program(readings: &Readings, stated: &StatedProgram) -> Vec<String
     ]
 }
 
+/// The first Tick's sequence, where the continuing readings alone omit an
+/// ordering or a change of value.
+pub fn first_tick_events(
+    readings: &Readings,
+    tracks: &[battuta::TrackChannelEvents],
+) -> Vec<Vec<String>> {
+    use battuta::ChannelEventKind::*;
+
+    tracks
+        .iter()
+        .filter_map(|found| {
+            let mut events: Vec<_> = found.events.iter().collect();
+            events.dedup_by(|a, b| a == b && a.event.is_setting());
+            if !found.setting_ranks_with_note
+                && events
+                    .iter()
+                    .filter(|event| event.event.is_setting())
+                    .count()
+                    < 2
+            {
+                return None;
+            }
+            let same_channel = events
+                .iter()
+                .all(|event| event.channel == events[0].channel);
+            let said = events
+                .iter()
+                .filter_map(|event| {
+                    let cell = match event.event {
+                        Program { program: value } => program(event.channel, Some(value)),
+                        Controller { controller, value } => {
+                            format!("CC{controller}={value}")
+                        }
+                        Bend { value } => format!("bend {value}"),
+                        ResetAllControllers => "Reset All Controllers".to_string(),
+                        Strike { pitch: key } => format!("{} strike", pitch(key)),
+                        Release { pitch: key } => format!("{} release", pitch(key)),
+                        _ => return None,
+                    };
+                    Some(if same_channel {
+                        cell
+                    } else {
+                        format!("{} {cell}", channel(event.channel))
+                    })
+                })
+                .collect::<Vec<_>>()
+                .join(" → ");
+            let mut row = vec![
+                at(readings, found.tick),
+                track(found.track, &found.track_names),
+            ];
+            if same_channel {
+                row.push(channel(events[0].channel));
+            }
+            row.push(said);
+            Some(row)
+        })
+        .collect()
+}
+
 /// A place the Take states no order between two of its tracks.
 ///
 /// One sentence rather than a table row. The other blocks answer a question the

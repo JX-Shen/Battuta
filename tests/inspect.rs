@@ -4,6 +4,199 @@ use common::{mid, FIXTURE};
 use std::collections::HashSet;
 
 #[test]
+fn the_first_tick_lists_a_program_in_written_order_with_the_chord() {
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let tick = 1920;
+    let program = common::program_change(tick, 40);
+    let c = common::strike(tick, 60);
+    let e = common::strike(tick, 64);
+    let program_json = json!({"kind":"program","channel":0,"program":40});
+    let c_json = json!({"kind":"strike","channel":0,"pitch":60});
+    let e_json = json!({"kind":"strike","channel":0,"pitch":64});
+    for (events, expected, human_order) in [
+        (
+            [program, c, e],
+            [&program_json, &c_json, &e_json],
+            "program 40 (GM violin) → C4 strike → E4 strike",
+        ),
+        (
+            [c, program, e],
+            [&c_json, &program_json, &e_json],
+            "C4 strike → program 40 (GM violin) → E4 strike",
+        ),
+        (
+            [c, e, program],
+            [&c_json, &e_json, &program_json],
+            "C4 strike → E4 strike → program 40 (GM violin)",
+        ),
+    ] {
+        let events: Vec<_> = [common::program_change(0, 0)]
+            .into_iter()
+            .chain(events)
+            .chain([common::release(2160, 60), common::release(2160, 64)])
+            .collect();
+        let take = common::build_take_setting(
+            &dir.path().join("program.mid"),
+            480,
+            &[(0, 4, 4)],
+            &events,
+            &[],
+        );
+        let path = take.to_str().unwrap();
+        let listing: serde_json::Value = serde_json::from_str(&common::json_output(&[
+            "inspect", path, "--bars", "2:2", "--json",
+        ]))
+        .unwrap();
+        assert_eq!(
+            listing["programs"][0]["program"],
+            json!({"kind":"determinate","value":40})
+        );
+        assert_eq!(
+            listing["first_tick_events"],
+            json!([{"track":1,"track_names":[],"tick":1920,"events":expected}]),
+        );
+        assert_eq!(
+            listing["stated_programs"],
+            json!([{"track":1,"track_names":[],"channel":0,"tick":1920,"program":40}]),
+        );
+        let human = common::human_output(&["inspect", path, "--bars", "2:2"]);
+        assert!(human.contains(human_order), "{human}");
+    }
+}
+
+#[test]
+fn the_first_tick_counts_a_damper_excursion_and_collapses_restated_values_for_readers() {
+    use midly::{Smf, TrackEvent};
+    use serde_json::{json, Value};
+
+    let dir = tempfile::tempdir().unwrap();
+    let source = "fixtures/external/cc0-midis-overture.mid";
+    let bytes = std::fs::read(source).unwrap();
+    let mut sustained = None;
+    for (name, opening_values) in [
+        ("sustained", vec![]),
+        ("restated", vec![119, 119]),
+        ("dip", vec![0, 119]),
+    ] {
+        let mut take = Smf::parse(&bytes).unwrap();
+        let track = &mut take.tracks[8];
+        let index = track
+            .iter()
+            .scan(0, |tick, event| {
+                *tick += event.delta.as_int();
+                Some(*tick)
+            })
+            .position(|tick| tick == 99840)
+            .unwrap();
+        let mut delta = track[index].delta;
+        for (offset, &value) in opening_values.iter().enumerate() {
+            track.insert(
+                index + offset,
+                TrackEvent {
+                    delta,
+                    kind: midly::TrackEventKind::Midi {
+                        channel: 7.into(),
+                        message: midly::MidiMessage::Controller {
+                            controller: 64.into(),
+                            value: u8::try_from(value).unwrap().into(),
+                        },
+                    },
+                },
+            );
+            delta = 0.into();
+        }
+        track[index + opening_values.len()].delta = delta;
+        let path = dir.path().join(format!("{name}.mid"));
+        take.save(&path).unwrap();
+        let path = path.to_str().unwrap();
+
+        let windows = if name == "dip" {
+            &["26:27", "27:27"][..]
+        } else {
+            &["27:27"][..]
+        };
+        for &window in windows {
+            let listing: Value = serde_json::from_str(&common::json_output(&[
+                "inspect", path, "--bars", window, "--json",
+            ]))
+            .unwrap();
+            let damper = listing["controllers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|state| state["channel"] == 7 && state["controller"] == 64)
+                .unwrap();
+            let expected_lowest = if name == "dip" { 0 } else { 119 };
+            assert_eq!(
+                damper["lowest"],
+                json!({"kind":"complete","value":expected_lowest,"at":99840}),
+                "{name}, Bars {window}"
+            );
+            let human = common::human_output(&["inspect", path, "--bars", window]);
+            if name == "dip" {
+                assert!(human.contains("lowest 0 at bar 27 beat 1"), "{human}");
+            }
+            if window == "27:27" {
+                assert_eq!(damper["value"], json!({"kind":"determinate","value":119}));
+                let opening: Vec<_> = listing["stated_controllers"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|event| {
+                        event["track"] == 8
+                            && event["channel"] == 7
+                            && event["controller"] == 64
+                            && event["tick"] == 99840
+                    })
+                    .map(|event| event["value"].as_u64().unwrap())
+                    .collect();
+                assert_eq!(opening, opening_values, "{name}");
+                match name {
+                    "sustained" => sustained = Some(human),
+                    "restated" => assert_eq!(Some(human), sustained),
+                    _ => assert!(human.contains("CC64=0 → CC64=119 → C7 strike"), "{human}"),
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_first_tick_counts_a_bend_before_the_continuing_reading() {
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let take = common::build_take_setting(
+        &dir.path().join("bend.mid"),
+        480,
+        &[(0, 4, 4)],
+        &[
+            common::pitch_bend(1920, -4000),
+            common::pitch_bend(1920, 1000),
+        ],
+        &[(1920, 240, 60)],
+    );
+    let path = take.to_str().unwrap();
+    let listing: serde_json::Value = serde_json::from_str(&common::json_output(&[
+        "inspect", path, "--bars", "2:2", "--json",
+    ]))
+    .unwrap();
+    assert_eq!(
+        listing["bends"][0]["value"],
+        json!({"kind":"determinate","value":1000})
+    );
+    assert_eq!(
+        listing["bends"][0]["extremes"],
+        json!({"kind":"complete","furthest_down":-4000,"furthest_down_at":1920,"furthest_up":1000,"furthest_up_at":1920}),
+    );
+    assert_eq!(listing["stated_bends"].as_array().unwrap().len(), 2);
+    assert!(common::human_output(&["inspect", path, "--bars", "2:2"])
+        .contains("bend -4000 → bend 1000 → C4 strike"));
+}
+
+#[test]
 fn lists_every_note_with_an_identity() {
     let json = common::inspect_json(std::path::Path::new(FIXTURE));
     let notes = common::notes(&json);

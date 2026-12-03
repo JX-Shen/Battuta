@@ -316,11 +316,9 @@ impl Take {
     /// The Controllers of a passage: what each channel holds when it begins, and
     /// where the passage states another.
     ///
-    /// A value stated at the passage's own first Tick belongs to the state, not
-    /// to the events: it is in force from the moment the passage starts, which
-    /// is what a listener hears. So each fact appears once, and the events are
-    /// the changes that happen *during* the passage — the cut `programs_in`
-    /// makes, for the same reason.
+    /// The starting reading is what the first Tick leaves in force. Statements
+    /// at that Tick still belong to the passage and count towards its extremes.
+    /// See #118.
     pub fn controllers_in(&self, bars: Option<BarRange>) -> Result<Controllers> {
         // Whole-Take queries have no upper endpoint; every Tick is valid. #80.
         let span = bars.map(|bars| self.tick_span(bars)).transpose()?;
@@ -364,7 +362,7 @@ impl Take {
                                 .filter(|stated| {
                                     stated.channel == channel
                                         && stated.controller == controller
-                                        && start < stated.tick
+                                        && start <= stated.tick
                                         && end.is_none_or(|end| stated.tick < end)
                                 })
                                 .map(|stated| (stated.tick, stated.value)),
@@ -405,7 +403,7 @@ impl Take {
             .collect();
         let stated = all
             .into_iter()
-            .filter(|stated| start < stated.tick && end.is_none_or(|end| stated.tick < end))
+            .filter(|stated| start <= stated.tick && end.is_none_or(|end| stated.tick < end))
             .collect();
         Ok(Controllers {
             controllers,
