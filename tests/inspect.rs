@@ -856,3 +856,35 @@ fn the_order_scan_reaches_the_last_tick() {
         );
     }
 }
+
+#[test]
+fn fractional_beats_still_place_onsets_that_land_exactly_on_a_beat() {
+    let dir = tempfile::tempdir().unwrap();
+    let take = common::build_take(
+        &dir.path().join("six-eight.mid"),
+        95,
+        &[(0, 6, 8)],
+        &[(285, 10, 60), (333, 10, 61), (380, 10, 62), (475, 10, 64)],
+    );
+    let output = mid()
+        .arg("inspect")
+        .arg(&take)
+        .args(["--bars", "2:2"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let human = String::from_utf8(output.stdout).unwrap();
+    for (note, position) in [
+        ("C4", "bar 2 beat 1"),
+        ("C#4", "tick 333"),
+        ("D4", "bar 2 beat 3"),
+        ("E4", "bar 2 beat 5"),
+    ] {
+        assert!(
+            human
+                .lines()
+                .any(|line| line.contains(note) && line.contains(position)),
+            "{note} at {position}\n{human}"
+        );
+    }
+}

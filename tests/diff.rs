@@ -403,7 +403,12 @@ fn refuses_two_takes_denominated_in_different_ticks() {
         .assert()
         .failure()
         .stderr(predicates::str::contains("480"))
-        .stderr(predicates::str::contains("96"));
+        .stderr(predicates::str::contains("96"))
+        .stderr(predicates::str::contains("common PPQ"))
+        .stderr(predicates::str::contains("preserves every event position"))
+        .stderr(predicates::str::contains(
+            "rounding can introduce timing differences",
+        ));
 }
 
 #[test]
@@ -1219,4 +1224,46 @@ tempo  bar 2 beat 1 onwards  120 -> 150
 bend   bar 1 beat 3 onwards  channel 0  0 -> 4096
 "
     );
+}
+
+#[test]
+fn fractional_sixteenth_pairs_only_substitutions_on_the_same_tick() {
+    let dir = tempfile::tempdir().unwrap();
+    for ppq in 1..=3 {
+        let before = build_take(
+            &dir.path().join("before.mid"),
+            ppq,
+            &[(0, 4, 4)],
+            &[(12, 4, 69)],
+        );
+        let after = build_take(
+            &dir.path().join("after.mid"),
+            ppq,
+            &[(0, 4, 4)],
+            &[(12, 4, 70)],
+        );
+        let delayed = build_take(
+            &dir.path().join("delayed.mid"),
+            ppq,
+            &[(0, 4, 4)],
+            &[(13, 4, 70)],
+        );
+        let default = diff_json(&before, &after, None);
+        assert_eq!(default["tolerance_ticks"], 0);
+        assert_eq!(list(&default, "changed").len(), 1, "{ppq} PPQ");
+        for (target, tolerance) in [(&after, Some("0")), (&delayed, None)] {
+            let separated = diff_json(&before, target, tolerance);
+            assert_eq!(list(&separated, "removed").len(), 1);
+            assert_eq!(list(&separated, "added").len(), 1);
+            assert!(list(&separated, "changed").is_empty());
+        }
+        mid()
+            .arg("diff")
+            .arg(&before)
+            .arg(&after)
+            .arg("--json")
+            .assert()
+            .success()
+            .stderr(predicates::str::contains("same Tick only"));
+    }
 }

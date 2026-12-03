@@ -61,7 +61,6 @@ fn refuses_a_time_signature_it_cannot_represent() {
     smf.tracks.push(vec![
         TrackEvent {
             delta: 0.into(),
-            // Denominator 2^8: a note value no MIDI file should claim.
             kind: TrackEventKind::Meta(MetaMessage::TimeSignature(4, 8, 24, 8)),
         },
         TrackEvent {
@@ -79,7 +78,9 @@ fn refuses_a_time_signature_it_cannot_represent() {
         .arg(&path)
         .assert()
         .failure()
-        .stderr(predicates::str::contains("time signature"));
+        .stderr(predicates::str::contains(
+            "the largest supported time-signature denominator is 128; the file declares 256",
+        ));
 }
 
 /// A Take stating 0 Ticks per quarter note places nothing in time: every
@@ -109,8 +110,7 @@ fn refuses_a_take_with_no_ticks_per_quarter() {
 /// that states something this tool cannot read is not a Take it should describe
 /// as if it had.
 ///
-/// Built by hand rather than with `build_take`, which only speaks real note
-/// values — 2^8 is not one, which is the whole point of the test.
+/// Built by hand because the denominator exceeds the model's range.
 #[test]
 fn refuses_an_unreadable_denominator_stated_after_a_readable_one() {
     use midly::{Format, Header, MetaMessage, Smf, Timing, TrackEvent, TrackEventKind};

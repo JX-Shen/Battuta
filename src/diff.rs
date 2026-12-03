@@ -20,6 +20,8 @@ pub struct Diff {
     /// which is the same reason `play` states its Rig. It is not a difference,
     /// so it has no bearing on `is_empty`.
     pub tolerance_ticks: u32,
+    /// True when the default sixteenth admits same-Tick matches only (#119).
+    pub same_tick_only: bool,
     pub added: Vec<Note>,
     pub removed: Vec<Note>,
     pub changed: Vec<NoteChange>,
@@ -437,7 +439,9 @@ pub fn diff(before: &Take, after: &Take, tolerance: Option<u32>) -> Result<Diff>
     let before_notes = before.notes()?;
     let after_notes = after.notes()?;
 
-    let (matched_to, taken) = match_notes(&before_notes, &after_notes, tolerance_ticks);
+    let same_tick_only = tolerance.is_none() && tolerance_ticks == 0;
+    let bound = (same_tick_only || tolerance_ticks > 0).then_some(tolerance_ticks);
+    let (matched_to, taken) = match_notes(&before_notes, &after_notes, bound);
 
     let mut removed = Vec::new();
     let mut changed = Vec::new();
@@ -479,6 +483,7 @@ pub fn diff(before: &Take, after: &Take, tolerance: Option<u32>) -> Result<Diff>
         crate::uncompared::not_compared(before, after, &before_notes, &after_notes, &matched_to)?;
     Ok(Diff {
         tolerance_ticks,
+        same_tick_only,
         added,
         removed,
         changed,

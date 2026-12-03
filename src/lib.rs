@@ -30,7 +30,7 @@ mod track;
 pub mod uncompared;
 pub mod unranked;
 
-pub use bars::{BarLines, BarRange, Position, TickSpan};
+pub use bars::{BarLines, BarPositions, BarRange, Position, TickSpan};
 pub use bend::{Bend, BendExtremes, Bends, StatedBend};
 pub use combine::{
     combine, Combined, Conflict, Demand, DisclosedSite, Field, FieldChange, NoEffect,

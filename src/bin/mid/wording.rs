@@ -17,7 +17,7 @@
 //! `wording` is ADR-0005's own word for what this does.
 
 use battuta::{
-    BarLines, BendDifference, BendSide, Controller, ControllerDifference, ControllerSide,
+    BarPositions, BendDifference, BendSide, Controller, ControllerDifference, ControllerSide,
     ElapsedTimes, Note, Program, ProgramDifference, StatedController, StatedProgram,
     TempoDifference, TempoSide,
 };
@@ -25,7 +25,7 @@ use battuta::{
 /// What a Take's Ticks are read against: its Bar lines where it derives them,
 /// and its Elapsed time where it states the tempos for one — #73.
 pub struct Readings {
-    pub bars: Option<BarLines>,
+    pub bars: Option<BarPositions>,
     pub elapsed: Option<ElapsedTimes>,
     /// Whether `at` has given any Tick an Elapsed time yet.
     gave_elapsed: std::cell::Cell<bool>,
@@ -34,7 +34,7 @@ pub struct Readings {
 impl Readings {
     pub fn of(take: &battuta::Take) -> Readings {
         Readings {
-            bars: take.bar_lines(),
+            bars: take.bar_positions(),
             // Fails only where `Take::ppq` does, which every command has
             // already met.
             elapsed: take.elapsed_times().ok(),
@@ -73,7 +73,7 @@ impl Readings {
 /// one function that would have made that false, by answering `tick 8640` to a
 /// question spelled `position`. `at` is true of both answers and claims neither.
 pub fn at(readings: &Readings, tick: u32) -> String {
-    match readings.bars.map(|bars| bars.position_of(tick)) {
+    match readings.bars.and_then(|bars| bars.position_of(tick)) {
         Some(at) if at.ticks_into_beat == 0 => format!("bar {} beat {}", at.bar, at.beat),
         Some(at) => format!("bar {} beat {}+{}", at.bar, at.beat, at.ticks_into_beat),
         None => match readings
@@ -1259,7 +1259,7 @@ pub fn unranked(readings: &Readings, row: &battuta::Unranked) -> String {
 /// position it prints is read against: the before Take's, or Ticks where it has
 /// none — #64. Only that the time signatures differ, never how: #62 names them
 /// as not compared.
-pub fn frame(before_lines: Option<BarLines>) -> String {
+pub fn frame(before_lines: Option<BarPositions>) -> String {
     match before_lines {
         Some(_) => "time signatures differ; every position is in the before Take's Bar lines",
         None => {

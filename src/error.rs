@@ -69,7 +69,9 @@ pub enum Error {
     },
 
     #[error(
-        "{path} states a time signature whose denominator is 2^{power}, which is not a note value"
+        "{path} states a time signature this version cannot represent: \
+         the largest supported time-signature denominator is 128; the file declares {}",
+        time_signature_denominator(*power)
     )]
     UnreadableTimeSignature { path: PathBuf, power: u8 },
 
@@ -88,9 +90,8 @@ pub enum Error {
     #[error(
         "{before} counts {before_ppq} ticks to the quarter note and {after} counts {after_ppq}, \
          so a Tick in one names no place in the other and the two cannot be compared. battuta \
-         compares Ticks and never converts them: the same four quarter notes at these two \
-         denominations share only the one starting at Tick 0. Re-export one of the Takes at the \
-         other's ticks per quarter note."
+         compares Ticks and never converts them. Export copies at a common PPQ that \
+         preserves every event position in both Takes; rounding can introduce timing differences."
     )]
     PpqMismatch {
         before: PathBuf,
@@ -762,6 +763,12 @@ fn edit_outside_combination(side: usize, take: &Path, edit: usize, kind: Option<
          in the combined Take. If the note was deleted or cannot be told apart, leave the Edit out.",
         take.display(),
     )
+}
+
+fn time_signature_denominator(power: u8) -> String {
+    1u128
+        .checked_shl(u32::from(power))
+        .map_or_else(|| format!("2^{power}"), |value| value.to_string())
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

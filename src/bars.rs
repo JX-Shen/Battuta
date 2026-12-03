@@ -255,3 +255,37 @@ impl Take {
         })
     }
 }
+
+/// A Take's Bar and Beat lines, including Bars whose Beats fall between Ticks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BarPositions {
+    bar_ticks: u32,
+    beats: u32,
+}
+
+impl BarPositions {
+    /// Place a Tick when its offset from the preceding Beat is a whole number
+    /// of Ticks. A fractional offset leaves the Tick as the exact reading.
+    pub fn position_of(&self, tick: u32) -> Option<Position> {
+        let bar_ticks = u64::from(self.bar_ticks);
+        let beats = u64::from(self.beats);
+        let tick = u64::from(tick);
+        let scaled = (tick % bar_ticks) * beats;
+        let offset = scaled % bar_ticks;
+        (offset % beats == 0).then_some(Position {
+            bar: tick / bar_ticks + 1,
+            beat: (scaled / bar_ticks + 1) as u32,
+            ticks_into_beat: (offset / beats) as u32,
+        })
+    }
+}
+
+impl Take {
+    /// The Bar and Beat lines used for exact Positions, when Bars are selectable.
+    pub fn bar_positions(&self) -> Option<BarPositions> {
+        Some(BarPositions {
+            bar_ticks: self.bar_ticks(self.ppq().ok()?).ok()?,
+            beats: u32::from(self.stated_time_signature().ok()?.numerator),
+        })
+    }
+}

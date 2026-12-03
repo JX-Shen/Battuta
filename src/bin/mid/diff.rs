@@ -187,7 +187,9 @@ pub struct Args {
 
     /// How far apart in Ticks two notes may start and still be the same note,
     /// moved. Defaults to a sixteenth note — the Take's ticks per quarter note
-    /// divided by four, so 120 at the usual 480. 0 matches by identity alone.
+    /// divided by four, so 120 at the usual 480. Below 4 PPQ, the default
+    /// pairs only at the same Tick and JSON sets `same_tick_only`. Passing
+    /// 0 explicitly matches by identity alone.
     #[arg(long, value_name = "TICKS")]
     tolerance: Option<u32>,
 
@@ -206,7 +208,11 @@ pub fn run(args: Args) -> battuta::Result<()> {
     // Stderr, so that `--json` on stdout stays one JSON document and a pipeline
     // redirecting the payload cannot drop the disclosure with it. The same
     // reasoning as the Rig disclosure; see ADR-0005.
-    eprintln!("{}", crate::wording::tolerance(diff.tolerance_ticks));
+    if diff.same_tick_only {
+        eprintln!("tolerance: same Tick only");
+    } else {
+        eprintln!("{}", crate::wording::tolerance(diff.tolerance_ticks));
+    }
 
     if args.json {
         println!("{}", crate::json(&diff));

@@ -71,7 +71,7 @@ pub struct Note {
 pub(crate) fn match_notes(
     before_notes: &[Note],
     after_notes: &[Note],
-    tolerance_ticks: u32,
+    tolerance_ticks: Option<u32>,
 ) -> (Vec<Option<usize>>, Vec<bool>) {
     // Which after-note each before-note was matched with, by position in
     // `after_notes`, and the other way round. Positions rather than identities:
@@ -92,13 +92,9 @@ pub(crate) fn match_notes(
         }
     }
 
-    // A tolerance of nought asks for the first pass alone, and the bound cannot
-    // deliver that by itself: a note replaced at its own Tick is nought Ticks
-    // away, so the filter below admits it however tight the tolerance is, and
-    // pitch reaches the comparison only as a tie-break. Not running the pass is
-    // therefore the whole of the difference between matching by identity and
-    // matching by nearness — #29.
-    if tolerance_ticks > 0 {
+    // An absent bound declines inference; a bound of zero accepts another
+    // note at the same Tick (#29, #119).
+    if let Some(tolerance_ticks) = tolerance_ticks {
         // Greedy, in the order `Take::notes` fixes — track order, then note-on
         // order — because greedy makes that order observable: two unmatched
         // notes the same distance from a candidate produce different pairings

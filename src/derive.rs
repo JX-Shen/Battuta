@@ -588,7 +588,8 @@ fn derive_notes(
     tolerance_ticks: u32,
     edits: &mut Vec<Edit>,
 ) -> BlockedNotes {
-    let (matched, taken) = match_notes(before, after, tolerance_ticks);
+    let tolerance = (tolerance_ticks > 0).then_some(tolerance_ticks);
+    let (matched, taken) = match_notes(before, after, tolerance);
     let mut moved_from = vec![None; after.len()];
     let mut blocked = BlockedNotes::default();
     for (note, target) in before.iter().zip(matched) {
