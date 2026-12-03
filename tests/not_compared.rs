@@ -659,6 +659,16 @@ fn diff_discloses_a_same_tick_tuning_order_change_at_its_track_and_tick() {
         receipt["not_compared"],
         json!([{"kind":"sysex", "before":2, "after":2, "locations":[{"track":0, "tick":400}]}])
     );
+    let comparison = battuta::diff::diff(
+        &battuta::Take::read(&a).unwrap(),
+        &battuta::Take::read(&b).unwrap(),
+        Some(0),
+    )
+    .unwrap();
+    assert!(
+        !comparison.is_empty(),
+        "the changed written order is determinate"
+    );
     mid()
         .arg("diff")
         .arg(&a)

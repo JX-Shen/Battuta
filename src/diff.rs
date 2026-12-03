@@ -392,6 +392,11 @@ impl Diff {
             && self.programs.is_empty()
             && self.controllers.is_empty()
             && self.rank_disagreements.is_empty()
+            && !self.not_compared.iter().any(|entry| {
+                entry.locations.iter().any(|location| {
+                    matches!(location, crate::NotComparedLocation::SysExOrder { .. })
+                })
+            })
             && self.tempos.is_empty()
             && self.bends.is_empty()
             && self.length_ticks.is_none()
