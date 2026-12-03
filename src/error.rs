@@ -757,7 +757,9 @@ fn edit_outside_combination(side: usize, take: &Path, edit: usize, kind: Option<
         "side {side} ({}): Edit {edit} of its Edit Set, counted from 0, {kind} \
          combine does not take up in this release; `mid combine --help` names the kinds it does. \
          Nothing has been written. Leave that Edit out of the Alternative and apply it to the \
-         combined Take afterwards.",
+         combined Take afterwards. If the Edit addresses a note, inspect the combined Take and \
+         compare it with the original Alternative to find the intended note. Address it by its ID \
+         in the combined Take. If the note was deleted or cannot be told apart, leave the Edit out.",
         take.display(),
     )
 }

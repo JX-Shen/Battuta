@@ -2217,6 +2217,56 @@ fn an_edit_outside_the_subset_is_refused() {
     }
 }
 
+/// #115: removing the first stacked note renumbers the intended note,
+/// while removing the last leaves its old ID valid.
+#[test]
+fn a_deferred_note_edit_explains_how_to_find_its_target_again() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let a = synth(
+        &dir.path().join("A.mid"),
+        &[
+            (0, 100, 60, 81, 10),
+            (0, 120, 60, 82, 20),
+            (0, 140, 60, 83, 30),
+        ],
+        &[],
+        1000,
+    );
+    let b = side(dir.path(), "B", &a, &[]);
+    std::fs::write(
+        &b.edits_path,
+        json!({ "edits": [{ "kind": "transpose_note", "id": "t0:c0:p60:s0:n1", "semitones": 12 }] }).to_string(),
+    )
+    .expect("writable");
+    mid()
+        .arg("apply")
+        .arg(&a)
+        .arg(&b.edits_path)
+        .arg("-o")
+        .arg(&b.take)
+        .assert()
+        .success();
+    for deleted in ["t0:c0:p60:s0:n0", "t0:c0:p60:s0:n2"] {
+        let c = side(dir.path(), "C", &a, &[delete(deleted)]);
+        let d = dir.path().join("D.mid");
+        let outcome = combine(&a, [&b, &c], &d);
+        for phrase in [
+            "inspect the combined Take",
+            "original Alternative",
+            "its ID in the combined Take",
+            "was deleted or cannot be told apart",
+        ] {
+            assert_runtime_refusal(
+                &outcome,
+                "edit_outside_combination",
+                &b.take,
+                json!(true),
+                phrase,
+            );
+        }
+    }
+}
+
 // ------------------------------------------------- the subset's contract --
 
 /// Every Edit kind there is, read out of `battuta::EditSet` the way
