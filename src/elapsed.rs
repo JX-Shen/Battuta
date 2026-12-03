@@ -20,9 +20,11 @@ pub enum NoElapsedTime {
     NoTempo,
     /// The first tempo is stated at this Tick, and no Tick has a reading.
     TempoStartsLate { at: u32 },
-    /// From this Tick the tempos stated on different tracks contradict each
-    /// other, and no Tick from it on has a reading.
+    /// At this Tick the tempos stated on different tracks contradict each other.
+    /// The Tick itself is reachable where an earlier tempo determines it (#117).
     TempoIndeterminate { from: u32 },
+    /// At this Tick the Take states a zero-microsecond tempo (#117).
+    ZeroTempo { from: u32 },
 }
 
 /// The tempo map a Take's Ticks are read against for Elapsed time.
@@ -48,14 +50,11 @@ impl ElapsedTimes {
     /// How long after Tick 0 this Tick is heard, or why the Take does not say.
     /// Truncated to the nanosecond, never rounded up.
     pub fn elapsed_at(&self, tick: u32) -> std::result::Result<Duration, NoElapsedTime> {
-        match self.unknown {
-            Some(reason @ (NoElapsedTime::NoTempo | NoElapsedTime::TempoStartsLate { .. })) => {
-                return Err(reason)
-            }
-            Some(reason @ NoElapsedTime::TempoIndeterminate { from }) if tick >= from => {
-                return Err(reason)
-            }
-            _ => {}
+        if let Some(reason) = self
+            .unknown
+            .filter(|_| self.first_unread_tick().is_some_and(|first| tick >= first))
+        {
+            return Err(reason);
         }
         // The first segment starts at Tick 0 whenever none of the above holds.
         let index = self
@@ -75,14 +74,22 @@ impl ElapsedTimes {
     /// Whether every Tick reads the same in both, including where neither has
     /// a reading. Why a reading is missing does not count, only where.
     pub(crate) fn reads_alike(&self, other: &ElapsedTimes) -> bool {
-        let unread_from = |times: &ElapsedTimes| match times.unknown {
-            Some(NoElapsedTime::NoTempo | NoElapsedTime::TempoStartsLate { .. }) => Some(0),
-            Some(NoElapsedTime::TempoIndeterminate { from }) => Some(from),
-            None => None,
-        };
         self.ppq == other.ppq
             && self.segments == other.segments
-            && unread_from(self) == unread_from(other)
+            && self.first_unread_tick() == other.first_unread_tick()
+    }
+
+    fn first_unread_tick(&self) -> Option<u32> {
+        match self.unknown? {
+            NoElapsedTime::NoTempo | NoElapsedTime::TempoStartsLate { .. } => Some(0),
+            NoElapsedTime::TempoIndeterminate { from } | NoElapsedTime::ZeroTempo { from } => {
+                if self.segments.is_empty() {
+                    Some(0)
+                } else {
+                    from.checked_add(1)
+                }
+            }
+        }
     }
 }
 
@@ -113,6 +120,10 @@ impl Take {
                 times.unknown = Some(NoElapsedTime::TempoIndeterminate { from: *tick });
                 break;
             };
+            if *value == 0 {
+                times.unknown = Some(NoElapsedTime::ZeroTempo { from: *tick });
+                break;
+            }
             // A tempo restated changes nothing (ADR-0007), so it starts no
             // segment, and `reads_alike` can compare segments directly.
             if previous.is_some_and(|previous| previous.micros_per_quarter == *value) {

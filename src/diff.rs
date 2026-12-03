@@ -65,6 +65,8 @@ pub struct Diff {
     /// Bend intervals excluded from value comparison, with each side's sources — #42.
     pub unranked_bends: Vec<UnrankedBend>,
     pub unranked_tempos: Vec<crate::UnrankedComparison<Tempo>>,
+    /// Determinate Tempo values compared against a candidate set (#117).
+    pub tempo_candidate_differences: Vec<TempoCandidateDifference>,
     pub unranked_programs: Vec<UnrankedProgram>,
     pub unranked_controllers: Vec<UnrankedController>,
     /// Channel-state/strike relations, distinct from continuing value conflicts — #42.
@@ -94,6 +96,17 @@ pub struct Diff {
 pub struct LengthDifference {
     pub before: u32,
     pub after: u32,
+}
+
+/// A Tempo value compared with the other Take's unresolved candidates.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TempoCandidateDifference {
+    pub from: u32,
+    pub until: Option<u32>,
+    pub before: crate::Reading<Tempo>,
+    pub after: crate::Reading<Tempo>,
+    /// Whether the determinate value differs from every candidate.
+    pub definite: bool,
 }
 
 /// An uncomparable Bend interval. An empty side has no value conflict.
@@ -398,6 +411,10 @@ impl Diff {
                 })
             })
             && self.tempos.is_empty()
+            && !self
+                .tempo_candidate_differences
+                .iter()
+                .any(|difference| difference.definite)
             && self.bends.is_empty()
             && self.length_ticks.is_none()
     }
@@ -494,7 +511,11 @@ pub fn diff(before: &Take, after: &Take, tolerance: Option<u32>) -> Result<Diff>
     let (bends, unranked_bends) = bend_differences(before, after)?;
     let (programs, unranked_programs) = program_differences(before, after)?;
     let (controllers, unranked_controllers) = controller_differences(before, after)?;
-    let (tempos, unranked_tempos) = tempo_differences(before, after)?;
+    let TempoDifferences {
+        differences: tempos,
+        unranked: unranked_tempos,
+        candidate_differences: tempo_candidate_differences,
+    } = tempo_differences(before, after)?;
     let before_smf = before.smf()?;
     let after_smf = after.smf()?;
     let not_compared = crate::uncompared::not_compared(
@@ -524,6 +545,7 @@ pub fn diff(before: &Take, after: &Take, tolerance: Option<u32>) -> Result<Diff>
         unranked_sites,
         tempos,
         unranked_tempos,
+        tempo_candidate_differences,
         bends,
         unranked_bends,
         unranked_state_sites: state_sites(before, after, &before_notes, &after_notes)?,
@@ -635,6 +657,7 @@ fn reading(
     from: u32,
     until: Option<u32>,
     moments: &[u32],
+    can_be_extreme: impl Fn(i64) -> bool,
 ) -> Reading {
     let at_start = scalar_in_force(stated, from);
     let last = moments
@@ -643,12 +666,15 @@ fn reading(
         .rfind(|&at| until.map(|until| at < until).unwrap_or(true))
         .unwrap_or(from);
 
-    let mut lowest = at_start.map(|value| (value, from));
+    let mut lowest = at_start
+        .filter(|&value| can_be_extreme(value))
+        .map(|value| (value, from));
     let mut highest = lowest;
     for (tick, value) in stated
         .iter()
         .filter(|&&(tick, _)| from < tick && until.map(|until| tick < until).unwrap_or(true))
         .filter_map(|&(tick, value)| Some((tick, value?)))
+        .filter(|&(_, value)| can_be_extreme(value))
     {
         if lowest.map(|(low, _)| value < low).unwrap_or(true) {
             lowest = Some((value, tick));
@@ -676,11 +702,14 @@ fn scalar_in_force(stated: &[(u32, Option<i64>)], at: u32) -> Option<i64> {
         .flatten()
 }
 
-/// Compare Tempo only across determinate intervals — #42.
-fn tempo_differences(
-    before: &Take,
-    after: &Take,
-) -> Result<(Vec<TempoDifference>, Vec<crate::UnrankedComparison<Tempo>>)> {
+struct TempoDifferences {
+    differences: Vec<TempoDifference>,
+    unranked: Vec<crate::UnrankedComparison<Tempo>>,
+    candidate_differences: Vec<TempoCandidateDifference>,
+}
+
+/// Compare effective Tempo values and retain unresolved candidates (#42, #117).
+fn tempo_differences(before: &Take, after: &Take) -> Result<TempoDifferences> {
     let before_tempos = crate::take::tempo_timeline(&before.stated_tempos()?);
     let after_tempos = crate::take::tempo_timeline(&after.stated_tempos()?);
     let comparison = compare(&before_tempos, &after_tempos);
@@ -707,18 +736,72 @@ fn tempo_differences(
         .map(|(from, until)| TempoDifference {
             from,
             until,
-            before: side(reading(&before_values, from, until, &comparison.moments)),
-            after: side(reading(&after_values, from, until, &comparison.moments)),
+            before: side(reading(
+                &before_values,
+                from,
+                until,
+                &comparison.moments,
+                |micros| micros != 0,
+            )),
+            after: side(reading(
+                &after_values,
+                from,
+                until,
+                &comparison.moments,
+                |micros| micros != 0,
+            )),
         })
         .collect();
-    Ok((
+    Ok(TempoDifferences {
         differences,
-        comparison
+        candidate_differences: tempo_candidate_differences(
+            &before_tempos,
+            &after_tempos,
+            &comparison.moments,
+        ),
+        unranked: comparison
             .unranked
             .into_iter()
             .map(|interval| interval.map(Tempo::from_micros_per_quarter))
             .collect(),
-    ))
+    })
+}
+
+fn tempo_candidate_differences(
+    before: &crate::reading::Timeline<u32>,
+    after: &crate::reading::Timeline<u32>,
+    moments: &[u32],
+) -> Vec<TempoCandidateDifference> {
+    use crate::Reading::{Determinate, Indeterminate};
+    let mut differences: Vec<TempoCandidateDifference> = Vec::new();
+    for (index, &from) in moments.iter().enumerate() {
+        let mine = before.at(from);
+        let theirs = after.at(from);
+        let (value, candidates) = match (&mine, &theirs) {
+            (Determinate { value }, Indeterminate { candidates })
+            | (Indeterminate { candidates }, Determinate { value }) => (value, candidates),
+            _ => continue,
+        };
+        let definite = candidates.iter().all(|candidate| candidate.value != *value);
+        let before = mine.map(Tempo::from_micros_per_quarter);
+        let after = theirs.map(Tempo::from_micros_per_quarter);
+        let until = moments.get(index + 1).copied();
+        if let Some(last) = differences
+            .last_mut()
+            .filter(|last| last.until == Some(from) && last.before == before && last.after == after)
+        {
+            last.until = until;
+        } else {
+            differences.push(TempoCandidateDifference {
+                from,
+                until,
+                before,
+                after,
+                definite,
+            });
+        }
+    }
+    differences
 }
 
 /// A tempo back from the scalar it was compared as.
@@ -780,8 +863,20 @@ fn bend_differences(
                 channel,
                 from,
                 until,
-                before: side(reading(&before_values, from, until, &comparison.moments)),
-                after: side(reading(&after_values, from, until, &comparison.moments)),
+                before: side(reading(
+                    &before_values,
+                    from,
+                    until,
+                    &comparison.moments,
+                    |_| true,
+                )),
+                after: side(reading(
+                    &after_values,
+                    from,
+                    until,
+                    &comparison.moments,
+                    |_| true,
+                )),
             });
         }
         unranked.extend(
@@ -1016,7 +1111,7 @@ fn controller_differences(
                 .iter()
                 .map(|said| (said.tick, said.value.map(i64::from)))
                 .collect();
-            let reading = reading(&scalars, from, until, &comparison.moments);
+            let reading = reading(&scalars, from, until, &comparison.moments, |_| true);
             ControllerSide {
                 at_start: reading.at_start.map(|value| value as u8),
                 at_end: reading.at_end.map(|value| value as u8),

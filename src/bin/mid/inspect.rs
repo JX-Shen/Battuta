@@ -65,6 +65,8 @@ use std::path::PathBuf;
 /// null is a Reset All Controllers: that track's last word at that Tick is a
 /// reset, printed `reset from track N`. `unranked_tempos` lists Tempo conflicts
 /// affecting the passage, including those inherited from earlier statements.
+/// `stated_tempos` lists each written Tempo statement in the passage by
+/// track, Tick and value, including statements at the opening Tick.
 /// In a Format 1 Take, `unranked` also lists causal pairs across tracks, such
 /// as a Bank Select and Program. A row that needs to distinguish the causal
 /// relation writes `against` as an object with `ranked_pair`.
@@ -98,8 +100,9 @@ use std::path::PathBuf;
 /// beside it — `tick 42400 (0:05.30)`, minutes, seconds and hundredths, as a
 /// player's counter would show it. That is read from the tempos the Take
 /// states and nothing else, so a Take that states none, or none until part way
-/// in, prints Ticks alone, and so does every Tick from one where two tracks
-/// state contradicting tempos. `mid info` says which. `--json` carries Ticks only.
+/// in, prints Ticks alone. Ticks reached by counting through a tempo conflict
+/// or a zero tempo have no Elapsed time either. `mid info` says which.
+/// `--json` carries Ticks only.
 ///
 /// In JSON, `truncated` gives the missing tracks or cut track chunk and any
 /// unreleased strikes if the file ends early, and is null otherwise.
@@ -148,6 +151,7 @@ struct Listing<'a> {
     /// above still finds them exactly where they were.
     unranked: Vec<battuta::Unranked>,
     unranked_tempos: Vec<battuta::UnrankedSpan<battuta::Tempo>>,
+    stated_tempos: Vec<battuta::StatedTempo>,
     notes: Vec<battuta::Note>,
     /// How many notes started before the passage are still sounding as it
     /// begins, and so are not in `notes` (#67). Nought for a whole Take.
@@ -172,6 +176,7 @@ pub fn run(args: Args) -> battuta::Result<()> {
     let bends = take.bends_in(args.bars)?;
     let unranked = take.unranked(args.bars)?;
     let unranked_tempos = take.unranked_tempos(args.bars)?;
+    let stated_tempos = take.stated_tempos_in(args.bars)?;
 
     if args.json {
         println!(
@@ -185,6 +190,7 @@ pub fn run(args: Args) -> battuta::Result<()> {
                 stated_bends: bends.stated,
                 unranked,
                 unranked_tempos,
+                stated_tempos,
                 notes,
                 held_in,
                 truncated: take.truncated(),
@@ -428,24 +434,33 @@ pub fn run(args: Args) -> battuta::Result<()> {
         } else {
             println!("no notes");
         }
-        return Ok(());
+    } else {
+        // A stable sort, so notes sharing a Tick keep the Take's own order among
+        // themselves and two runs on one Take agree.
+        let mut notes = notes;
+        notes.sort_by_key(|note| note.start);
+
+        let rows: Vec<Vec<String>> = notes
+            .iter()
+            .map(|note| {
+                let mut row = crate::wording::listed(readings, note);
+                // Last, and so never padded: it is the one thing on the line meant
+                // to be copied rather than read.
+                row.push(note.id.to_string());
+                row
+            })
+            .collect();
+        crate::wording::table(&rows);
     }
 
-    // A stable sort, so notes sharing a Tick keep the Take's own order among
-    // themselves and two runs on one Take agree.
-    let mut notes = notes;
-    notes.sort_by_key(|note| note.start);
+    if !stated_tempos.is_empty() {
+        let rows: Vec<_> = stated_tempos
+            .iter()
+            .map(crate::wording::stated_tempo)
+            .collect();
+        println!();
+        crate::wording::table(&rows);
+    }
 
-    let rows: Vec<Vec<String>> = notes
-        .iter()
-        .map(|note| {
-            let mut row = crate::wording::listed(readings, note);
-            // Last, and so never padded: it is the one thing on the line meant
-            // to be copied rather than read.
-            row.push(note.id.to_string());
-            row
-        })
-        .collect();
-    crate::wording::table(&rows);
     Ok(())
 }

@@ -7,9 +7,9 @@ use std::path::PathBuf;
 /// that states none — or states one only part way in, or changes it — is reported
 /// without a Bar count, and the length line says which. That line then gives the
 /// length as an Elapsed time instead, read from the tempos the Take states, or
-/// says why it cannot: no tempo stated, none until part way in, or tempos that
-/// contradict each other from some Tick on. That reason is the one for every
-/// row `inspect` and `diff` print without an Elapsed time.
+/// says why it cannot. An Elapsed time requires a usable opening tempo and
+/// cannot count through a zero tempo or conflicting tempos. That reason is the
+/// one for every row `inspect` and `diff` print without an Elapsed time.
 ///
 /// Tempo and time signature are each read at their earliest stated Tick. Where
 /// that is not Tick 0 the row says the Take states none until it, and where the
@@ -166,6 +166,12 @@ fn elapsed(times: &battuta::ElapsedTimes, length_ticks: u32) -> String {
         }
         Err(NoElapsedTime::TempoIndeterminate { from }) => {
             format!("elapsed time stops at tick {from}: the tempo there is indeterminate")
+        }
+        Err(NoElapsedTime::ZeroTempo { from: 0 }) => {
+            "no elapsed time: the opening tempo is zero".to_string()
+        }
+        Err(NoElapsedTime::ZeroTempo { from }) => {
+            format!("elapsed time stops at tick {from}: the tempo there is zero")
         }
         Err(_) => "no elapsed time".to_string(),
     }

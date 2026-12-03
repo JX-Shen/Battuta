@@ -178,8 +178,9 @@ How long after Tick 0 a Tick is heard, in seconds, by the tempos the Take
 states. The other reading of a Tick beside **Position**: a Position comes from
 the time signature, an Elapsed time from the **Tempo**, and it lines up with the
 time axis of a render. A Take that states no tempo, or none until part way in,
-has none, and neither does any Tick at or after one where the stated tempos
-contradict each other. See #73.
+has none. Neither does any Tick reached by counting through conflicting tempos
+or a zero tempo. A Tick reached entirely at earlier, determinate tempos has an
+Elapsed time even if a conflict or zero tempo begins there. See #73 and #117.
 _中文_: 已过时间
 _Avoid_: clock time, timestamp, timecode, real time, seconds; 时间戳、时码、实时
 

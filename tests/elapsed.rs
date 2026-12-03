@@ -186,11 +186,12 @@ fn a_tempo_stated_late_gives_no_tick_an_elapsed_time() {
 }
 
 /// Two tracks state different tempos at Tick 960. Before it the reading is
-/// whole; from it there is none, because every later Tick counts through it.
+/// whole through that Tick. Every later Tick counts through the conflict.
 #[test]
 fn contradicting_tempos_end_the_elapsed_time_where_they_are_stated() {
     let dir = tempfile::tempdir().expect("temp dir");
     let mut voice = note(480, 60);
+    voice.extend(note(960, 61));
     voice.extend(note(1440, 62));
     voice.push(tempo(960, 250_000));
     let path = take(
@@ -200,6 +201,7 @@ fn contradicting_tempos_end_the_elapsed_time_where_they_are_stated() {
 
     let listing = inspect(&path);
     assert!(listing.contains("tick 480 (0:00.50)"), "{listing}");
+    assert!(listing.contains("tick 960 (0:01.00)"), "{listing}");
     assert!(listing.contains("tick 1440 "), "{listing}");
     assert!(!listing.contains("tick 1440 ("), "{listing}");
     let described = info(&path);
@@ -207,6 +209,20 @@ fn contradicting_tempos_end_the_elapsed_time_where_they_are_stated() {
         described.contains("elapsed time stops at tick 960: the tempo there is indeterminate"),
         "{described}"
     );
+}
+
+#[test]
+fn a_terminal_tempo_conflict_leaves_the_exact_take_length_known() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = take(
+        &dir.path().join("terminal-conflict.mid"),
+        vec![
+            vec![tempo(0, 500_000), tempo(960, 1_000_000)],
+            vec![tempo(960, 250_000)],
+        ],
+    );
+    let described = info(&path);
+    assert!(described.contains("960 ticks (0:01.00;"), "{described}");
 }
 
 /// A Take with Bars is placed by them, as it was before #73.
@@ -334,25 +350,73 @@ fn diff_json_says_whether_elapsed_times_differ() {
     assert_eq!(json(&restated)["elapsed_times_differ"], false);
 }
 
-/// Every row is at or after Tick 960, where the before Take's tempos stop
-/// giving a reading, so no row carries an Elapsed time and there is none to
-/// say whose it is, however the after Take's tempos differ.
+/// An opening conflict gives no Tick an Elapsed time, so no row carries one
+/// and there is none to say whose it is, however the after Take's tempos differ.
 #[test]
 fn a_diff_whose_rows_carry_no_elapsed_time_says_nothing_about_tempos() {
     let dir = tempfile::tempdir().expect("temp dir");
     let mut before_voice = note(1920, 60);
-    before_voice.push(tempo(960, 250_000));
+    before_voice.push(tempo(0, 250_000));
     let before = take(
         &dir.path().join("before.mid"),
-        vec![vec![tempo(0, 500_000), tempo(960, 1_000_000)], before_voice],
+        vec![vec![tempo(0, 1_000_000)], before_voice],
     );
     let after = take(
         &dir.path().join("after.mid"),
-        vec![vec![tempo(0, 500_000), tempo(960, 400_000)], note(1920, 62)],
+        vec![vec![tempo(0, 400_000)], note(1920, 62)],
     );
 
     let out = diff(&before, &after);
     assert!(out.contains("tick 1920 "), "{out}");
     assert!(!out.contains("tick 1920 ("), "{out}");
     assert!(!out.contains("tempos differ"), "{out}");
+}
+
+#[test]
+fn a_zero_opening_tempo_is_stated_without_bpm_or_elapsed_time() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = take(
+        &dir.path().join("zero-opening.mid"),
+        vec![vec![tempo(0, 0), tempo(480, 500_000)], note(480, 60)],
+    );
+    let described = info(&path);
+    assert!(
+        described.contains("undeterminable bpm (0 us per quarter)"),
+        "{described}"
+    );
+    assert!(described.contains("no elapsed time"), "{described}");
+    let listing = inspect(&path);
+    assert!(!listing.contains("tick 480 ("), "{listing}");
+
+    let json = common::json_output(&["info", path.to_str().expect("a path"), "--json"]);
+    let payload: serde_json::Value = serde_json::from_str(&json).expect("JSON");
+    assert_eq!(
+        payload["tempo"]["value"],
+        serde_json::json!({"micros_per_quarter":0,"bpm":null})
+    );
+    let zero = battuta::Tempo::from_micros_per_quarter(0);
+    assert_eq!(zero, battuta::Tempo::from_micros_per_quarter(0));
+    assert!(!zero.bpm.is_infinite());
+}
+
+#[test]
+fn a_zero_tempo_stops_elapsed_time_only_after_its_tick() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut voice = note(480, 60);
+    voice.extend(note(960, 62));
+    let path = take(
+        &dir.path().join("zero-later.mid"),
+        vec![
+            vec![tempo(0, 500_000), tempo(480, 0), tempo(960, 500_000)],
+            voice,
+        ],
+    );
+    let listing = inspect(&path);
+    assert!(listing.contains("tick 480 (0:00.50)"), "{listing}");
+    assert!(!listing.contains("tick 960 ("), "{listing}");
+    let described = info(&path);
+    assert!(
+        described.contains("elapsed time stops at tick 480"),
+        "{described}"
+    );
 }

@@ -128,7 +128,10 @@ use std::path::PathBuf;
 /// Conflicting cross-track Program, Controller, Tempo and Bend values are excluded from value comparison
 /// until a determinate overwrite. Their intervals and candidate sources appear
 /// under `unranked_programs`, `unranked_controllers`, `unranked_tempos` and
-/// `unranked_bends` in JSON; Channel-state/strike sites appear separately under
+/// `unranked_bends` in JSON. A known Tempo compared with unresolved candidates
+/// is also reported in `tempo_candidate_differences`. It carries both readings
+/// and says whether the known value differs from every candidate.
+/// Channel-state/strike sites appear separately under
 /// `unranked_state_sites`. Determinate differences elsewhere remain reported.
 /// A Controller candidate whose `value` is null is a Reset All Controllers:
 /// that track's last word at that Tick is a reset, printed `reset from track N`.
@@ -368,11 +371,24 @@ fn unranked_state_rows(
 ) -> Vec<Vec<String>> {
     let mut rows = Vec::new();
     for interval in &diff.unranked_tempos {
-        rows.extend(crate::wording::unranked_comparison(
-            readings,
-            "tempo".to_string(),
-            interval,
-            crate::wording::tempo_value,
+        let mut uncovered = interval.clone();
+        if let Some(first_compared) = diff.tempo_candidate_differences.iter().find(|item| {
+            item.from >= interval.from && interval.until.is_none_or(|until| item.from < until)
+        }) {
+            uncovered.until = Some(first_compared.from);
+        }
+        if uncovered.until != Some(uncovered.from) {
+            rows.extend(crate::wording::unranked_comparison(
+                readings,
+                "tempo".to_string(),
+                &uncovered,
+                crate::wording::tempo_value,
+            ));
+        }
+    }
+    for difference in &diff.tempo_candidate_differences {
+        rows.push(crate::wording::tempo_candidate_difference(
+            readings, difference,
         ));
     }
     for item in &diff.unranked_programs {

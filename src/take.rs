@@ -123,13 +123,27 @@ pub enum NoBars {
     BarNotWholeTicks,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[derive(Debug, Clone, Copy, Serialize)]
 pub struct Tempo {
     pub micros_per_quarter: u32,
+    /// NaN for a zero-microsecond statement, which has no BPM (#117).
     pub bpm: f64,
 }
 
+impl PartialEq for Tempo {
+    fn eq(&self, other: &Self) -> bool {
+        self.micros_per_quarter == other.micros_per_quarter
+            && (self.bpm == other.bpm
+                || (self.micros_per_quarter == 0 && self.bpm.is_nan() && other.bpm.is_nan()))
+    }
+}
+
 impl Tempo {
+    /// The beats per minute the statement determines, if any.
+    pub fn beats_per_minute(&self) -> Option<f64> {
+        self.bpm.is_finite().then_some(self.bpm)
+    }
+
     /// A Tempo from what the MIDI tempo meta event carries.
     ///
     /// The two fields are one fact, and this is the only place the arithmetic
@@ -139,7 +153,11 @@ impl Tempo {
     pub fn from_micros_per_quarter(micros_per_quarter: u32) -> Tempo {
         Tempo {
             micros_per_quarter,
-            bpm: 60_000_000.0 / micros_per_quarter as f64,
+            bpm: if micros_per_quarter == 0 {
+                f64::NAN
+            } else {
+                60_000_000.0 / f64::from(micros_per_quarter)
+            },
         }
     }
 }
@@ -480,6 +498,16 @@ impl Take {
         // Stable event listing order; tempo_timeline reads continuing state — #42.
         found.sort_by_key(|found| found.tick);
         Ok(found)
+    }
+
+    /// Written Tempo statements inside the passage, including its opening Tick (#117).
+    pub fn stated_tempos_in(&self, bars: Option<crate::BarRange>) -> Result<Vec<StatedTempo>> {
+        let mut statements = self.stated_tempos()?;
+        if let Some(bars) = bars {
+            let span = self.tick_span(bars)?;
+            statements.retain(|statement| (span.start..span.end).contains(&statement.tick));
+        }
+        Ok(statements)
     }
 
     /// Read the tempo in force at a Tick, including beyond the last event (#92).

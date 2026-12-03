@@ -575,10 +575,19 @@ pub fn state_candidates<T>(
 }
 
 pub fn tempo_value(tempo: &battuta::Tempo) -> String {
-    format!(
-        "{} bpm ({} us per quarter)",
-        tempo.bpm, tempo.micros_per_quarter
-    )
+    let beats = tempo
+        .beats_per_minute()
+        .map_or_else(|| "undeterminable".to_string(), |beats| beats.to_string());
+    format!("{beats} bpm ({} us per quarter)", tempo.micros_per_quarter)
+}
+
+pub fn stated_tempo(statement: &battuta::StatedTempo) -> Vec<String> {
+    vec![
+        format!("tick {}", statement.tick),
+        track(statement.track, &statement.track_names),
+        "tempo".to_string(),
+        tempo_value(&statement.tempo),
+    ]
 }
 
 pub fn tempo_at(tempo: &battuta::take::TempoAt) -> String {
@@ -1069,6 +1078,47 @@ pub fn tempo_rows(readings: &Readings, difference: &TempoDifference) -> Vec<Vec<
     )
 }
 
+pub fn tempo_candidate_difference(
+    readings: &Readings,
+    difference: &battuta::TempoCandidateDifference,
+) -> Vec<String> {
+    use battuta::Reading::{Determinate, Indeterminate};
+    let (value, candidates, side) = match (&difference.before, &difference.after) {
+        (Indeterminate { candidates }, Determinate { value }) => (*value, candidates, "before"),
+        (Determinate { value }, Indeterminate { candidates }) => (*value, candidates, "after"),
+        _ => unreachable!("a candidate comparison has one determinate side"),
+    };
+    let mut distinct: Vec<_> = candidates.iter().map(|candidate| candidate.value).collect();
+    distinct.sort_unstable_by_key(|tempo| std::cmp::Reverse(tempo.micros_per_quarter));
+    distinct.dedup_by_key(|tempo| tempo.micros_per_quarter);
+    let micros = tempo_labels_collide(distinct.iter().copied().chain([value]));
+    let options = distinct
+        .into_iter()
+        .map(|tempo| tempo_reading(tempo, micros))
+        .collect::<Vec<_>>()
+        .join(" or ");
+    let value = tempo_reading(value, micros);
+    let (before, after) = if side == "before" {
+        (options, value)
+    } else {
+        (value, options)
+    };
+    let qualification = if difference.definite {
+        ""
+    } else {
+        " (may be unchanged)"
+    };
+    vec![
+        "tempo".to_string(),
+        span(readings, difference.from, difference.until),
+        format!("{before} -> {after}{qualification}"),
+        format!(
+            "{side} candidates: {}",
+            state_candidates(candidates, tempo_value)
+        ),
+    ]
+}
+
 /// A tempo as a musician says it, with the microseconds beside it where the
 /// beats alone would not tell two of one difference's tempos apart.
 ///
@@ -1084,24 +1134,31 @@ pub fn tempo_rows(readings: &Readings, difference: &TempoDifference) -> Vec<Vec<
 /// carve-out for a convention holds only while the number it is a convention
 /// about stays in view.
 fn tempo_reading(tempo: battuta::Tempo, micros: bool) -> String {
-    match micros {
-        false => bpm(tempo.bpm),
-        true => format!("{} ({} us)", bpm(tempo.bpm), tempo.micros_per_quarter),
+    let Some(beats) = tempo.beats_per_minute() else {
+        return format!("undeterminable ({} us)", tempo.micros_per_quarter);
+    };
+    if micros {
+        format!("{} ({} us)", bpm(beats), tempo.micros_per_quarter)
+    } else {
+        bpm(beats)
     }
 }
 
 /// Whether two tempos of one difference are different tempos that print as the
 /// same number of beats.
 fn beats_alone_collide(difference: &TempoDifference) -> bool {
-    let mut readings = Vec::new();
-    for side in [&difference.before, &difference.after] {
-        for tempo in [side.at_start, side.at_end, side.fastest, side.slowest]
-            .into_iter()
-            .flatten()
-        {
-            readings.push((bpm(tempo.bpm), tempo.micros_per_quarter));
-        }
-    }
+    let tempos = [&difference.before, &difference.after]
+        .into_iter()
+        .flat_map(|side| [side.at_start, side.at_end, side.fastest, side.slowest])
+        .flatten();
+    tempo_labels_collide(tempos)
+}
+
+fn tempo_labels_collide(tempos: impl IntoIterator<Item = battuta::Tempo>) -> bool {
+    let readings: Vec<_> = tempos
+        .into_iter()
+        .filter_map(|tempo| Some((bpm(tempo.beats_per_minute()?), tempo.micros_per_quarter)))
+        .collect();
     readings.iter().any(|(beats, micros)| {
         readings
             .iter()

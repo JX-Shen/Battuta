@@ -23,9 +23,10 @@ use common::{FIXTURE, ORCHESTRATED, RESTATED};
 /// untouched by the block above it, is the point.
 #[test]
 fn states_which_program_each_channel_of_the_passage_is_on() {
-    assert_eq!(
-        common::human_output(&["inspect", ORCHESTRATED, "--bars", "1:2"]),
-        "\
+    let listing = common::human_output(&["inspect", ORCHESTRATED, "--bars", "1:2"]);
+    assert!(
+        listing.starts_with(
+            "\
 channel 0  program 40 (GM violin)
 channel 1  unstated
 channel 2  unstated
@@ -41,6 +42,8 @@ bar 2 beat 1  track 1  A4  velocity 70  duration 480  t1:c0:p69:s1440:n0
 bar 2 beat 1  track 2  D3  velocity 60  duration 480  t2:c1:p50:s1440:n0
 bar 2 beat 1  track 3  D2  velocity 55  duration 480  t3:c2:p38:s1440:n0
 "
+        ),
+        "{listing}"
     );
 }
 

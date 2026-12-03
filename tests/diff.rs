@@ -1312,3 +1312,23 @@ fn tempo_extremes_use_only_the_values_in_force() {
         assert_eq!(side["fastest_at"], fastest_at);
     }
 }
+
+#[test]
+fn an_undeterminable_bpm_is_not_a_tempo_extreme() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let before = stating(dir.path(), "before", &[]);
+    let after = stating(
+        dir.path(),
+        "after",
+        &[common::tempo(480, 0), common::tempo(960, 750_000)],
+    );
+    let diff = diff_json(&before, &after, None);
+    let side = &list(&diff, "tempos")[0]["after"];
+    assert_eq!(
+        side["at_start"],
+        serde_json::json!({"micros_per_quarter": 0, "bpm": null})
+    );
+    assert_eq!(side["fastest"]["micros_per_quarter"], 750_000);
+    assert_eq!(side["slowest"]["micros_per_quarter"], 750_000);
+    assert_eq!(side["fastest_at"], 960);
+}

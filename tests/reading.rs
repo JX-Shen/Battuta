@@ -418,3 +418,152 @@ fn state_differences_stop_at_conflicts_and_resume_without_false_extremes() {
         }
     }
 }
+
+#[test]
+fn a_tempo_compared_with_candidates_keeps_each_determinate_interval() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let before = take(
+        dir.path(),
+        "conflict.mid",
+        "tempo",
+        &[(0, 500_000), (1536, 500_000), (3072, 500_000)],
+        &[(1536, 750_000)],
+    );
+    for (values, expected, text) in [
+        (
+            vec![(1536, 1_000_000)],
+            vec![(1536, 3072, 1_000_000, true)],
+            "80 or 120 -> 60",
+        ),
+        (
+            vec![(1536, 300_000)],
+            vec![(1536, 3072, 300_000, true)],
+            "80 or 120 -> 200",
+        ),
+        (
+            vec![(1536, 500_000)],
+            vec![(1536, 3072, 500_000, false)],
+            "may be unchanged",
+        ),
+        (
+            vec![(1536, 1_000_000), (2304, 300_000)],
+            vec![(1536, 2304, 1_000_000, true), (2304, 3072, 300_000, true)],
+            "80 or 120 -> 200",
+        ),
+    ] {
+        let mut changes = vec![(0, 500_000)];
+        changes.extend(values);
+        changes.push((3072, 500_000));
+        let after = take(dir.path(), "determinate.mid", "tempo", &changes, &[]);
+        for (a, b, uncertain, settled) in [
+            (&before, &after, "before", "after"),
+            (&after, &before, "after", "before"),
+        ] {
+            let diff = output(&[
+                "diff",
+                a.to_str().unwrap(),
+                b.to_str().unwrap(),
+                "--tolerance",
+                "0",
+                "--json",
+            ]);
+            let legacy = diff["unranked_tempos"]
+                .as_array()
+                .expect("legacy unranked list");
+            assert_eq!(legacy.len(), 1);
+            assert_eq!(legacy[0]["from"], 1536);
+            assert_eq!(legacy[0]["until"], 3072);
+            assert_eq!(legacy[0][settled], json!([]));
+            let intervals = diff["tempo_candidate_differences"]
+                .as_array()
+                .expect("candidate differences");
+            assert_eq!(intervals.len(), expected.len());
+            for (interval, &(from, until, micros, definite)) in intervals.iter().zip(&expected) {
+                assert_eq!(interval["from"], from);
+                assert_eq!(interval["until"], until);
+                assert_eq!(interval["definite"], definite);
+                assert_eq!(interval[uncertain]["kind"], "indeterminate");
+                assert_eq!(interval[uncertain]["candidates"], legacy[0][uncertain]);
+                assert_eq!(interval[settled]["kind"], "determinate");
+                assert_eq!(interval[settled]["value"]["micros_per_quarter"], micros);
+            }
+        }
+        let human = common::human_output(&[
+            "diff",
+            before.to_str().unwrap(),
+            after.to_str().unwrap(),
+            "--tolerance",
+            "0",
+        ]);
+        assert!(human.contains(text), "{human}");
+        assert_eq!(
+            human.contains("no determinate differences"),
+            !expected[0].3,
+            "{human}"
+        );
+    }
+}
+
+#[test]
+fn inspect_lists_each_written_tempo_address_inside_the_passage() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = take(
+        dir.path(),
+        "tempo.mid",
+        "tempo",
+        &[
+            (0, 500_000),
+            (960, 625_000),
+            (960, 750_000),
+            (1920, 300_000),
+        ],
+        &[(960, 750_000)],
+    );
+    let path = path.to_str().expect("a path");
+    let passage = output(&["inspect", path, "--bars", "2:2", "--json"]);
+    let stated = passage["stated_tempos"]
+        .as_array()
+        .expect("stated tempo rows");
+    let addresses: Vec<_> = stated
+        .iter()
+        .map(|row| {
+            (
+                row["track"].as_u64(),
+                row["tick"].as_u64(),
+                row["tempo"]["micros_per_quarter"].as_u64(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        addresses,
+        [
+            (Some(1), Some(960), Some(625_000)),
+            (Some(1), Some(960), Some(750_000)),
+            (Some(2), Some(960), Some(750_000)),
+        ]
+    );
+    assert_eq!(passage["unranked_tempos"], json!([]));
+
+    let human = common::human_output(&["inspect", path, "--bars", "2:2"]);
+    assert!(
+        human.contains("tick 960  track 1  tempo  96 bpm (625000 us per quarter)"),
+        "{human}"
+    );
+    assert!(
+        human.contains("tick 960  track 2  tempo  80 bpm (750000 us per quarter)"),
+        "{human}"
+    );
+
+    let whole = output(&["inspect", path, "--json"]);
+    assert_eq!(
+        whole["stated_tempos"]
+            .as_array()
+            .expect("all statements")
+            .len(),
+        5
+    );
+    let info = output(&["info", path, "--at", "960", "--json"]);
+    assert_eq!(info["tempo_at"]["value"]["micros_per_quarter"], 750_000);
+    assert_eq!(info["tempo_at"]["stated_from"], 960);
+    assert!(info["tempo_at"].get("track").is_none());
+}
