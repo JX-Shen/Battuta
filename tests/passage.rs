@@ -1213,3 +1213,32 @@ fn a_source_pedal_release_collision_keeps_the_possible_held_tail() {
     let smf = midly::Smf::parse(&bytes).unwrap();
     assert_eq!(events_at_ticks(&smf.tracks[1]).last().unwrap().0, 960);
 }
+
+#[test]
+fn an_unranked_pedal_lift_does_not_reorder_the_notes_own_track() {
+    let dir = tempfile::tempdir().unwrap();
+    let notes = vec![
+        common::strike(1680, 60),
+        common::release(2100, 60),
+        common::control_change(2100, 64, 127),
+        common::tempo(2200, 1_000_000),
+        (2600, TrackEventKind::Meta(MetaMessage::Marker(b"Take end"))),
+    ];
+    let lift = vec![common::control_change(2100, 64, 0)];
+    // The pedal starts up, and the only pedal-down follows the release by
+    // Rank. The other track can lift it anywhere without catching the note.
+    for tracks in [vec![notes.clone(), lift.clone()], vec![lift, notes]] {
+        let path = passage_case(&dir.path().join("ranked-release.mid"), &tracks);
+        let bytes = play_passage(&path, "2:2", dir.path());
+        let smf = midly::Smf::parse(&bytes).unwrap();
+        let events: Vec<_> = smf
+            .tracks
+            .iter()
+            .flat_map(|track| events_at_ticks(track))
+            .collect();
+        assert_eq!(events.iter().map(|&(tick, _)| tick).max(), Some(1140));
+        assert!(!events
+            .iter()
+            .any(|(_, kind)| matches!(kind, TrackEventKind::Meta(MetaMessage::Tempo(_)))));
+    }
+}

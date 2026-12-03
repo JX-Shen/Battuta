@@ -3,7 +3,7 @@ use crate::bars::TickSpan;
 use crate::note::Note;
 use crate::rank::{pedal_action, PedalAction};
 use midly::{MidiMessage, TrackEvent, TrackEventKind};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Action {
@@ -148,7 +148,8 @@ fn note_end(note: &Note, release: u32, timeline: &[Event]) -> Option<u32> {
             batch.push(other);
         }
         states = at_tick(states, &batch);
-        if states.iter().all(|state| state.voice == Voice::Stopped) {
+        states.retain(|state| state.voice != Voice::Stopped);
+        if states.is_empty() {
             return Some(tick);
         }
         batch.clear();
@@ -241,67 +242,80 @@ fn at_tick(states: HashSet<State>, events: &[Event]) -> HashSet<State> {
         return states.into_iter().map(written).collect();
     }
 
-    // At an unranked source Tick, retain all possible holds until a later
-    // event resolves them. The search is over the finite pedal and voice
-    // states, never over the interleavings of the tracks.
     let distinct: HashSet<_> = events.iter().map(|event| event.action).collect();
     if distinct.len() == 1 {
         return states.into_iter().map(written).collect();
     }
-    let damper = final_values(events, |action| match action {
-        Action::Pedal(PedalAction::Damper(down)) => Some(down),
-        Action::Pedal(PedalAction::Reset) => Some(false),
-        _ => None,
-    });
-    let sostenuto = final_values(events, |action| match action {
-        Action::Pedal(PedalAction::Sostenuto(down)) => Some(down),
-        Action::Pedal(PedalAction::Reset) => Some(false),
-        _ => None,
-    });
-    let strike = events.iter().find(|event| event.action == Action::Strike);
 
+    // The closure only proves when cross-track pairs commute. It cannot
+    // supply outcomes because it can also reorder events within a track.
+    let mut unranked = Vec::new();
     let mut next = HashSet::new();
-    for initial in states {
-        let reachable = reachable_states(initial, &distinct);
-        if !has_unranked_pair(events, &reachable) {
-            next.insert(written(initial));
-            continue;
+    for state in states {
+        if has_unranked_pair(events, &reachable_states(state, &distinct)) {
+            unranked.push(state);
+        } else {
+            next.insert(written(state));
         }
-        let must_follow_strike = |event: &Event| {
-            strike.is_none_or(|strike| event.track == strike.track && event.index > strike.index)
-        };
-        let must_cut = events.iter().any(|event| {
-            event.action == Action::Pedal(PedalAction::Cut) && must_follow_strike(event)
-        });
-        let must_release = events.iter().any(|event| {
-            matches!(
-                event.action,
-                Action::Release | Action::Pedal(PedalAction::ReleaseKeys)
-            ) && must_follow_strike(event)
-        });
-        next.extend(reachable.into_iter().filter(|state| {
-            accepts_value(damper, initial.damper, state.damper)
-                && accepts_value(sostenuto, initial.sostenuto, state.sostenuto)
-                && (strike.is_none() || state.voice != Voice::NotStruck)
-                && (!must_cut || matches!(state.voice, Voice::NotStruck | Voice::Stopped))
-                && (!must_release || !matches!(state.voice, Voice::Held { .. }))
-        }));
+    }
+    if !unranked.is_empty() {
+        interleave_tracks(unranked, events, &mut next);
     }
     next
 }
 
-fn final_values(events: &[Event], setting: impl Fn(Action) -> Option<bool>) -> u8 {
-    events
-        .chunk_by(|a, b| a.track == b.track)
-        .filter_map(|track| track.iter().rev().find_map(|event| setting(event.action)))
-        .fold(0, |values, value| values | (1 << u8::from(value)))
-}
+fn interleave_tracks(initial: Vec<State>, events: &[Event], outcomes: &mut HashSet<State>) {
+    // Intern equal suffixes so tracks with the same remaining actions are
+    // interchangeable. Suffix zero is empty and is omitted from the frontier.
+    let mut suffixes = Vec::new();
+    let mut ids = HashMap::new();
+    let mut tracks = Vec::new();
+    for track in events.chunk_by(|a, b| a.track == b.track) {
+        let mut rest = 0;
+        for event in track.iter().rev() {
+            let suffix = (event.action, rest);
+            rest = *ids.entry(suffix).or_insert_with(|| {
+                suffixes.push(suffix);
+                suffixes.len()
+            });
+        }
+        tracks.push(rest);
+    }
+    tracks.sort_unstable();
 
-fn accepts_value(values: u8, initial: bool, final_value: bool) -> bool {
-    if values == 0 {
-        final_value == initial
-    } else {
-        values & (1 << u8::from(final_value)) != 0
+    // Advance only the next event of a track (#124, ADR-0008). Merge paths
+    // that reach the same voice/pedal state with the same remaining events.
+    let mut frontier: HashSet<_> = initial
+        .into_iter()
+        .map(|state| (state, tracks.clone()))
+        .collect();
+    while !frontier.is_empty() {
+        let mut next = HashSet::new();
+        for (state, tracks) in frontier {
+            for (index, &id) in tracks.iter().enumerate() {
+                if index > 0 && tracks[index - 1] == id {
+                    continue;
+                }
+                let (action, rest) = suffixes[id - 1];
+                let state = state.receive(action);
+                if state.voice == Voice::Stopped {
+                    continue;
+                }
+
+                let mut remaining = tracks.clone();
+                remaining.remove(index);
+                if rest != 0 {
+                    let index = remaining.partition_point(|&id| id < rest);
+                    remaining.insert(index, rest);
+                }
+                if remaining.is_empty() {
+                    outcomes.insert(state);
+                } else {
+                    next.insert((state, remaining));
+                }
+            }
+        }
+        frontier = next;
     }
 }
 
