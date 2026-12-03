@@ -786,22 +786,27 @@ fn a_hangup_takes_the_temporary_take_with_it() {
 /// own print rather than sent from outside — #74.
 #[test]
 fn a_broken_pipe_takes_the_temporary_take_with_it() {
+    use std::os::unix::process::CommandExt;
+
     let dir = tempfile::tempdir().expect("temp dir");
     let fake = common::lingering_fake_fluidsynth(dir.path());
     let temporary = dir.path().join("passages");
     std::fs::create_dir(&temporary).unwrap();
     let soundfont = common::fake_soundfont(&dir.path().join("chosen.sf2"));
 
-    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("mid"))
+    let mut command = std::process::Command::new(assert_cmd::cargo::cargo_bin("mid"));
+    command
         .args(["play", FIXTURE, "--bars", "5:8", "--rig"])
         .arg(&soundfont)
         .env("PATH", &fake.dir)
         .env_remove(battuta::rig::SOUNDFONT_ENV)
         .stdout(std::process::Stdio::null())
         .env("TMPDIR", &temporary)
-        .stderr(a_pipe_nobody_reads())
-        .spawn()
-        .expect("mid runs");
+        .stderr(std::process::Stdio::null());
+    // SAFETY: the callback calls only async-signal-safe descriptor operations
+    // and reads errno on failure. Command opens stderr before the callback.
+    unsafe { command.pre_exec(connect_stderr_to_unread_pipe) };
+    let mut child = command.spawn().expect("mid runs");
 
     // The handler can reap FluidSynth before it has time to record its
     // arguments. Inspect the directory where the passage would be left.
@@ -818,17 +823,24 @@ fn a_broken_pipe_takes_the_temporary_take_with_it() {
     );
 }
 
-/// The writing end of a pipe whose reading end is already closed, so that the
-/// first write to it raises `SIGPIPE` whenever it comes.
-fn a_pipe_nobody_reads() -> std::process::Stdio {
-    use std::os::fd::FromRawFd;
+/// Create stderr's pipe after the fork, so a child started by a parallel test
+/// cannot inherit its read end before it closes (#130).
+fn connect_stderr_to_unread_pipe() -> std::io::Result<()> {
     let mut ends = [0; 2];
-    // SAFETY: `pipe` fills both descriptors; the reading one is closed at once
-    // and the writing one is owned from here on and handed to the child.
+    // SAFETY: the pipe ends belong to this child. dup2 keeps the writing end
+    // open as stderr while closing the original descriptor leaves one writer.
     unsafe {
-        assert_eq!(libc::pipe(ends.as_mut_ptr()), 0, "a pipe");
-        libc::close(ends[0]);
-        std::process::Stdio::from(std::os::fd::OwnedFd::from_raw_fd(ends[1]))
+        if libc::pipe(ends.as_mut_ptr()) == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let result = if libc::close(ends[0]) == -1 || libc::dup2(ends[1], libc::STDERR_FILENO) == -1
+        {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(())
+        };
+        libc::close(ends[1]);
+        result
     }
 }
 
