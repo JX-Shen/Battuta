@@ -74,6 +74,7 @@ pub enum State {
     Controller,
     Bend,
     Tempo,
+    Release,
 }
 
 /// What a channel-state event is left unordered against.
@@ -253,6 +254,9 @@ impl Take {
                             (State::Controller, Some(controller.as_int()))
                         }
                         MidiMessage::ProgramChange { .. } => (State::Program, None),
+                        MidiMessage::NoteOff { .. } | MidiMessage::NoteOn { .. } => {
+                            (State::Release, None)
+                        }
                         _ => unreachable!(
                             "the addressed member of a causal pair states channel state"
                         ),

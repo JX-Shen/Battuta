@@ -1914,3 +1914,129 @@ fn placing_a_program_between_strike_edits_can_require_two_edit_sets() {
         .success();
     assert_eq!(event_stream(&after), event_stream(&target));
 }
+
+#[test]
+fn channel_mode_cuts_keep_their_message_identity() {
+    use common::{build_state_tracks, control_change, release, strike};
+
+    let dir = tempfile::tempdir().unwrap();
+    for number in 124..=127 {
+        let note = strike(120, 60);
+        let off = release(480, 60);
+        let mode = control_change(120, number, u8::from(number == 126));
+        let before = build_state_tracks(&dir.path().join("before.mid"), &[vec![note, mode, off]]);
+        let after = build_state_tracks(&dir.path().join("after.mid"), &[vec![mode, note, off]]);
+        let difference = diff_json(&before, &after);
+        let rank = &difference["rank_disagreements"][0];
+        assert_eq!(rank["tick"], 120);
+        assert_eq!(rank["channel"], 0);
+        assert_eq!(rank["pair"], "all_notes_off_and_strike");
+        assert_eq!(rank["relations"][0]["statement"]["controller"], number);
+        assert!(diff(&before, &after).contains(&format!("CC{number}")));
+    }
+}
+
+#[test]
+fn an_unheld_keys_release_and_strike_are_ranked_in_both_written_orders() {
+    use common::{build_state_tracks, release, strike};
+
+    let dir = tempfile::tempdir().unwrap();
+    for (held, pitch) in [(false, 60), (false, 61), (true, 60)] {
+        let mut prefix = Vec::new();
+        if held {
+            prefix.push(strike(0, 60));
+        }
+        let lift = release(480, pitch);
+        let onset = strike(480, 60);
+        let tail = release(960, 60);
+        let before = build_state_tracks(
+            &dir.path().join("before.mid"),
+            &[prefix.iter().copied().chain([lift, onset, tail]).collect()],
+        );
+        let after = build_state_tracks(
+            &dir.path().join("after.mid"),
+            &[prefix.iter().copied().chain([onset, lift, tail]).collect()],
+        );
+        let difference = diff_json(&before, &after);
+        let ranks = difference["rank_disagreements"].as_array().unwrap();
+        if !held && pitch == 60 {
+            assert_eq!(ranks[0]["pair"], "release_and_strike");
+            assert_eq!(ranks[0]["relations"][0]["statement"]["key"], 60);
+            assert!(diff(&before, &after).contains("release of pitch 60"));
+            let edits = dir.path().join("derived.json");
+            let derived = common::mid()
+                .arg("derive")
+                .args([&before, &after])
+                .arg("-o")
+                .arg(&edits)
+                .arg("--json")
+                .output()
+                .unwrap();
+            if derived.status.success() {
+                let out = dir.path().join("derived.mid");
+                common::mid()
+                    .arg("apply")
+                    .args([&before, &edits])
+                    .arg("-o")
+                    .arg(&out)
+                    .assert()
+                    .success();
+                assert_eq!(common::event_stream(&out), common::event_stream(&after));
+            } else {
+                let refusal: serde_json::Value = serde_json::from_slice(&derived.stdout).unwrap();
+                assert!(
+                    refusal["refusal"].as_array().unwrap().iter().any(|item| {
+                        item["kind"] == "event_order" && item["track"] == 0 && item["tick"] == 480
+                    }),
+                    "{refusal}"
+                );
+            }
+        } else {
+            assert!(ranks.is_empty(), "{ranks:?}");
+        }
+    }
+}
+
+#[test]
+fn a_new_cross_track_release_and_strike_meeting_is_refused() {
+    use common::{build_state_tracks, release, strike};
+
+    let dir = tempfile::tempdir().unwrap();
+    let off = vec![release(480, 60)];
+    let onset = vec![strike(720, 60), release(960, 60)];
+    for (tracks, moved_track) in [([off.clone(), onset.clone()], 1), ([onset, off], 0)] {
+        let before = build_state_tracks(&dir.path().join("before.mid"), &tracks);
+        let edit = format!(
+            r#"{{"kind":"move_note","id":"t{moved_track}:c0:p60:s720:n0","delta_ticks":-240}}"#
+        );
+        let edits = common::edit_set(dir.path(), "cross-track-release-edit", &edit);
+        let output = dir.path().join("never.mid");
+        common::mid()
+            .arg("apply")
+            .args([&before, &edits])
+            .arg("-o")
+            .arg(&output)
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains(
+                "release and strike of the same key",
+            ))
+            .stderr(predicates::str::contains("tick 480"));
+        assert!(!output.exists());
+    }
+    let carried = build_state_tracks(
+        &dir.path().join("carried.mid"),
+        &[
+            vec![release(480, 60)],
+            vec![strike(480, 60), release(960, 60)],
+        ],
+    );
+    let copied = common::apply_state_case(&carried, "", &[], true);
+    assert_eq!(
+        common::event_stream(&carried),
+        common::event_stream(&copied)
+    );
+    let listing: serde_json::Value = serde_json::from_str(&common::inspect_json(&carried)).unwrap();
+    assert_eq!(listing["unranked"][0]["state"], "release");
+    assert_eq!(listing["unranked"][0]["tick"], 480);
+}

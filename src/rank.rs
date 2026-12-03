@@ -67,6 +67,8 @@ pub enum RankedPairKind {
     ControllerResetOrder,
     /// Controller statements whose order changes the resulting state. #98.
     ControllerOrder,
+    /// An unheld key’s release and strike at the same Tick. #111.
+    ReleaseAndStrike,
 }
 
 impl RankedPairKind {
@@ -111,6 +113,7 @@ impl RankedPairKind {
             RankedPairKind::ControllerResetAndPressure => "controller reset and pressure",
             RankedPairKind::ControllerResetOrder => "controller reset and statement",
             RankedPairKind::ControllerOrder => "controller order",
+            RankedPairKind::ReleaseAndStrike => "release and strike of the same key",
         }
     }
 
@@ -133,6 +136,7 @@ impl RankedPairKind {
             | RankedPairKind::ControllerResetAndPressure
             | RankedPairKind::ControllerResetOrder => "controller reset",
             RankedPairKind::ControllerOrder => "controller statement",
+            RankedPairKind::ReleaseAndStrike => "release",
         }
     }
 
@@ -143,7 +147,8 @@ impl RankedPairKind {
             Self::ProgramBeforeStrike
             | Self::AllSoundOffAndStrike
             | Self::AllNotesOffAndStrike
-            | Self::SostenutoAndStrike => "strikes",
+            | Self::SostenutoAndStrike
+            | Self::ReleaseAndStrike => "strikes",
             Self::DamperAfterRelease | Self::SostenutoAndRelease => "releases",
             Self::BankSelectBeforeProgram => "program changes",
             Self::ParameterSelectBeforeData | Self::ControllerResetAndData => "data messages",
@@ -207,6 +212,8 @@ pub enum RankedStatementKind {
     Bend,
     ChannelPressure,
     PolyphonicPressure,
+    Release,
+    Strike,
 }
 
 /// What a statement corresponds across the two Takes by: its track's number,
@@ -326,7 +333,7 @@ impl Part {
             DAMPER => Self::Damper,
             SOSTENUTO => Self::Sostenuto,
             ALL_SOUND_OFF => Self::AllSoundOff,
-            ALL_NOTES_OFF => Self::AllNotesOff,
+            ALL_NOTES_OFF..=127 => Self::AllNotesOff, // #111
             crate::controller::RESET_ALL_CONTROLLERS => Self::ResetControllers,
             _ if resets_controller(number) => Self::Controller(number),
             _ => return None,
@@ -746,6 +753,7 @@ type Participants<T> = BTreeMap<(u8, Part), Vec<(MidiMessage, T)>>;
 fn pairs<T>(
     groups: &Participants<T>,
     eligible: impl Fn(&T, &T) -> bool,
+    rank_at: impl Fn(u8, MidiMessage, MidiMessage, &T, &T) -> Option<RankedPairKind>,
     mut found: impl FnMut(u8, RankedPairKind, &T, &T),
 ) {
     use std::ops::Bound::{Excluded, Included};
@@ -755,7 +763,7 @@ fn pairs<T>(
             Excluded((channel, part)),
             Included((channel, Part::Release)),
         )) {
-            if !part.could_order(other) {
+            if !part.could_order(other) && (part, other) != (Part::Strike, Part::Release) {
                 continue;
             }
             for &(first_message, ref a) in first {
@@ -763,7 +771,10 @@ fn pairs<T>(
                     if !eligible(a, b) {
                         continue;
                     }
-                    if let Some(pair) = part.pair(first_message, other, second_message) {
+                    if let Some(pair) = part
+                        .pair(first_message, other, second_message)
+                        .or_else(|| rank_at(channel, first_message, second_message, a, b))
+                    {
                         found(channel, pair, a, b);
                     }
                 }
@@ -774,13 +785,208 @@ fn pairs<T>(
 
 /// Causal pairs the Take writes across tracks. The first participant is the
 /// addressed statement, whichever of the two an Edit wrote.
+#[derive(Default)]
+pub(crate) struct KeyHistory {
+    notes: BTreeMap<(u8, u8), BTreeMap<u32, Vec<KeyWrite>>>,
+    cuts: BTreeMap<u8, BTreeMap<u32, Vec<KeyWrite>>>,
+    sequential: bool,
+}
+
+#[derive(Clone, Copy)]
+struct KeyWrite {
+    track: usize,
+    order: usize,
+    held: bool,
+}
+
+impl KeyHistory {
+    pub(crate) fn read(smf: &midly::Smf<'_>) -> Self {
+        let mut keys = Self {
+            sequential: smf.header.format == midly::Format::Sequential,
+            ..Self::default()
+        };
+        for (track, events) in smf.tracks.iter().enumerate() {
+            let mut tick = 0;
+            for (order, event) in events.iter().enumerate() {
+                tick += event.delta.as_int();
+                keys.record(track, tick, order, event.kind);
+            }
+        }
+        keys
+    }
+
+    fn record(&mut self, track: usize, tick: u32, order: usize, kind: TrackEventKind<'_>) {
+        let TrackEventKind::Midi { channel, message } = kind else {
+            return;
+        };
+        let channel = channel.as_int();
+        let (history, held) = match message {
+            MidiMessage::NoteOn { key, vel } => (
+                self.notes.entry((channel, key.as_int())).or_default(),
+                vel.as_int() != 0,
+            ),
+            MidiMessage::NoteOff { key, .. } => (
+                self.notes.entry((channel, key.as_int())).or_default(),
+                false,
+            ),
+            MidiMessage::Controller { controller, .. }
+                if Part::controller(controller.as_int()) == Some(Part::AllNotesOff) =>
+            {
+                (self.cuts.entry(channel).or_default(), false)
+            }
+            _ => return,
+        };
+        history
+            .entry(tick)
+            .or_default()
+            .push(KeyWrite { track, order, held });
+    }
+
+    /// Whether the history states that the key is up before the pair (#111).
+    fn unheld(
+        &self,
+        tick: u32,
+        channel: u8,
+        key: u8,
+        first: (usize, usize),
+        second: (usize, usize),
+    ) -> bool {
+        let histories = [self.notes.get(&(channel, key)), self.cuts.get(&channel)];
+        let mut prefix = BTreeMap::<usize, KeyWrite>::new();
+        for write in histories
+            .into_iter()
+            .flatten()
+            .filter_map(|events| events.get(&tick))
+            .flatten()
+        {
+            if self.sequential && first.0 != write.track {
+                continue;
+            }
+            let limit = [first, second]
+                .into_iter()
+                .filter(|(track, _)| *track == write.track)
+                .map(|(_, order)| order)
+                .min();
+            match limit {
+                Some(limit) if write.order < limit => {
+                    let latest = prefix.entry(write.track).or_insert(*write);
+                    if latest.order < write.order {
+                        *latest = *write;
+                    }
+                }
+                None if write.held => return false,
+                _ => {}
+            }
+        }
+        if !prefix.is_empty() {
+            return prefix.values().all(|write| !write.held);
+        }
+
+        let previous = histories
+            .into_iter()
+            .flatten()
+            .filter_map(|events| {
+                events.range(..tick).rev().find(|(_, writes)| {
+                    !self.sequential || writes.iter().any(|write| write.track == first.0)
+                })
+            })
+            .map(|(&tick, _)| tick)
+            .max();
+        let Some(previous) = previous else {
+            return true;
+        };
+        for write in histories
+            .into_iter()
+            .flatten()
+            .filter_map(|events| events.get(&previous))
+            .flatten()
+        {
+            if self.sequential && first.0 != write.track {
+                continue;
+            }
+            let latest = prefix.entry(write.track).or_insert(*write);
+            if latest.order < write.order {
+                *latest = *write;
+            }
+        }
+        prefix.values().all(|write| !write.held)
+    }
+
+    pub(crate) fn rank_pair_at(
+        &self,
+        tick: u32,
+        (track, order, first): (usize, usize, TrackEventKind<'_>),
+        (other_track, other_order, second): (usize, usize, TrackEventKind<'_>),
+    ) -> Option<RankedPairKind> {
+        let (
+            TrackEventKind::Midi { channel, message },
+            TrackEventKind::Midi {
+                channel: other,
+                message: second,
+            },
+        ) = (first, second)
+        else {
+            return None;
+        };
+        ranked_pair((channel.as_int(), &message), (other.as_int(), &second)).or_else(|| {
+            (channel == other)
+                .then(|| {
+                    self.rank_at(
+                        tick,
+                        channel.as_int(),
+                        (track, order, message),
+                        (other_track, other_order, second),
+                    )
+                })
+                .flatten()
+        })
+    }
+
+    pub(crate) fn rank_at(
+        &self,
+        tick: u32,
+        channel: u8,
+        first: (usize, usize, MidiMessage),
+        second: (usize, usize, MidiMessage),
+    ) -> Option<RankedPairKind> {
+        if self.sequential && first.0 != second.0 {
+            return None;
+        }
+        let (strike, release) = if is_strike(&first.2) {
+            (first.2, second.2)
+        } else {
+            (second.2, first.2)
+        };
+        let (
+            MidiMessage::NoteOn { key, vel },
+            MidiMessage::NoteOff { key: lifted, .. } | MidiMessage::NoteOn { key: lifted, .. },
+        ) = (strike, release)
+        else {
+            return None;
+        };
+        (vel.as_int() != 0
+            && !is_strike(&release)
+            && key == lifted
+            && self.unheld(
+                tick,
+                channel,
+                key.as_int(),
+                (first.0, first.1),
+                (second.0, second.1),
+            ))
+        .then_some(RankedPairKind::ReleaseAndStrike)
+    }
+}
+
 pub(crate) fn cross_track_pairs<'a, T: Copy>(
     events: impl Iterator<Item = (usize, u32, TrackEventKind<'a>, T)>,
     relevant: impl Fn(T, T) -> bool,
     mut report: impl FnMut(u32, u8, RankedPairKind, (usize, MidiMessage, T), (usize, MidiMessage, T)),
 ) {
     let mut sites = BTreeMap::new();
-    for (track, tick, kind, fact) in events {
+    let mut keys = KeyHistory::default();
+    for (order, (track, tick, kind, fact)) in events.enumerate() {
+        keys.record(track, tick, order, kind);
         let TrackEventKind::Midi { channel, message } = kind else {
             continue;
         };
@@ -790,14 +996,35 @@ pub(crate) fn cross_track_pairs<'a, T: Copy>(
                 .or_insert_with(BTreeMap::new)
                 .entry((channel.as_int(), part))
                 .or_insert_with(Vec::new)
-                .push((message, (track, message, fact)));
+                .push((message, (track, message, fact, order)));
         }
     }
     for (tick, groups) in sites {
         pairs(
             &groups,
             |first, second| first.0 != second.0 && relevant(first.2, second.2),
-            |channel, pair, &first, &second| report(tick, channel, pair, first, second),
+            |channel, a, b, first, second| {
+                keys.rank_at(
+                    tick,
+                    channel,
+                    (first.0, first.3, a),
+                    (second.0, second.3, b),
+                )
+            },
+            |channel, pair, &first, &second| {
+                let (first, second) = if pair == RankedPairKind::ReleaseAndStrike {
+                    (second, first)
+                } else {
+                    (first, second)
+                };
+                report(
+                    tick,
+                    channel,
+                    pair,
+                    (first.0, first.1, first.2),
+                    (second.0, second.1, second.2),
+                )
+            },
         );
     }
 }
@@ -886,6 +1113,7 @@ pub(crate) fn departures(
     pairs(
         &groups,
         |_, _| true,
+        |_, _, _, _, _| None,
         |_, pair, &(at, event), &(other_at, other)| {
             if (at < other_at) != pair.placement_order().unwrap_or(true) {
                 departures.insert((pair, event, other));
@@ -893,6 +1121,33 @@ pub(crate) fn departures(
         },
     );
     (ranked, departures)
+}
+
+/// Where replay flips a release/strike pair common to both event streams.
+pub(crate) fn release_order_changes(
+    before: &midly::Smf<'_>,
+    after: &midly::Smf<'_>,
+) -> BTreeSet<(usize, u32)> {
+    let mine = claims(before, &[], true);
+    let theirs = claims(after, &[], true);
+    let mut changes = BTreeSet::new();
+    for (site, claim) in mine {
+        let Some(other) = theirs.get(&site) else {
+            continue;
+        };
+        for (pair, direction) in claim.relations {
+            if let (Participant::Statement(release), Participant::Statement(_)) = pair {
+                if other
+                    .relations
+                    .get(&pair)
+                    .is_some_and(|new| *new != direction)
+                {
+                    changes.insert((release.track, site.0));
+                }
+            }
+        }
+    }
+    changes
 }
 
 /// Every ordering claim one Take makes, keyed by the site it makes it at.
@@ -911,8 +1166,8 @@ enum Participant {
     Note(Option<usize>),
 }
 
-fn claims(take: &Take, notes: &[Note]) -> Result<Claims> {
-    let smf = take.smf()?;
+fn claims(smf: &midly::Smf<'_>, notes: &[Note], releases_only: bool) -> Claims {
+    let keys = KeyHistory::read(smf);
     let note_events: BTreeMap<_, _> = notes
         .iter()
         .enumerate()
@@ -935,10 +1190,39 @@ fn claims(take: &Take, notes: &[Note]) -> Result<Claims> {
             let Some(part) = Part::of(&message) else {
                 continue;
             };
+            if releases_only && !matches!(part, Part::Strike | Part::Release) {
+                continue;
+            }
             let channel = channel.as_int();
             let participant = match message {
                 MidiMessage::NoteOn { .. } | MidiMessage::NoteOff { .. } => {
-                    Participant::Note(note_events.get(&(track, at)).copied())
+                    let (kind, key, value) = match message {
+                        MidiMessage::NoteOn { key, vel } if vel.as_int() != 0 => {
+                            (RankedStatementKind::Strike, key, i16::from(vel.as_int()))
+                        }
+                        MidiMessage::NoteOff { key, vel } | MidiMessage::NoteOn { key, vel } => {
+                            (RankedStatementKind::Release, key, i16::from(vel.as_int()))
+                        }
+                        _ => unreachable!("a strike or release has a key"),
+                    };
+                    let kind = Some(kind);
+                    let key = Some(key.as_int());
+                    let occurrence = occurrences
+                        .entry((tick, channel, track, None, kind, key, value))
+                        .or_insert(0);
+                    let statement = Statement {
+                        track,
+                        controller: None,
+                        kind,
+                        key,
+                        value,
+                        occurrence: *occurrence,
+                    };
+                    *occurrence += 1;
+                    (
+                        Participant::Note(note_events.get(&(track, at)).copied()),
+                        Some(statement),
+                    )
                 }
                 _ => {
                     let (controller, kind, key, value) = match message {
@@ -980,7 +1264,7 @@ fn claims(take: &Take, notes: &[Note]) -> Result<Claims> {
                         occurrence: *occurrence,
                     };
                     *occurrence += 1;
-                    Participant::Statement(statement)
+                    (Participant::Statement(statement), None)
                 }
             };
             sites
@@ -996,7 +1280,28 @@ fn claims(take: &Take, notes: &[Note]) -> Result<Claims> {
         pairs(
             &groups,
             |_, _| true,
-            |channel, pair, &(track, at, state), &(other_track, other_at, note)| {
+            |channel, a, b, first, second| {
+                keys.rank_at(
+                    tick,
+                    channel,
+                    (first.0, first.1, a),
+                    (second.0, second.1, b),
+                )
+            },
+            |channel,
+             pair,
+             &(track, at, (state, strike)),
+             &(other_track, other_at, (note, release))| {
+                let (at, state, other_at, note) = if pair == RankedPairKind::ReleaseAndStrike {
+                    (
+                        other_at,
+                        Participant::Statement(release.expect("a release")),
+                        at,
+                        Participant::Statement(strike.expect("a strike")),
+                    )
+                } else {
+                    (at, state, other_at, note)
+                };
                 let claim = claims
                     .entry((tick, channel, pair))
                     .or_insert_with(|| Claim {
@@ -1014,7 +1319,7 @@ fn claims(take: &Take, notes: &[Note]) -> Result<Claims> {
             },
         );
     }
-    Ok(claims)
+    claims
 }
 
 /// Where the two Takes place a ranked pair in different orders, and where
@@ -1029,8 +1334,8 @@ pub(crate) fn rank_differences(
     after_notes: &[Note],
     matched_to: &[Option<usize>],
 ) -> Result<(Vec<RankDisagreement>, Vec<UnrankedSite>)> {
-    let before_claims = claims(before, before_notes)?;
-    let after_claims = claims(after, after_notes)?;
+    let before_claims = claims(&before.smf()?, before_notes, false);
+    let after_claims = claims(&after.smf()?, after_notes, false);
     let matched = |participant| match participant {
         Participant::Note(Some(index)) => matched_to[index].map(|at| Participant::Note(Some(at))),
         Participant::Note(None) => None,
@@ -1096,7 +1401,10 @@ pub(crate) fn rank_differences(
                     Participant::Note(Some(note)),
                     Participant::Note(Some(after_note)),
                 ) => RankRelationChange::StatementNote {
-                    statement: describe(statement, false)?,
+                    statement: describe(
+                        statement,
+                        statement.controller.is_some_and(|cc| cc >= 124),
+                    )?,
                     before_note: before_notes[note].id.clone(),
                     after_note: after_notes[after_note].id.clone(),
                     before_state_first: before_first,

@@ -294,6 +294,7 @@ pub fn rank_difference(difference: &battuta::RankDisagreement) -> String {
                     RankedPairKind::AllNotesOffAndStrike => ("CC123", "strike"),
                     RankedPairKind::SostenutoAndStrike => ("CC66", "strike"),
                     RankedPairKind::SostenutoAndRelease => ("CC66", "release"),
+                    RankedPairKind::ReleaseAndStrike => ("release", "strike"),
                     _ => unreachable!("this pair has two statements"),
                 };
                 let direction = |state_first| {
@@ -307,6 +308,13 @@ pub fn rank_difference(difference: &battuta::RankDisagreement) -> String {
                     before_note.to_string()
                 } else {
                     format!("{before_note} -> {after_note}")
+                };
+                let mode;
+                let state = if let Some(number) = statement.controller {
+                    mode = format!("CC{number}");
+                    &mode
+                } else {
+                    state
                 };
                 let statement = rank_statement(statement, state);
                 text.push_str(&format!(
@@ -326,6 +334,8 @@ pub fn rank_difference(difference: &battuta::RankDisagreement) -> String {
                     let label = match (stated.controller, stated.kind, stated.key) {
                         (Some(number), _, _) => format!("CC{number}"),
                         (_, Some(RankedStatementKind::Bend), _) => "bend".to_string(),
+                        (_, Some(RankedStatementKind::Release), _) => "release".to_string(),
+                        (_, Some(RankedStatementKind::Strike), _) => "strike".to_string(),
                         (_, Some(RankedStatementKind::ChannelPressure), _) => {
                             "channel pressure".to_string()
                         }
@@ -374,8 +384,19 @@ fn rank_statement(statement: &battuta::rank::RankedStatement, label: &str) -> St
             names(&statement.after_track_names)
         )
     };
+    let key = if matches!(
+        statement.kind,
+        Some(
+            battuta::rank::RankedStatementKind::Release
+                | battuta::rank::RankedStatementKind::Strike
+        )
+    ) {
+        format!(" of pitch {}", statement.key.expect("release has a key"))
+    } else {
+        String::new()
+    };
     format!(
-        "{named} {label} {} occurrence {}",
+        "{named} {label}{key} {} occurrence {}",
         statement.value, statement.occurrence
     )
 }
@@ -1193,6 +1214,7 @@ pub fn unranked(readings: &Readings, row: &battuta::Unranked) -> String {
         (battuta::State::Program, _) => "the program change".to_string(),
         (battuta::State::Bend, _) => "the bend".to_string(),
         (battuta::State::Tempo, _) => "the tempo".to_string(),
+        (battuta::State::Release, _) => "the release".to_string(),
         _ => "the state change".to_string(),
     };
     let against_track = track(row.against_track, &row.against_track_names);
@@ -1481,9 +1503,8 @@ pub fn incomplete_take(fact: &battuta::take::Truncated) -> String {
 fn ranked_against(pair: battuta::RankedPairKind) -> &'static str {
     use battuta::RankedPairKind::*;
     match pair {
-        ProgramBeforeStrike | AllSoundOffAndStrike | AllNotesOffAndStrike | SostenutoAndStrike => {
-            "strikes of that channel"
-        }
+        ProgramBeforeStrike | AllSoundOffAndStrike | AllNotesOffAndStrike | SostenutoAndStrike
+        | ReleaseAndStrike => "strikes of that channel",
         DamperAfterRelease | SostenutoAndRelease => "releases of that channel",
         BankSelectBeforeProgram => "a program change",
         ParameterSelectBeforeData | ControllerResetAndData => "a parameter data message",
@@ -1508,6 +1529,10 @@ pub fn error_detail(error: &battuta::Error) -> String {
             let cut = match controller {
                 120 => "all sound off",
                 123 => "all notes off",
+                124 => "omni mode off",
+                125 => "omni mode on",
+                126 => "mono mode on",
+                127 => "poly mode on",
                 _ => "cut",
             };
             format!(

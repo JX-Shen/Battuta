@@ -149,6 +149,7 @@ fn keeps_the_orders_the_take_stated(landings: &[Landing]) -> Result<()> {
                 State::Controller => "controller",
                 State::Bend => "bend",
                 State::Tempo => "tempo",
+                State::Release => unreachable!("release is not continuing state"),
             };
             if let Some((other_kind, other_controller, other_value)) = other.state {
                 if kind == other_kind && controller == other_controller && value != other_value {

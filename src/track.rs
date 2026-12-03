@@ -219,6 +219,7 @@ impl Statement {
 /// Input provenance for deciding whether a cross-track causal pair is new.
 #[derive(Clone, Copy)]
 pub(crate) struct EventOrigin<'a> {
+    pub(crate) index: usize,
     pub(crate) tick: Option<u32>,
     pub(crate) kind: TrackEventKind<'a>,
     pub(crate) written: bool,
@@ -503,11 +504,19 @@ impl<'a> Rewrite<'a> {
     pub(crate) fn ranked_events(
         &self,
     ) -> impl Iterator<Item = (u32, TrackEventKind<'a>, EventOrigin<'a>)> + '_ {
-        self.slots.iter().filter(|slot| slot.alive).map(|slot| {
+        let mut slots: Vec<_> = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| slot.alive)
+            .collect();
+        slots.sort_unstable_by_key(|(_, slot)| (slot.tick, slot.rank));
+        slots.into_iter().map(|(index, slot)| {
             (
                 slot.tick,
                 slot.kind,
                 EventOrigin {
+                    index,
                     tick: slot.source_tick,
                     kind: slot.source_kind,
                     written: slot.written.is_some(),

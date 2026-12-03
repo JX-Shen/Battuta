@@ -943,6 +943,12 @@ fn event_differences(
             }
         }
     }
+    for (track, tick) in crate::rank::release_order_changes(before, after) {
+        let difference = UnreachableDifference::at(UnreachableKind::EventOrder, track, tick);
+        if !differences.contains(&difference) {
+            differences.push(difference);
+        }
+    }
     differences
 }
 

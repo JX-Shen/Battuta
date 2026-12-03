@@ -502,7 +502,7 @@ pub(crate) fn apply_checked(
         track.keep_carried_strike_order(number, conflict)?;
     }
     let expected = stay_distinct(&tracks, &sounding, conflict)?;
-    stay_rankable(&tracks, smf.header.format, allowed, conflict)?;
+    stay_rankable(&tracks, &smf, allowed, conflict)?;
     for (number, track) in tracks.iter().enumerate() {
         track.stay_placed(number, conflict)?;
     }
@@ -770,7 +770,7 @@ impl std::str::FromStr for Site {
 /// source for continuing values (#78). Inspection reports carried sites.
 fn stay_rankable(
     tracks: &[Rewrite],
-    format: Format,
+    source: &midly::Smf<'_>,
     allowed: &[Site],
     conflict: &mut impl FnMut(Error) -> Result<()>,
 ) -> Result<()> {
@@ -784,7 +784,8 @@ fn stay_rankable(
 
     let mut causal = BTreeSet::new();
     let mut causal_strikes = BTreeMap::new();
-    if format == Format::Parallel && tracks.len() > 1 {
+    if source.header.format == Format::Parallel && tracks.len() > 1 {
+        let source_keys = crate::rank::KeyHistory::read(source);
         let events = tracks.iter().enumerate().flat_map(|(track, events)| {
             events
                 .ranked_events()
@@ -798,7 +799,11 @@ fn stay_rankable(
                 let (from, against) = (first.2, second.2);
                 let carried = from.tick == Some(tick)
                     && against.tick == Some(tick)
-                    && crate::rank::midi_rank_pair(&from.kind, &against.kind) == Some(pair);
+                    && source_keys.rank_pair_at(
+                        tick,
+                        (first.0, from.index, from.kind),
+                        (second.0, against.index, against.kind),
+                    ) == Some(pair);
                 // Keep the existing Program/strike diagnostic in its traversal
                 // order, but decide admission here with the other causal pairs.
                 // Do not report other causal strike pairs again below.
