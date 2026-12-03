@@ -102,6 +102,29 @@ pub fn elapsed_time(elapsed: std::time::Duration) -> String {
     )
 }
 
+/// How long a Take with no Bars lasts, or why that cannot be said, which is
+/// the reason for every row of `inspect` and `diff` without one — #73.
+pub fn take_elapsed(times: &battuta::ElapsedTimes, length_ticks: u32) -> String {
+    use battuta::NoElapsedTime;
+    match times.elapsed_at(length_ticks) {
+        Ok(elapsed) => elapsed_time(elapsed),
+        Err(NoElapsedTime::NoTempo) => "no elapsed time: no tempo stated".to_string(),
+        Err(NoElapsedTime::TempoStartsLate { at }) => {
+            format!("no elapsed time: no tempo stated until tick {at}")
+        }
+        Err(NoElapsedTime::TempoIndeterminate { from }) => {
+            format!("elapsed time stops at tick {from}: the tempo there is indeterminate")
+        }
+        Err(NoElapsedTime::ZeroTempo { from: 0 }) => {
+            "no elapsed time: the opening tempo is zero".to_string()
+        }
+        Err(NoElapsedTime::ZeroTempo { from }) => {
+            format!("elapsed time stops at tick {from}: the tempo there is zero")
+        }
+        Err(_) => "no elapsed time".to_string(),
+    }
+}
+
 /// A pitch by name: `F#4`, `A2`, `C-1`.
 ///
 /// ASCII, not `♯`. This output is meant to be pasted — into an Edit Set beside
@@ -1264,20 +1287,20 @@ pub fn first_tick_events(
         .iter()
         .filter_map(|found| {
             let mut events: Vec<_> = found.events.iter().collect();
-            events.dedup_by(|a, b| a == b && a.event.is_setting());
+            events.dedup_by(|a, b| {
+                a == b
+                    && !a.event.is_note()
+                    && !matches!(a.event, ChannelMode { .. } | ResetAllControllers)
+            });
             let has_other_messages = events.iter().any(|event| {
                 matches!(
                     event.event,
                     ChannelMode { .. } | ChannelPressure { .. } | PolyphonicKeyPressure { .. }
                 )
             });
-            if !found.setting_ranks_with_note
+            if !found.orders_with_note
                 && !has_other_messages
-                && events
-                    .iter()
-                    .filter(|event| event.event.is_setting())
-                    .count()
-                    < 2
+                && events.iter().filter(|event| !event.event.is_note()).count() < 2
             {
                 return None;
             }

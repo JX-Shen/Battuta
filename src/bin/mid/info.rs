@@ -142,7 +142,7 @@ pub fn run(args: Args) -> battuta::Result<()> {
                 None => format!(
                     "{} ticks ({}; {})",
                     info.length_ticks,
-                    elapsed(&take.elapsed_times()?, info.length_ticks),
+                    crate::wording::take_elapsed(&take.elapsed_times()?, info.length_ticks),
                     no_bars(info.no_bars)
                 ),
             },
@@ -152,29 +152,6 @@ pub fn run(args: Args) -> battuta::Result<()> {
         println!("{}", crate::wording::tempo_at(&tempo_at));
     }
     Ok(())
-}
-
-/// How long a Take with no Bars lasts, or why that cannot be said, which is
-/// the reason for every row of `inspect` and `diff` without one — #73.
-fn elapsed(times: &battuta::ElapsedTimes, length_ticks: u32) -> String {
-    use battuta::NoElapsedTime;
-    match times.elapsed_at(length_ticks) {
-        Ok(elapsed) => crate::wording::elapsed_time(elapsed),
-        Err(NoElapsedTime::NoTempo) => "no elapsed time: no tempo stated".to_string(),
-        Err(NoElapsedTime::TempoStartsLate { at }) => {
-            format!("no elapsed time: no tempo stated until tick {at}")
-        }
-        Err(NoElapsedTime::TempoIndeterminate { from }) => {
-            format!("elapsed time stops at tick {from}: the tempo there is indeterminate")
-        }
-        Err(NoElapsedTime::ZeroTempo { from: 0 }) => {
-            "no elapsed time: the opening tempo is zero".to_string()
-        }
-        Err(NoElapsedTime::ZeroTempo { from }) => {
-            format!("elapsed time stops at tick {from}: the tempo there is zero")
-        }
-        Err(_) => "no elapsed time".to_string(),
-    }
 }
 
 /// Why a Take has no Bar count, in terms of the time signature row above it.

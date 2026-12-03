@@ -13,9 +13,9 @@ pub struct TrackChannelEvents {
     pub track_names: Arc<[String]>,
     pub tick: u32,
     pub events: Vec<ChannelEvent>,
-    /// Whether a setting and a note on this track form a causal pair.
+    /// Whether a channel message and a note on this track form a causal pair.
     #[serde(skip)]
-    pub setting_ranks_with_note: bool,
+    pub orders_with_note: bool,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -41,9 +41,9 @@ pub enum ChannelEventKind {
 }
 
 impl ChannelEventKind {
-    /// A statement or reset that belongs to the channel reading.
-    pub fn is_setting(&self) -> bool {
-        !matches!(self, Self::Strike { .. } | Self::Release { .. })
+    /// Whether this message strikes or releases a note.
+    pub fn is_note(&self) -> bool {
+        matches!(self, Self::Strike { .. } | Self::Release { .. })
     }
 
     fn from_midi(message: MidiMessage) -> Self {
@@ -121,21 +121,21 @@ impl Take {
             if opening.is_empty() {
                 continue;
             }
-            let setting_ranks_with_note = opening
+            let orders_with_note = opening
                 .iter()
-                .filter(|(event, _)| event.event.is_setting())
-                .any(|(_, setting)| {
+                .filter(|(event, _)| !event.event.is_note())
+                .any(|(_, message)| {
                     opening
                         .iter()
-                        .filter(|(event, _)| !event.event.is_setting())
-                        .any(|(_, note)| crate::rank::midi_rank_pair(setting, note).is_some())
+                        .filter(|(event, _)| event.event.is_note())
+                        .any(|(_, note)| crate::rank::midi_rank_pair(message, note).is_some())
                 });
             found.push(TrackChannelEvents {
                 track,
                 track_names: crate::take::track_names(events),
                 tick,
                 events: opening.into_iter().map(|(event, _)| event).collect(),
-                setting_ranks_with_note,
+                orders_with_note,
             });
         }
         Ok(found)
