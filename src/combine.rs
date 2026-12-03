@@ -18,9 +18,9 @@ use crate::note::{Note, NoteId};
 use crate::rank::{ranked_pair, RankedPairKind};
 use crate::take::Take;
 use crate::track::with_delta_times;
-use midly::{MidiMessage, Smf, TrackEventKind};
+use midly::{Format, MidiMessage, Smf, TrackEvent, TrackEventKind};
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 /// The combined Take, and what the library states about how it was made.
@@ -158,6 +158,7 @@ fn combine_reporting(
         return Err(Error::CombineNeedsTwoSides(sides.len()));
     }
     let notes = common.notes()?;
+    let common_smf = common.smf()?;
 
     // Verify every side before reading a demand from any of them.
     let mut traces = Vec::with_capacity(sides.len());
@@ -180,7 +181,7 @@ fn combine_reporting(
         })();
         checked(side, verification.is_ok());
         let (replayed, origins) = verification?;
-        traces.push(positions(&replayed, &origins)?);
+        traces.push(trace(&common_smf, &replayed.smf()?, &origins));
     }
 
     let index_of: HashMap<&NoteId, usize> = notes
@@ -283,14 +284,17 @@ fn combine_reporting(
     }
 
     // One coordinated Edit Set, through the path every Take goes through.
-    let (built, origins) = apply_traced(common, &EditSet { edits: coordinated }, &[])
-        .map_err(|source| Error::CoreInvalid(Box::new(source)))?;
+    let (built, origins) =
+        apply_traced(common, &EditSet { edits: coordinated }, &[]).map_err(core_invalid)?;
 
-    let common_smf = common.smf()?;
     let release_of: HashMap<usize, At> = notes
         .iter()
         .enumerate()
         .map(|(index, note)| (index, (note.track, note.off_event)))
+        .collect();
+    let note_of_strike: HashMap<At, &Note> = notes
+        .iter()
+        .map(|note| ((note.track, note.on_event), note))
         .collect();
     let rules = Rules {
         common: &common_smf,
@@ -306,9 +310,9 @@ fn combine_reporting(
             })
             .collect(),
         sides: traces,
-        strike_of: notes
+        note_of_release: notes
             .iter()
-            .map(|note| ((note.track, note.off_event), note.on_event))
+            .map(|note| ((note.track, note.off_event), note))
             .collect(),
     };
 
@@ -356,7 +360,18 @@ fn combine_reporting(
         header: built_smf.header,
         tracks,
     })?;
-    keeps_its_notes(&take, &built)?;
+    let built_notes = built.notes()?;
+    let kept: Vec<_> = built_notes
+        .iter()
+        .map(|note| {
+            let strike = origins[note.track][note.on_event].expect("combine adds no strikes");
+            (note, note_of_strike[&(note.track, strike)])
+        })
+        .collect();
+    keeps_its_notes(&take, &common_smf, &kept)?;
+    if common_smf.header.format == Format::Parallel {
+        keeps_shared_channel_pairing(&kept)?;
+    }
 
     let combined_smf = take.smf()?;
     let track_ends = common_smf
@@ -487,20 +502,49 @@ fn account(
     Ok(account)
 }
 
-/// Where each event of the common Take sits in a Take `apply` wrote from it:
-/// its Tick, and its position in its track.
-fn positions(take: &Take, origins: &Origins) -> Result<HashMap<At, (u32, usize)>> {
-    let mut found = HashMap::new();
-    for (track, (events, origin)) in take.smf()?.tracks.iter().zip(origins).enumerate() {
-        let mut tick = 0u32;
-        for (position, (event, came_from)) in events.iter().zip(origin).enumerate() {
-            tick += event.delta.as_int();
+/// A replay's event positions, and the Ticks where it gives no new order (#114).
+struct Trace {
+    positions: HashMap<At, (u32, usize)>,
+    unchanged: HashSet<(usize, u32)>,
+}
+
+fn trace(common: &Smf, replayed: &Smf, origins: &Origins) -> Trace {
+    let mut positions = HashMap::new();
+    let mut unchanged = HashSet::new();
+    for (track, (events, origin)) in replayed.tracks.iter().zip(origins).enumerate() {
+        let mut groups = BTreeMap::<_, Vec<_>>::new();
+        for ((tick, kind), (position, came_from)) in
+            absolute_events(events).zip(origin.iter().enumerate())
+        {
+            groups.entry(tick).or_default().push(kind);
             if let Some(index) = came_from {
-                found.insert((track, *index), (tick, position));
+                positions.insert((track, *index), (tick, position));
+            }
+        }
+
+        let mut common_groups = BTreeMap::<_, Vec<_>>::new();
+        for (tick, kind) in absolute_events(&common.tracks[track]) {
+            common_groups.entry(tick).or_default().push(kind);
+        }
+        for (tick, kinds) in common_groups {
+            if groups.get(&tick) == Some(&kinds) {
+                unchanged.insert((track, tick));
             }
         }
     }
-    Ok(found)
+    Trace {
+        positions,
+        unchanged,
+    }
+}
+
+fn absolute_events<'a>(
+    events: &'a [TrackEvent<'a>],
+) -> impl Iterator<Item = (u32, TrackEventKind<'a>)> + 'a {
+    events.iter().scan(0, |tick, event| {
+        *tick += event.delta.as_int();
+        Some((*tick, event.kind))
+    })
 }
 
 /// The Tick a track ends at: its End-of-Track, or its last event where it
@@ -516,9 +560,9 @@ struct Rules<'a, 'b> {
     /// Take.
     relocated: Vec<HashSet<At>>,
     /// Per side, where each event of the common Take sits in it.
-    sides: Vec<HashMap<At, (u32, usize)>>,
-    /// Each release of the common Take, and the index of the strike it ends.
-    strike_of: HashMap<At, usize>,
+    sides: Vec<Trace>,
+    /// The note each release ends in the common Take.
+    note_of_release: HashMap<At, &'a Note>,
 }
 
 /// The order found for one Tick, and what was found getting there.
@@ -536,20 +580,21 @@ impl Rules<'_, '_> {
     /// establishes their order; where no side relocated either, the common
     /// Take's order stands; where nobody establishes it, the convention does —
     /// ascending position in the common Take of the strike that owns each
-    /// event, so that two releases of one pitch can never end their notes in
-    /// the other order. Two sides establishing opposite orders refuse only
+    /// event. Release messages must still read back on their notes (#114).
+    /// Two sides establishing opposite orders refuse only
     /// where `ranked_pair` says the rule ranks the pair; otherwise the
     /// convention decides and the site is disclosed. #51.
     fn order(&self, track: usize, tick: u32, members: &[usize]) -> Result<Ordered> {
         let mut disclosed = Vec::new();
         let mut contradictions = Vec::new();
-        let mut before: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+        let mut before = Edges::new();
         for (i, &x) in members.iter().enumerate() {
             for &y in &members[i + 1..] {
                 let touched: Vec<usize> = (0..self.sides.len())
                     .filter(|&side| {
-                        self.relocated[side].contains(&(track, x))
-                            || self.relocated[side].contains(&(track, y))
+                        !self.sides[side].unchanged.contains(&(track, tick))
+                            && (self.relocated[side].contains(&(track, x))
+                                || self.relocated[side].contains(&(track, y)))
                     })
                     .collect();
                 if touched.is_empty() {
@@ -562,6 +607,7 @@ impl Rules<'_, '_> {
                     .filter_map(|&side| {
                         let held = |index| {
                             self.sides[side]
+                                .positions
                                 .get(&(track, index))
                                 .filter(|(at, _)| *at == tick)
                                 .map(|&(_, position)| position)
@@ -600,47 +646,103 @@ impl Rules<'_, '_> {
             }
         }
 
-        // Kahn's algorithm, with the convention choosing among the events
-        // nothing still holds back.
-        let convention = |index: usize| {
+        let convention = |index| {
             (
-                self.strike_of
+                self.note_of_release
                     .get(&(track, index))
-                    .copied()
-                    .unwrap_or(index),
+                    .map_or(index, |note| note.on_event),
                 index,
             )
         };
-        let mut waiting: HashMap<usize, usize> = members.iter().map(|&m| (m, 0)).collect();
-        for followers in before.values() {
-            for follower in followers {
-                *waiting.get_mut(follower).expect("a member") += 1;
-            }
-        }
-        let mut free: BTreeSet<(usize, usize)> = members
-            .iter()
-            .filter(|member| waiting[member] == 0)
-            .map(|&member| convention(member))
-            .collect();
-        let mut order = Vec::with_capacity(members.len());
-        while let Some((_, next)) = free.pop_first() {
-            order.push(next);
-            for follower in before.get(&next).into_iter().flatten() {
-                let count = waiting.get_mut(follower).expect("a member");
-                *count -= 1;
-                if *count == 0 {
-                    free.insert(convention(*follower));
-                }
-            }
-        }
+        let mut order = ordered_members(members, &before, convention);
         if order.len() != members.len() {
             return Err(Error::CombinedRanksCircular { track, tick });
+        }
+        if contradictions.is_empty() {
+            order = self.keep_release_order(track, tick, members, order, before, convention)?;
         }
         Ok(Ordered {
             order,
             disclosed,
             contradictions,
         })
+    }
+
+    fn keep_release_order(
+        &self,
+        track: usize,
+        tick: u32,
+        members: &[usize],
+        order: Vec<usize>,
+        before: Edges,
+        convention: impl Fn(usize) -> (usize, usize),
+    ) -> Result<Vec<usize>> {
+        let mut grouped = BTreeMap::<_, Vec<_>>::new();
+        for &event in &order {
+            if let Some(note) = self.note_of_release.get(&(track, event)) {
+                grouped
+                    .entry((note.channel, note.pitch))
+                    .or_default()
+                    .push(event);
+            }
+        }
+        let mut needs_pairing = false;
+        let kind = |event: usize| self.common.tracks[track][event].kind;
+        for releases in grouped.values_mut() {
+            let found: Vec<_> = releases.iter().map(|&event| kind(event)).collect();
+            releases.sort_by_key(|&event| convention(event));
+            needs_pairing |= found
+                .into_iter()
+                .ne(releases.iter().map(|&event| kind(event)));
+        }
+        if !needs_pairing {
+            return Ok(order);
+        }
+
+        // Match whole messages in strike order. Identical messages can
+        // occupy each other's positions when the two sides leave room. #114.
+        let mut grouped: Vec<_> = grouped.into_values().collect();
+        let same_message = |first, second| kind(first) == kind(second);
+        let (paired, required) = with_release_pairing(&before, &grouped, same_message);
+        let repaired = ordered_members(members, &paired, &convention);
+        if repaired.len() == members.len() {
+            return Ok(repaired);
+        }
+
+        let mut alternatives = interchangeable_releases(&grouped, same_message);
+        while alternatives
+            .iter_mut()
+            .rev()
+            .any(|choice| choice.advance(&mut grouped[choice.group]))
+        {
+            let (paired, _) = with_release_pairing(&before, &grouped, same_message);
+            let repaired = ordered_members(members, &paired, &convention);
+            if repaired.len() == members.len() {
+                return Ok(repaired);
+            }
+        }
+
+        for (first, second) in required {
+            if let Some(path) = path_between(&before, second, first)
+                .or_else(|| path_between(&paired, second, first))
+            {
+                let via = path[1..path.len() - 1]
+                    .iter()
+                    .filter_map(|&index| {
+                        self.note_of_release
+                            .get(&(track, index))
+                            .map(|note| note.id.clone())
+                    })
+                    .collect();
+                return Err(core_invalid(Error::CombinedReleaseOrder {
+                    tick,
+                    first: self.note_of_release[&(track, first)].id.clone(),
+                    second: self.note_of_release[&(track, second)].id.clone(),
+                    via,
+                }));
+            }
+        }
+        unreachable!("each new cycle uses a required edge")
     }
 
     /// An event of the common Take as `ranked_pair` reads it: its channel and
@@ -653,36 +755,215 @@ impl Rules<'_, '_> {
     }
 }
 
-/// Refuse a combined Take whose notes do not read back as the coordinated
-/// Take's: re-ordering within a Tick may change what a synthesiser meets first,
-/// and must never change what a reader pairs.
-///
-/// Compared as a reader sees them — identity, length and velocity — and not by
-/// which written release ended which strike. Two identical releases of one
-/// pitch at one Tick hand back the same lengths whichever is read first, which
-/// is the reason `apply`'s own `stay_distinct` gives for asking only a release's
-/// Tick; this asks the same question of the finished Take.
-///
-/// It cannot fire if the ordering above is right, which is the point: an
-/// argument is a thing a later change breaks silently.
-fn keeps_its_notes(take: &Take, coordinated: &Take) -> Result<()> {
-    let read = |take: &Take| -> Result<Vec<(NoteId, u32, u8)>> {
-        let mut notes: Vec<_> = take
-            .notes()?
-            .into_iter()
-            .map(|note| (note.id, note.duration, note.velocity))
-            .collect();
-        notes.sort();
-        Ok(notes)
+type Edges = BTreeMap<usize, BTreeSet<usize>>;
+
+fn with_release_pairing(
+    before: &Edges,
+    grouped: &[Vec<usize>],
+    same_message: impl Fn(usize, usize) -> bool,
+) -> (Edges, Vec<(usize, usize)>) {
+    let mut paired = before.clone();
+    let mut required = Vec::new();
+    for releases in grouped {
+        for (index, &first) in releases.iter().enumerate() {
+            for &second in &releases[index + 1..] {
+                if !same_message(first, second) && paired.entry(first).or_default().insert(second) {
+                    required.push((first, second));
+                }
+            }
+        }
+    }
+    (paired, required)
+}
+
+/// One repeated release message occupying distinct runs within a pitch's
+/// expected message sequence. Assignments within a run have identical edges.
+struct InterchangeableReleases {
+    group: usize,
+    slots: Vec<usize>,
+    events: Vec<usize>,
+    runs: Vec<usize>,
+}
+
+impl InterchangeableReleases {
+    /// Advance the assignment, resetting it to its first value at the end.
+    fn advance(&mut self, releases: &mut [usize]) -> bool {
+        let advanced = advance_permutation(&mut self.runs);
+        let mut by_run: Vec<_> = self.events.iter().zip(&self.runs).collect();
+        by_run.sort_by_key(|&(_, run)| run);
+        for (&slot, (&event, _)) in self.slots.iter().zip(by_run) {
+            releases[slot] = event;
+        }
+        advanced
+    }
+}
+
+fn interchangeable_releases(
+    grouped: &[Vec<usize>],
+    same_message: impl Fn(usize, usize) -> bool,
+) -> Vec<InterchangeableReleases> {
+    let mut choices = Vec::new();
+    for (group, releases) in grouped.iter().enumerate() {
+        for (first_slot, &first) in releases.iter().enumerate() {
+            if releases[..first_slot]
+                .iter()
+                .any(|&event| same_message(event, first))
+            {
+                continue;
+            }
+            let slots: Vec<_> = (first_slot..releases.len())
+                .filter(|&slot| same_message(first, releases[slot]))
+                .collect();
+            if slots.windows(2).any(|pair| pair[0] + 1 != pair[1]) {
+                let events = slots.iter().map(|&slot| releases[slot]).collect();
+                let runs = slots
+                    .iter()
+                    .enumerate()
+                    .map(|(index, slot)| slot - index)
+                    .collect();
+                choices.push(InterchangeableReleases {
+                    group,
+                    slots,
+                    events,
+                    runs,
+                });
+            }
+        }
+    }
+    choices
+}
+
+/// Lexicographic successor, including when several members are equal.
+fn advance_permutation(order: &mut [usize]) -> bool {
+    let Some(pivot) = order.windows(2).rposition(|pair| pair[0] < pair[1]) else {
+        order.reverse();
+        return false;
     };
-    let (found, wanted) = (read(take)?, read(coordinated)?);
-    if found != wanted {
-        let lost = wanted
-            .iter()
-            .find(|note| !found.contains(note))
-            .or_else(|| found.iter().find(|note| !wanted.contains(note)))
-            .map_or_else(String::new, |(id, ..)| id.to_string());
-        return Err(Error::NoteEventsLost(lost));
+    let successor = (pivot + 1..order.len())
+        .rfind(|&index| order[index] > order[pivot])
+        .expect("the pivot has a successor");
+    order.swap(pivot, successor);
+    order[pivot + 1..].reverse();
+    true
+}
+
+/// Kahn's algorithm, with the convention choosing among the events nothing
+/// still holds back.
+fn ordered_members(
+    members: &[usize],
+    before: &Edges,
+    convention: impl Fn(usize) -> (usize, usize),
+) -> Vec<usize> {
+    let mut waiting: HashMap<usize, usize> = members.iter().map(|&m| (m, 0)).collect();
+    for followers in before.values() {
+        for follower in followers {
+            *waiting.get_mut(follower).expect("a member") += 1;
+        }
+    }
+    let mut free: BTreeSet<(usize, usize)> = members
+        .iter()
+        .filter(|member| waiting[member] == 0)
+        .map(|&member| convention(member))
+        .collect();
+    let mut order = Vec::with_capacity(members.len());
+    while let Some((_, next)) = free.pop_first() {
+        order.push(next);
+        for follower in before.get(&next).into_iter().flatten() {
+            let count = waiting.get_mut(follower).expect("a member");
+            *count -= 1;
+            if *count == 0 {
+                free.insert(convention(*follower));
+            }
+        }
+    }
+    order
+}
+
+fn path_between(before: &Edges, start: usize, end: usize) -> Option<Vec<usize>> {
+    let mut queue = VecDeque::from([start]);
+    let mut predecessor = HashMap::from([(start, start)]);
+    while let Some(next) = queue.pop_front() {
+        if next == end {
+            let mut path = vec![end];
+            while *path.last().expect("the path ends at end") != start {
+                path.push(predecessor[path.last().expect("path is nonempty")]);
+            }
+            path.reverse();
+            return Some(path);
+        }
+        for &follower in before.get(&next).into_iter().flatten() {
+            if let std::collections::hash_map::Entry::Vacant(entry) = predecessor.entry(follower) {
+                entry.insert(next);
+                queue.push_back(follower);
+            }
+        }
+    }
+    None
+}
+
+fn core_invalid(source: Error) -> Error {
+    Error::CoreInvalid(Box::new(source))
+}
+
+/// Read back each kept note's complete release message from the finished
+/// Take, alongside identity, duration and strike velocity. #114.
+fn keeps_its_notes(take: &Take, common: &Smf, coordinated: &[(&Note, &Note)]) -> Result<()> {
+    let smf = take.smf()?;
+    let found = take.notes()?;
+    let mut found: HashMap<_, _> = found
+        .into_iter()
+        .map(|note| (note.id.clone(), note))
+        .collect();
+    for (wanted, original) in coordinated {
+        let lost = || Error::NoteEventsLost(wanted.id.to_string());
+        let actual = found.remove(&wanted.id).ok_or_else(lost)?;
+        if (actual.duration, actual.velocity) != (wanted.duration, wanted.velocity) {
+            return Err(lost());
+        }
+        let expected = common.tracks[original.track][original.off_event].kind;
+        if smf.tracks[actual.track][actual.off_event].kind != expected {
+            return Err(core_invalid(Error::CombinedReleaseChanged(
+                original.id.clone(),
+            )));
+        }
+    }
+    if let Some(id) = found.keys().min() {
+        return Err(Error::NoteEventsLost(id.to_string()));
+    }
+    Ok(())
+}
+
+/// Parallel tracks share channels. An earlier strike cannot finish after a
+/// later one of the same channel and pitch if the combination newly crosses
+/// their releases. #114.
+fn keeps_shared_channel_pairing(kept: &[(&Note, &Note)]) -> Result<()> {
+    let mut by_pitch = BTreeMap::<_, Vec<_>>::new();
+    for &(built, common) in kept {
+        by_pitch
+            .entry((built.channel, built.pitch))
+            .or_default()
+            .push((built, common));
+    }
+    let end = |note: &Note| note.start + note.duration;
+    for notes in by_pitch.values_mut() {
+        notes.sort_by_key(|&(built, _)| (built.start, built.track));
+        for (index, &(first, common_first)) in notes.iter().enumerate() {
+            for &(second, common_second) in &notes[index + 1..] {
+                if second.start >= end(first) {
+                    break;
+                }
+                if first.track != second.track
+                    && first.start < second.start
+                    && end(first) > end(second)
+                    && end(common_first) <= end(common_second)
+                {
+                    return Err(core_invalid(Error::CombinedSharedChannelReleaseOrder {
+                        first: common_first.id.clone(),
+                        second: common_second.id.clone(),
+                    }));
+                }
+            }
+        }
     }
     Ok(())
 }

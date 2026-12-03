@@ -719,6 +719,30 @@ pub enum Error {
     CombinedRanksCircular { track: usize, tick: u32 },
 
     #[error(
+        "at tick {tick}, note {first} needs to release before {second} to keep its release \
+         message, but the Alternatives require the opposite order{path}.",
+        path = if .via.is_empty() { String::new() } else { format!(" through {}", .via.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")) }
+    )]
+    CombinedReleaseOrder {
+        tick: u32,
+        first: crate::NoteId,
+        second: crate::NoteId,
+        via: Vec<crate::NoteId>,
+    },
+
+    #[error("the finished Take pairs note {0} with a different release message.")]
+    CombinedReleaseChanged(crate::NoteId),
+
+    #[error(
+        "note {first} would finish after {second}, one note ending inside another on the same \
+         channel and pitch across tracks. A release cannot identify which note it ends."
+    )]
+    CombinedSharedChannelReleaseOrder {
+        first: crate::NoteId,
+        second: crate::NoteId,
+    },
+
+    #[error(
         "no Rig configured. Pass --rig <soundfont.sf2>, or set BATTUTA_SOUNDFONT to a soundfont \
          path.\n\
          \n\

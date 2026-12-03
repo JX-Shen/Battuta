@@ -1274,6 +1274,171 @@ fn empty_plus_empty_is_a_successful_no_change() {
     assert!(events_equal(&d, &a));
 }
 
+#[test]
+fn sides_that_replay_the_common_tick_keep_its_release_messages() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let a = synth(
+        &dir.path().join("A.mid"),
+        &[
+            (0, 300, 60, 80, 17),
+            (50, 300, 60, 90, 99),
+            (100, 300, 60, 100, 17),
+        ],
+        &[],
+        1000,
+    );
+    let p0 = "t0:c0:p60:s0:n0";
+    let p1 = "t0:c0:p60:s50:n0";
+    let p2 = "t0:c0:p60:s100:n0";
+    let b = side(dir.path(), "B", &a, &[resize(p0, 1), resize(p0, -1)]);
+    let c = side(
+        dir.path(),
+        "C",
+        &a,
+        &[resize(p1, 1), resize(p1, -1), resize(p2, 1), resize(p2, -1)],
+    );
+    let d = dir.path().join("D.mid");
+    let outcome = combine(&a, [&b, &c], &d);
+    assert!(outcome.success, "{}", outcome.stderr);
+    assert_eq!(outcome.document["unchanged"], true);
+    assert_eq!(outcome.document["disclosed_sites"], json!([]));
+    assert!(events_equal(&a, &d), "combine changed the common Take");
+}
+
+#[test]
+fn a_third_note_that_forces_releases_to_swap_is_named_in_the_refusal() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let a = synth(
+        &dir.path().join("A.mid"),
+        &[
+            (0, 40, 67, 80, 10),
+            (60, 100, 71, 90, 0),
+            (100, 180, 71, 100, 0),
+        ],
+        &[],
+        1000,
+    );
+    let bytes = std::fs::read(&a).expect("read A");
+    let mut smf = Smf::parse(&bytes).expect("parse A");
+    let early_release = smf.tracks[0]
+        .iter_mut()
+        .find(|event| {
+            matches!(
+                event.kind,
+                TrackEventKind::Midi { message: MidiMessage::NoteOff { key, .. }, .. }
+                    if key.as_int() == 71
+            )
+        })
+        .expect("first p71 release");
+    let TrackEventKind::Midi {
+        channel,
+        message: MidiMessage::NoteOff { key, vel },
+    } = early_release.kind
+    else {
+        panic!("expected the first p71 release");
+    };
+    early_release.kind = TrackEventKind::Midi {
+        channel,
+        message: MidiMessage::NoteOn { key, vel },
+    };
+    smf.save(&a).expect("write A");
+
+    let bridge = "t0:c0:p67:s0:n0";
+    let early = "t0:c0:p71:s60:n0";
+    let late = "t0:c0:p71:s100:n0";
+    let b = side(
+        dir.path(),
+        "B",
+        &a,
+        &[resize(early, 40), resize(bridge, 100)],
+    );
+    let c = side(
+        dir.path(),
+        "C",
+        &a,
+        &[resize(bridge, 100), resize(late, -40)],
+    );
+    let refusal = refused(dir.path(), &a, [&b, &c], "core_invalid");
+    let detail = refusal["detail"].as_str().expect("a detail");
+    for id in [early, bridge, late] {
+        assert!(detail.contains(id), "{detail} should name {id}");
+    }
+}
+
+#[test]
+fn the_unclaimed_order_between_releases_keeps_their_messages() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let a = synth(
+        &dir.path().join("A.mid"),
+        &[
+            (0, 70, 60, 80, 17),
+            (20, 200, 60, 90, 99),
+            (40, 50, 67, 100, 10),
+        ],
+        &[],
+        1000,
+    );
+    let b = side(
+        dir.path(),
+        "B",
+        &a,
+        &[
+            resize("t0:c0:p60:s0:n0", 70),
+            resize("t0:c0:p67:s40:n0", 90),
+        ],
+    );
+    let c = side(dir.path(), "C", &a, &[resize("t0:c0:p60:s20:n0", -60)]);
+    let d = dir.path().join("D.mid");
+    let outcome = combine(&a, [&b, &c], &d);
+    assert!(outcome.success, "{}", outcome.stderr);
+    let releases: Vec<_> = parse(&d).tracks[0]
+        .iter()
+        .filter(|event| event.tick == 140)
+        .filter_map(|event| match event.midi {
+            Some((0, MidiMessage::NoteOff { key, vel })) => Some((key.as_int(), vel.as_int())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(releases, [(67, 10), (60, 17), (60, 99)]);
+}
+
+#[test]
+fn identical_release_messages_can_exchange_positions_to_keep_pairing() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let a = synth(
+        &dir.path().join("A.mid"),
+        &[
+            (0, 80, 60, 80, 17),
+            (20, 160, 60, 90, 99),
+            (40, 220, 60, 100, 17),
+        ],
+        &[],
+        1000,
+    );
+    let b = side(
+        dir.path(),
+        "B",
+        &a,
+        &[
+            resize("t0:c0:p60:s20:n0", -20),
+            resize("t0:c0:p60:s40:n0", -80),
+        ],
+    );
+    let c = side(dir.path(), "C", &a, &[resize("t0:c0:p60:s0:n0", 60)]);
+    let d = dir.path().join("D.mid");
+    let outcome = combine(&a, [&b, &c], &d);
+    assert!(outcome.success, "{}", outcome.stderr);
+    let velocities: Vec<_> = parse(&d).tracks[0]
+        .iter()
+        .filter(|event| event.tick == 140)
+        .filter_map(|event| match event.midi {
+            Some((0, MidiMessage::NoteOff { vel, .. })) => Some(vel.as_int()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(velocities, [17, 99, 17]);
+}
+
 /// Each side alone is sound — both were made by `mid apply` — and together
 /// they leave two notes of one pitch finishing out of the order they began.
 /// Found building the whole candidate, and refused as found.
@@ -1296,6 +1461,42 @@ fn a_whole_candidate_failure_whose_subsets_pass_refuses_as_core_invalid() {
             .contains("one note ending inside another"),
         "{refusal}"
     );
+}
+
+#[test]
+fn releases_on_a_shared_channel_cannot_invert_across_tracks() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let a = synth(
+        &dir.path().join("A.mid"),
+        &[(0, 100, 60, 80, 17)],
+        &[],
+        1000,
+    );
+    let second_track = synth(
+        &dir.path().join("second-track.mid"),
+        &[(50, 200, 60, 90, 99)],
+        &[],
+        1000,
+    );
+    let first_bytes = std::fs::read(&a).expect("read first track");
+    let second_bytes = std::fs::read(second_track).expect("read second track");
+    let mut smf = Smf::parse(&first_bytes).expect("parse first track");
+    smf.header.format = Format::Parallel;
+    smf.tracks.extend(
+        Smf::parse(&second_bytes)
+            .expect("parse second track")
+            .tracks,
+    );
+    smf.save(&a).expect("write A");
+
+    let first = "t0:c0:p60:s0:n0";
+    let second = "t1:c0:p60:s50:n0";
+    let b = side(dir.path(), "B", &a, &[resize(first, 80)]);
+    let c = side(dir.path(), "C", &a, &[resize(second, -50)]);
+    let refusal = refused(dir.path(), &a, [&b, &c], "core_invalid");
+    let detail = refusal["detail"].as_str().expect("a detail");
+    assert!(detail.contains(first), "{detail}");
+    assert!(detail.contains(second), "{detail}");
 }
 
 /// A side whose Edit Set does not make the Take supplied beside it is refused
