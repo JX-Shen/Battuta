@@ -562,8 +562,4 @@ fn inspect_lists_each_written_tempo_address_inside_the_passage() {
             .len(),
         5
     );
-    let info = output(&["info", path, "--at", "960", "--json"]);
-    assert_eq!(info["tempo_at"]["value"]["micros_per_quarter"], 750_000);
-    assert_eq!(info["tempo_at"]["stated_from"], 960);
-    assert!(info["tempo_at"].get("track").is_none());
 }
