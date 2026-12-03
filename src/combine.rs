@@ -933,9 +933,8 @@ fn keeps_its_notes(take: &Take, common: &Smf, coordinated: &[(&Note, &Note)]) ->
     Ok(())
 }
 
-/// Parallel tracks share channels. An earlier strike cannot finish after a
-/// later one of the same channel and pitch if the combination newly crosses
-/// their releases. #114.
+/// Check new release inversions and coincidences across tracks sharing a
+/// channel and pitch. #114.
 fn keeps_shared_channel_pairing(kept: &[(&Note, &Note)]) -> Result<()> {
     let mut by_pitch = BTreeMap::<_, Vec<_>>::new();
     for &(built, common) in kept {
@@ -948,13 +947,29 @@ fn keeps_shared_channel_pairing(kept: &[(&Note, &Note)]) -> Result<()> {
     for notes in by_pitch.values_mut() {
         notes.sort_by_key(|&(built, _)| (built.start, built.track));
         for (index, &(first, common_first)) in notes.iter().enumerate() {
+            let first_end = end(first);
             for &(second, common_second) in &notes[index + 1..] {
-                if second.start >= end(first) {
+                if second.start > first_end {
                     break;
                 }
-                if first.track != second.track
-                    && first.start < second.start
-                    && end(first) > end(second)
+                if first.track == second.track {
+                    continue;
+                }
+                let second_end = end(second);
+                if first_end == second_end
+                    && (end(common_first), end(common_second)) != (first_end, second_end)
+                    && common_first.release() != common_second.release()
+                {
+                    return Err(core_invalid(
+                        Error::CombinedSharedChannelReleaseCoincidence {
+                            tick: first_end,
+                            first: common_first.id.clone(),
+                            second: common_second.id.clone(),
+                        },
+                    ));
+                }
+                if first.start < second.start
+                    && first_end > second_end
                     && end(common_first) <= end(common_second)
                 {
                     return Err(core_invalid(Error::CombinedSharedChannelReleaseOrder {

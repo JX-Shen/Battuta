@@ -1499,6 +1499,65 @@ fn releases_on_a_shared_channel_cannot_invert_across_tracks() {
     assert!(detail.contains(second), "{detail}");
 }
 
+#[test]
+fn newly_coincident_cross_track_releases_must_have_identical_messages() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let first = "t0:c0:p60:s0:n0";
+    let second = "t1:c0:p60:s5:n0";
+    for (status, velocity) in [(0x80, 17), (0x80, 99), (0x90, 0)] {
+        let first_velocity = if status == 0x90 { 0 } else { 17 };
+        let a = common::build_note_event_take(
+            &dir.path().join("A.mid"),
+            &[
+                vec![(0, 0x90, 60, 80), (10, 0x80, 60, first_velocity)],
+                vec![(5, 0x90, 60, 90), (15, status, 60, velocity)],
+            ],
+        );
+        let b = side(dir.path(), "B", &a, &[resize(first, 2)]);
+        let c = side(dir.path(), "C", &a, &[resize(second, -3)]);
+        if (status, velocity) == (0x80, 17) {
+            let expected = common::build_note_event_take(
+                &dir.path().join("expected.mid"),
+                &[
+                    vec![(0, 0x90, 60, 80), (12, 0x80, 60, 17)],
+                    vec![(5, 0x90, 60, 90), (12, 0x80, 60, 17)],
+                ],
+            );
+            let output = dir.path().join("identical.mid");
+            let outcome = combine(&a, [&b, &c], &output);
+            assert!(outcome.success, "{}", outcome.stderr);
+            assert_eq!(
+                common::event_stream(&output),
+                common::event_stream(&expected)
+            );
+        } else {
+            let refusal = refused(dir.path(), &a, [&b, &c], "core_invalid");
+            let detail = refusal["detail"].as_str().expect("a detail");
+            for part in [first, second, "tick 12"] {
+                assert!(detail.contains(part), "{detail}");
+            }
+        }
+    }
+}
+
+#[test]
+fn common_cross_track_release_coincidence_is_carried() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let a = common::build_note_event_take(
+        &dir.path().join("A.mid"),
+        &[
+            vec![(0, 0x90, 60, 80), (12, 0x80, 60, 17)],
+            vec![(5, 0x90, 60, 90), (12, 0x80, 60, 99)],
+        ],
+    );
+    let b = side(dir.path(), "B", &a, &[]);
+    let c = side(dir.path(), "C", &a, &[]);
+    let output = dir.path().join("D.mid");
+    let outcome = combine(&a, [&b, &c], &output);
+    assert!(outcome.success, "{}", outcome.stderr);
+    assert_eq!(common::event_stream(&output), common::event_stream(&a));
+}
+
 /// A side whose Edit Set does not make the Take supplied beside it is refused
 /// before anything is read from it, and the side is named.
 #[test]

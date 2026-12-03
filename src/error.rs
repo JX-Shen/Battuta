@@ -735,6 +735,13 @@ pub enum Error {
         second: crate::NoteId,
     },
 
+    #[error("combined_shared_channel_release_coincidence")]
+    CombinedSharedChannelReleaseCoincidence {
+        tick: u32,
+        first: crate::NoteId,
+        second: crate::NoteId,
+    },
+
     #[error(
         "no Rig configured. Pass --rig <soundfont.sf2>, or set BATTUTA_SOUNDFONT to a soundfont \
          path.\n\
