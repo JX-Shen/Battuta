@@ -1449,3 +1449,59 @@ fn the_opening_marks_the_rank_of_an_unheld_keys_release_and_strike() {
         }
     }
 }
+
+#[test]
+fn the_opening_marks_the_rank_of_a_portamento_switch_during_a_held_key() {
+    use common::{control_change, release, strike};
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    for (release_tick, initial_switch, swapped, has_rank) in [
+        (2000, 0, false, true),
+        (2000, 0, true, true),
+        (1900, 0, false, false),
+        (2000, 127, false, false),
+    ] {
+        let mut opening = [control_change(1920, 65, 127), strike(1920, 67)];
+        let mut written = [
+            json!({"kind":"controller","channel":0,"controller":65,"value":127}),
+            json!({"kind":"strike","channel":0,"pitch":67}),
+        ];
+        if swapped {
+            opening.reverse();
+            written.reverse();
+        }
+        let events: Vec<_> = [
+            control_change(0, 5, 32),
+            control_change(0, 65, initial_switch),
+            strike(1600, 60),
+        ]
+        .into_iter()
+        .chain(opening)
+        .chain([release(release_tick, 60), release(2100, 67)])
+        .collect();
+        let take = common::build_take_setting(
+            &dir.path().join("portamento.mid"),
+            480,
+            &[(0, 4, 4)],
+            &events,
+            &[],
+        );
+        let output = inspect_bars(&take, "2:2");
+        assert!(output.status.success(), "{:?}", output.stderr);
+        let listing: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            listing["first_tick_events"],
+            json!([{
+                "track":1,"track_names":[],"tick":1920,"events":written,"orders_with_note":has_rank
+            }])
+        );
+        let human = common::human_output(&["inspect", take.to_str().unwrap(), "--bars", "2:2"]);
+        let sequence = if swapped {
+            "G4 strike → CC65=127"
+        } else {
+            "CC65=127 → G4 strike"
+        };
+        assert_eq!(human.contains(sequence), has_rank, "{human}");
+    }
+}

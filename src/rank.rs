@@ -895,11 +895,16 @@ pub(crate) fn midi_rank_pair(
 /// kinds. Use the full message when comparing the resulting states.
 type Participants<T> = BTreeMap<(u8, Part), Vec<(MidiMessage, T)>>;
 
+struct PairReading {
+    kind: RankedPairKind,
+    causal: bool,
+}
+
 fn pairs<T>(
     groups: &Participants<T>,
     eligible: impl Fn(&T, &T) -> bool,
-    rank_at: impl Fn(u8, MidiMessage, MidiMessage, &T, &T) -> Option<RankedPairKind>,
-    mut found: impl FnMut(u8, RankedPairKind, &T, &T),
+    rank_at: impl Fn(u8, MidiMessage, MidiMessage, &T, &T) -> Option<PairReading>,
+    mut found: impl FnMut(u8, PairReading, &T, &T),
 ) {
     use std::ops::Bound::{Excluded, Included};
 
@@ -923,6 +928,7 @@ fn pairs<T>(
                     }
                     if let Some(pair) = part
                         .pair(first_message, other, second_message)
+                        .map(|kind| PairReading { kind, causal: true })
                         .or_else(|| rank_at(channel, first_message, second_message, a, b))
                     {
                         found(channel, pair, a, b);
@@ -1135,13 +1141,13 @@ impl KeyHistory {
         channel: u8,
         track: usize,
         order: usize,
-        value: i16,
+        on: bool,
         key: u8,
     ) -> bool {
         // CC65 switches the glide on/off (MIDI 1.0 4.2.1, #134). Read the
         // written overlap and switch; CC84 belongs to its own consumed state.
         self.settled_before([self.portamento.get(&channel), None], tick, track, order)
-            .is_some_and(|before| before != (value >= 64))
+            .is_some_and(|before| before != on)
             && self
                 .notes
                 .range((channel, 0)..=(channel, 127))
@@ -1193,9 +1199,63 @@ impl KeyHistory {
         first: (usize, usize, MidiMessage),
         second: (usize, usize, MidiMessage),
     ) -> Option<RankedPairKind> {
-        let key = release_strike_key(first.2, second.2)?;
-        self.unheld(tick, channel, key, (first.0, first.1), (second.0, second.1))
-            .then_some(RankedPairKind::ReleaseAndStrike)
+        self.history_pair_at(tick, channel, first, second)
+            .filter(|pair| pair.causal)
+            .map(|pair| pair.kind)
+    }
+
+    // Compare written relations even when only one Take establishes that the
+    // history made the pair causal (#133, #134).
+    fn history_pair_at(
+        &self,
+        tick: u32,
+        channel: u8,
+        first: (usize, usize, MidiMessage),
+        second: (usize, usize, MidiMessage),
+    ) -> Option<PairReading> {
+        if let Some(key) = release_strike_key(first.2, second.2) {
+            return Some(PairReading {
+                kind: RankedPairKind::ReleaseAndStrike,
+                causal: self.unheld(tick, channel, key, (first.0, first.1), (second.0, second.1)),
+            });
+        }
+
+        let ((track, order, switch), (strike_track, strike_order, strike)) = if is_strike(&first.2)
+        {
+            (second, first)
+        } else {
+            (first, second)
+        };
+        let (MidiMessage::Controller { controller, value }, MidiMessage::NoteOn { key, vel }) =
+            (switch, strike)
+        else {
+            return None;
+        };
+        if controller.as_int() != PORTAMENTO
+            || vel.as_int() == 0
+            || (self.sequential && track != strike_track)
+        {
+            return None;
+        }
+        // One track has an order before both events. Across tracks the switch
+        // has its own place, and the prefix reading checks possible writes
+        // on the other tracks before settling either value.
+        let before = if track == strike_track {
+            order.min(strike_order)
+        } else {
+            order
+        };
+        Some(PairReading {
+            kind: RankedPairKind::PortamentoAndStrike,
+            causal: self.portamento_changes_strike(
+                tick,
+                channel,
+                track,
+                before,
+                value.as_int() >= 64,
+                key.as_int(),
+            ),
+        })
     }
 }
 
@@ -1247,14 +1307,19 @@ pub(crate) fn cross_track_pairs<'a, T: Copy>(
                         || release_strike_key(first.1, second.1).is_some())
             },
             |channel, a, b, first, second| {
-                keys.rank_at(
+                // Admission and the generic cross-track site reader keep their
+                // existing scope. Diff also reads the CC65 relation (#134).
+                release_strike_key(a, b)?;
+                keys.history_pair_at(
                     tick,
                     channel,
                     (first.0, first.3, a),
                     (second.0, second.3, b),
                 )
+                .filter(|pair| pair.causal)
             },
             |channel, pair, &first, &second| {
+                let pair = pair.kind;
                 let (first, second) = if pair == RankedPairKind::ReleaseAndStrike {
                     (second, first)
                 } else {
@@ -1358,6 +1423,7 @@ pub(crate) fn departures(
         |_, _| true,
         |_, _, _, _, _| None,
         |_, pair, &(at, event), &(other_at, other)| {
+            let pair = pair.kind;
             if (at < other_at) != pair.placement_order().unwrap_or(true) {
                 departures.insert((pair, event, other));
             }
@@ -1557,56 +1623,23 @@ fn claims(smf: &midly::Smf<'_>, notes: &[Note], history_only: bool) -> Claims {
         pairs(
             &groups,
             |_, _| true,
-            // Keep the written order even when this Take's history leaves
-            // the key held. The other Take may rank that same pair (#133).
-            |_, a, b, _, _| {
-                if release_strike_key(a, b).is_some() {
-                    Some(RankedPairKind::ReleaseAndStrike)
-                } else if Part::of(&a) == Some(Part::Controller(PORTAMENTO)) && is_strike(&b) {
-                    Some(RankedPairKind::PortamentoAndStrike)
-                } else {
-                    None
-                }
+            |channel, a, b, &(track, at, _), &(other_track, other_at, _)| {
+                keys.history_pair_at(tick, channel, (track, at, a), (other_track, other_at, b))
             },
             |channel,
              pair,
              &(track, at, (state, first_note)),
              &(other_track, other_at, (note, second_note))| {
-                let (at, state, other_at, note, causal) = match pair {
-                    RankedPairKind::ReleaseAndStrike => {
-                        let release = second_note.expect("a release");
-                        let key = release.key.expect("a release has a key");
-                        let causal =
-                            keys.unheld(tick, channel, key, (track, at), (other_track, other_at));
-                        (
-                            other_at,
-                            Participant::Statement(release),
-                            at,
-                            Participant::Statement(first_note.expect("a strike")),
-                            causal,
-                        )
-                    }
-                    RankedPairKind::PortamentoAndStrike => {
-                        if track != other_track {
-                            return;
-                        }
-                        let Participant::Statement(switch) = state else {
-                            unreachable!("CC65 is a statement");
-                        };
-                        let key = second_note
-                            .and_then(|strike| strike.key)
-                            .expect("a strike key");
-                        let causal = keys.portamento_changes_strike(
-                            tick,
-                            channel,
-                            track,
-                            at.min(other_at),
-                            switch.value,
-                            key,
-                        );
-                        (at, state, other_at, note, causal)
-                    }
-                    _ => (at, state, other_at, note, true),
+                let PairReading { kind: pair, causal } = pair;
+                let (at, state, other_at, note) = if pair == RankedPairKind::ReleaseAndStrike {
+                    (
+                        other_at,
+                        Participant::Statement(second_note.expect("a release")),
+                        at,
+                        Participant::Statement(first_note.expect("a strike")),
+                    )
+                } else {
+                    (at, state, other_at, note)
                 };
                 if track != other_track && !causal {
                     return;

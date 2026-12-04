@@ -2403,3 +2403,46 @@ fn a_release_without_a_local_strike_has_rank_against_the_damper() {
     assert_eq!(ranks[0]["relations"][0]["before_statement_first"], false);
     assert_eq!(ranks[0]["relations"][0]["after_statement_first"], true);
 }
+
+#[test]
+fn diff_discloses_a_causal_portamento_switch_and_strike_on_different_tracks() {
+    use common::{build_take_stating_apart, control_change};
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let take = |name, earlier_duration, initial_switch| {
+        build_take_stating_apart(
+            &dir.path().join(name),
+            480,
+            &[(0, 4, 4)],
+            &[
+                control_change(0, 5, 32),
+                control_change(0, 65, initial_switch),
+                control_change(1920, 65, 127),
+            ],
+            &[(1600, earlier_duration, 60), (1920, 180, 67)],
+        )
+    };
+    let overlapping = take("overlap.mid", 400, 0);
+    let no_overlap = take("no-overlap.mid", 300, 0);
+    let restatement = take("restatement.mid", 400, 127);
+    for (before, after, in_before, in_after) in [
+        (&overlapping, &no_overlap, true, false),
+        (&no_overlap, &overlapping, false, true),
+        (&overlapping, &overlapping, true, true),
+    ] {
+        let changes = diff_json(before, after);
+        assert_eq!(changes["rank_disagreements"], json!([]));
+        assert_eq!(
+            changes["unranked_sites"],
+            json!([{
+                "tick":1920,"channel":0,"pair":"portamento_and_strike",
+                "in_before":in_before,"in_after":in_after
+            }])
+        );
+        assert!(diff(before, after).contains("portamento and strike"));
+    }
+    for control in [no_overlap, restatement] {
+        assert_eq!(diff_json(&control, &control)["unranked_sites"], json!([]));
+    }
+}
