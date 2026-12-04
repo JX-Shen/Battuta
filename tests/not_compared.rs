@@ -548,6 +548,107 @@ fn cc84_written_in_a_different_order_is_disclosed_without_reading_its_effect() {
     );
 }
 
+fn message_context(report: &Value) -> Option<&Value> {
+    report["not_compared"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["kind"] == "message_context")
+}
+
+#[test]
+fn the_listed_messages_are_disclosed_when_their_track_or_tick_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let take = |name, track: usize, tick, number| {
+        let mut tracks = vec![vec![track_end(40)]; 2];
+        tracks[track].insert(0, common::control_change(tick, number, 0));
+        save_take(
+            dir.path().join(name),
+            midly::Header::new(midly::Format::Parallel, midly::Timing::Metrical(480.into())),
+            tracks,
+        )
+    };
+    for number in [
+        0, 32, 6, 38, 96, 97, 98, 99, 100, 101, 84, 88, 120, 121, 122, 123, 124, 125, 126, 127,
+    ] {
+        let original = take("original.mid", 0, 10, number);
+        let moved = take("moved.mid", 0, 12, number);
+        let moved_track = take("moved-track.mid", 1, 10, number);
+        for (before, after, track, tick) in [
+            (&original, &moved, 0, 12),
+            (&moved, &original, 0, 12),
+            (&original, &moved_track, 1, 10),
+            (&moved_track, &original, 1, 10),
+        ] {
+            let diff = diff_json(before.to_str().unwrap(), after);
+            assert_eq!(
+                message_context(&diff),
+                Some(&json!({
+                    "kind": "message_context", "before": 1, "after": 1,
+                    "locations": [
+                        {"track": 0, "before_track_names": [], "after_track_names": [], "tick": 10},
+                        {"track": track, "before_track_names": [], "after_track_names": [], "tick": tick}
+                    ]
+                })),
+                "CC{number}: {diff}"
+            );
+        }
+    }
+}
+
+#[test]
+fn other_written_changes_leave_message_placement_undisclosed() {
+    let dir = tempfile::tempdir().unwrap();
+    let take = |name, mut channel_events: Vec<_>| {
+        channel_events.extend([
+            common::strike(10, 60),
+            common::release(20, 60),
+            track_end(20),
+        ]);
+        save_take(
+            dir.path().join(name),
+            midly::Header::new(
+                midly::Format::SingleTrack,
+                midly::Timing::Metrical(480.into()),
+            ),
+            vec![channel_events],
+        )
+    };
+    let left = take(
+        "left.mid",
+        vec![
+            common::control_change(3, 11, 40),
+            common::control_change(5, 84, 48),
+        ],
+    );
+    let right = take(
+        "right.mid",
+        vec![
+            common::control_change(4, 11, 40),
+            common::control_change(5, 84, 50),
+        ],
+    );
+    let left_bank = vec![
+        common::control_change(0, 0, 0),
+        common::control_change(0, 32, 0),
+        common::program_change(0, 0),
+        common::control_change(5, 0, 1),
+    ];
+    let mut right_bank = left_bank.clone();
+    right_bank.push(common::program_change(6, 0));
+    let left_bank = take("left-bank.mid", left_bank);
+    let right_bank = take("right-bank.mid", right_bank);
+    for (before, after) in [
+        (&left, &right),
+        (&right, &left),
+        (&left_bank, &right_bank),
+        (&right_bank, &left_bank),
+    ] {
+        let diff = diff_json(before.to_str().unwrap(), after);
+        assert!(message_context(&diff).is_none(), "{diff}");
+    }
+}
+
 fn two_independent_sequences(dir: &Path) -> PathBuf {
     use midly::{Format, Header, Smf, Timing, TrackEvent};
 
