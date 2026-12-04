@@ -171,7 +171,11 @@ fn listing(dir: &Path) -> Vec<String> {
 #[test]
 fn hands_fluidsynth_what_play_hands_it_and_the_file_to_write() {
     let dir = tempfile::tempdir().expect("temp dir");
-    let rendered = render(dir.path(), &[FIXTURE]);
+    let take = common::build_note_event_take(
+        &dir.path().join("one-track.mid"),
+        &[vec![(0, 0x90, 60, 96), (480, 0x80, 60, 0)]],
+    );
+    let rendered = render(dir.path(), &[take.to_str().unwrap()]);
     assert!(rendered.output.status.success(), "{}", rendered.stderr());
 
     let soundfont = Path::new(&rendered.argv[7]);
@@ -193,10 +197,10 @@ fn hands_fluidsynth_what_play_hands_it_and_the_file_to_write() {
     assert_ne!(soundfont, rendered.soundfont);
     assert_eq!(sha256(&rendered.handed_bank), sha256(&rendered.soundfont));
     assert!(!soundfont.exists(), "temporary SoundFont survived render");
-    assert_ne!(Path::new(&rendered.argv[8]), Path::new(FIXTURE));
+    assert_ne!(Path::new(&rendered.argv[8]), take);
     assert_eq!(
         common::event_stream(&rendered.handed),
-        common::event_stream(Path::new(FIXTURE))
+        common::event_stream(&take)
     );
     assert!(
         !Path::new(&rendered.argv[8]).exists(),
@@ -249,12 +253,13 @@ fn a_passage_is_handed_over_as_play_hands_it_and_named_in_the_file() {
     let rendered = render(dir.path(), &[FIXTURE, "--bars", "5:8"]);
     assert!(rendered.output.status.success(), "{}", rendered.stderr());
 
-    let passage: Vec<u64> = common::notes(&common::inspect_json(Path::new(FIXTURE)))
+    let mut passage: Vec<u64> = common::notes(&common::inspect_json(Path::new(FIXTURE)))
         .iter()
         .map(|note| note["start"].as_u64().unwrap())
         .filter(|start| (5760..11520).contains(start))
         .map(|start| start - 5760)
         .collect();
+    passage.sort_unstable();
     let handed: Vec<u64> = common::notes(&common::inspect_json(&rendered.handed))
         .iter()
         .map(|note| note["start"].as_u64().unwrap())
@@ -559,6 +564,68 @@ fn handoff(
     run.output().unwrap()
 }
 
+#[test]
+fn the_rig_receives_events_in_tick_order_with_written_order_at_ties() {
+    use common::{control_change, program_change, release, strike, tempo};
+    use midly::{MetaMessage, Smf, TrackEventKind::Meta};
+
+    let dir = tempfile::tempdir().unwrap();
+    let fake = common::fake_fluidsynth(dir.path());
+    let wav = dir.path().join("out.wav");
+    std::fs::write(&fake.renders, wave(&[1, 2, 3, 4])).unwrap();
+    let rig = common::fake_soundfont(&dir.path().join("chosen.sf2"));
+    let metre = (0, Meta(MetaMessage::TimeSignature(4, 2, 24, 8)));
+    let pulse = tempo(0, 500_000);
+    let bank = control_change(479, 0, 1);
+    let program = program_change(480, 40);
+    let expression = control_change(480, 11, 80);
+    let on = strike(480, 60);
+    let off = release(960, 60);
+    let take = common::build_state_tracks(
+        &dir.path().join("parallel.mid"),
+        &[vec![metre, pulse, program, expression], vec![bank, on, off]],
+    );
+    let mut smf = Smf::parse(&std::fs::read(&take).unwrap())
+        .unwrap()
+        .to_static();
+    smf.tracks[0].last_mut().unwrap().delta = midly::num::u28::new(0);
+    smf.save(&take).unwrap();
+    let original = std::fs::read(&take).unwrap();
+    for command in ["play", "render"] {
+        for bars in [false, true] {
+            let result = handoff(command, bars, &take, &rig, &fake.dir, &wav);
+            assert!(result.status.success(), "{command}, {bars}: {result:?}");
+            let handed = std::fs::read(&fake.handed).unwrap();
+            let smf = Smf::parse(&handed).unwrap();
+            let [track] = smf.tracks.as_slice() else {
+                panic!("{command}, {bars}: the Rig can read tracks out of order");
+            };
+            let actual: Vec<_> = track
+                .iter()
+                .scan(0, |tick, event| {
+                    *tick += event.delta.as_int();
+                    Some((*tick, event.kind))
+                })
+                .collect();
+            assert_eq!(
+                actual,
+                [
+                    metre,
+                    pulse,
+                    bank,
+                    program,
+                    expression,
+                    on,
+                    off,
+                    (1920, Meta(MetaMessage::EndOfTrack))
+                ],
+                "{command}, {bars}"
+            );
+            assert_eq!(std::fs::read(&take).unwrap(), original);
+        }
+    }
+}
+
 /// Two notes in a single Bar, with another track carrying its time signature.
 fn one_bar(path: &Path) -> PathBuf {
     common::build_state_tracks(
@@ -605,14 +672,17 @@ fn wrapped_and_extended_take_headers_reach_the_rig_as_a_standard_header() {
     extended[4..8].copy_from_slice(&8u32.to_be_bytes());
     extended.splice(14..14, [0, 0]);
 
-    for (filename, bytes) in [
-        ("wrapped.mid", riff_midi(&bare)),
-        ("extended.mid", extended),
-    ] {
-        let take = dir.path().join(filename);
-        std::fs::write(&take, bytes).unwrap();
-        for name in ["play", "render"] {
-            for bars in [false, true] {
+    for name in ["play", "render"] {
+        for bars in [false, true] {
+            let result = handoff(name, bars, &control, &rig, &fake.dir, &wav);
+            assert!(result.status.success(), "{name}, {bars}: {result:?}");
+            let control_events = common::event_stream(&fake.handed);
+            for (filename, bytes) in [
+                ("wrapped.mid", riff_midi(&bare)),
+                ("extended.mid", extended.clone()),
+            ] {
+                let take = dir.path().join(filename);
+                std::fs::write(&take, bytes).unwrap();
                 let result = handoff(name, bars, &take, &rig, &fake.dir, &wav);
                 assert!(
                     result.status.success(),
@@ -620,10 +690,7 @@ fn wrapped_and_extended_take_headers_reach_the_rig_as_a_standard_header() {
                 );
                 let handed = std::fs::read(&fake.handed).unwrap();
                 assert_eq!(&handed[..8], b"MThd\0\0\0\x06");
-                assert_eq!(
-                    common::event_stream(&fake.handed),
-                    common::event_stream(&control)
-                );
+                assert_eq!(common::event_stream(&fake.handed), control_events);
                 if name == "render" {
                     let json: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
                     assert_eq!(json["attribution"]["take_sha256"], sha256(&take));
@@ -1101,10 +1168,14 @@ fn a_path_replaced_during_render_cannot_split_the_digest_from_the_pcm() {
     use std::os::unix::fs::PermissionsExt;
 
     let dir = tempfile::tempdir().unwrap();
-    let a = Path::new(FIXTURE).canonicalize().unwrap();
-    let b = Path::new("fixtures/orchestrated.mid")
-        .canonicalize()
-        .unwrap();
+    let a = common::build_note_event_take(
+        &dir.path().join("source-a.mid"),
+        &[vec![(0, 0x90, 60, 96), (480, 0x80, 60, 0)]],
+    );
+    let b = common::build_note_event_take(
+        &dir.path().join("source-b.mid"),
+        &[vec![(0, 0x90, 67, 96), (480, 0x80, 67, 0)]],
+    );
     let input = dir.path().join("working.mid");
     let wave_a = dir.path().join("a.wav");
     let wave_b = dir.path().join("b.wav");

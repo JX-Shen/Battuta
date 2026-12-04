@@ -8,9 +8,15 @@ fn hands_the_take_and_the_rig_to_fluidsynth() {
     let dir = tempfile::tempdir().expect("temp dir");
     let fake = fake_fluidsynth(dir.path());
     let soundfont = common::fake_soundfont(&dir.path().join("chosen.sf2"));
+    let input = common::build_note_event_take(
+        &dir.path().join("one-track.mid"),
+        &[vec![(0, 0x90, 60, 96), (480, 0x80, 60, 0)]],
+    );
 
     let output = mid()
-        .args(["play", FIXTURE, "--rig"])
+        .arg("play")
+        .arg(&input)
+        .arg("--rig")
         .arg(&soundfont)
         .env("PATH", &fake.dir)
         .output()
@@ -23,11 +29,11 @@ fn hands_the_take_and_the_rig_to_fluidsynth() {
     assert_eq!(argv.len(), 5);
     let handed = Path::new(argv[4]);
     let bank = Path::new(argv[3]);
-    assert_ne!(handed, Path::new(FIXTURE));
+    assert_ne!(handed, input);
     assert_ne!(bank, soundfont);
     assert_eq!(
         common::event_stream(&fake.handed),
-        common::event_stream(Path::new(FIXTURE))
+        common::event_stream(&input)
     );
     assert_eq!(
         std::fs::read(&fake.bank).unwrap(),
@@ -371,12 +377,13 @@ fn a_bar_range_hands_fluidsynth_that_passage_and_nothing_else() {
         String::from_utf8_lossy(&played.output.stderr)
     );
 
-    let passage: Vec<u64> = common::notes(&common::inspect_json(std::path::Path::new(FIXTURE)))
+    let mut passage: Vec<u64> = common::notes(&common::inspect_json(std::path::Path::new(FIXTURE)))
         .iter()
         .map(|note| note["start"].as_u64().expect("start is a number"))
         .filter(|start| (5760..11520).contains(start))
         .map(|start| start - 5760)
         .collect();
+    passage.sort_unstable();
     assert_eq!(passage.len(), 18, "the fixture's Bars 5-8 hold 18 notes");
     assert_eq!(starts_handed(&played), passage);
 }

@@ -17,6 +17,8 @@
 
 use crate::error::{Error, Result};
 use crate::take::Take;
+use crate::track::with_delta_times;
+use midly::{Format, MetaMessage, Smf, TrackEventKind};
 use std::ffi::CString;
 use std::fs::File;
 use std::io;
@@ -104,7 +106,7 @@ pub(crate) struct TemporaryTake {
 }
 
 impl TemporaryTake {
-    /// Encode the checked event stream as a bare SMF for the Rig (#132).
+    /// Encode the checked event stream as a bare SMF for the Rig (#132, #145).
     pub(crate) fn holding(take: &Take, passage: Option<&Take>) -> Result<TemporaryTake> {
         let failed = |source| match passage {
             Some(_) => Error::PassageUnwritable(source),
@@ -113,7 +115,10 @@ impl TemporaryTake {
                 source,
             },
         };
-        let smf = passage.unwrap_or(take).smf()?;
+        let mut smf = passage.unwrap_or(take).smf()?;
+        if smf.tracks.len() > 1 {
+            interleave_tracks(&mut smf)?;
+        }
         let (file, writer) = TemporaryFile::private("battuta-take-", ".mid").map_err(failed)?;
         // Write into the registered file so an interruption removes it.
         smf.write_std(writer).map_err(failed)?;
@@ -123,6 +128,29 @@ impl TemporaryTake {
     pub(crate) fn path(&self) -> &Path {
         self.file.path()
     }
+}
+
+/// Hand due events to the Rig in Tick order, with one end at the latest track end (#145).
+fn interleave_tracks(smf: &mut Smf<'_>) -> Result<()> {
+    let end_of_track = TrackEventKind::Meta(MetaMessage::EndOfTrack);
+    let mut events = Vec::new();
+    let mut end = 0;
+    for track in &smf.tracks {
+        let mut tick = 0;
+        for event in track {
+            tick += event.delta.as_int();
+            if event.kind != end_of_track {
+                events.push((tick, event.kind));
+            }
+        }
+        end = end.max(tick);
+    }
+    // Stable sorting keeps the input's track order and each track's written order at ties.
+    events.sort_by_key(|(tick, _)| *tick);
+    events.push((end, end_of_track));
+    smf.header.format = Format::SingleTrack;
+    smf.tracks = vec![with_delta_times(events)?];
+    Ok(())
 }
 
 impl Drop for TemporaryFile {
