@@ -15,7 +15,7 @@ use crate::track::{invalid_track_ends, stated_by, valued, ChannelState, Statemen
 use crate::uncompared::{sysex_order_changed_at_tick, uncompared, Uncompared};
 use midly::{MetaMessage, MidiMessage, Smf, TrackEvent, TrackEventKind};
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::Path;
 
 /// A difference the Edit Set could not reproduce. Header-level differences
@@ -906,7 +906,7 @@ fn derive_channel_state(
         }
 
         let mut sets = Vec::new();
-        let mut removed = BTreeMap::<_, Vec<_>>::new();
+        let mut removed = BTreeMap::<_, VecDeque<_>>::new();
         for ((tick, statement), ChannelValues { before, after }) in addresses {
             let delete = match statement.state {
                 ChannelState::Controller(number) if before.len() == after.len() + 1 => Some(number),
@@ -940,7 +940,7 @@ fn derive_channel_state(
                     removed
                         .entry((statement, value))
                         .or_default()
-                        .push((tick, edits.len()));
+                        .push_back((tick, edits.len()));
                 }
                 edits.push(Edit::DeleteController {
                     track: track as i64,
@@ -955,7 +955,7 @@ fn derive_channel_state(
                     tick,
                     statement,
                     value,
-                    delete.is_none() && !remaining.is_empty(),
+                    if delete.is_none() { remaining.len() } else { 0 },
                 ));
             }
         }
@@ -964,23 +964,30 @@ fn derive_channel_state(
         // order the Edit Set asks for. Read that order from the target.
         sets.sort_unstable_by_key(|&(position, ..)| position);
         let mut moved = BTreeSet::new();
-        for (_, tick, statement, value, occupied) in sets {
+        for (_, tick, statement, value, held) in sets {
             // Setting an occupied preparation keeps its Rank. Moving the
             // removed statement places it before its reader (#120).
-            if occupied && corrections.contains(&(track, tick, statement)) {
+            if held > 0 && corrections.contains(&(track, tick, statement)) {
                 if let ChannelState::Controller(controller) = statement.state {
                     let sources = removed.entry((statement, value)).or_default();
-                    if let [(from, deletion)] = sources.as_slice() {
-                        moved.insert(*deletion);
+                    if let Some((from, deletion)) = sources.pop_front() {
+                        moved.insert(deletion);
                         edits.push(Edit::MoveController {
                             track: track as i64,
-                            tick: i64::from(*from),
+                            tick: i64::from(from),
                             channel: i64::from(statement.channel),
                             controller: i64::from(controller),
-                            delta_ticks: i64::from(tick) - i64::from(*from),
+                            delta_ticks: i64::from(tick) - i64::from(from),
                         });
-                        sources.clear();
                         continue;
+                    }
+                    if held == 1 && matches!(controller, 98..=101) {
+                        edits.push(Edit::DeleteController {
+                            track: track as i64,
+                            tick: i64::from(tick),
+                            channel: i64::from(statement.channel),
+                            controller: i64::from(controller),
+                        });
                     }
                 }
             }

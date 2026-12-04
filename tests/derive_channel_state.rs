@@ -283,3 +283,106 @@ fn a_moved_selector_can_replace_one_written_after_its_data_entry() {
         .success();
     assert_eq!(event_stream(&replay), event_stream(&after));
 }
+
+#[test]
+fn derive_replaces_a_sole_rpn_selector_at_its_readers_tick() {
+    use common::{build_state_tracks, control_change, event_stream};
+
+    let dir = tempfile::tempdir().unwrap();
+    let prefix = [control_change(0, 101, 0), control_change(0, 100, 1)];
+    let before = build_state_tracks(
+        &dir.path().join("before.mid"),
+        &[prefix
+            .into_iter()
+            .chain([control_change(10, 6, 76), control_change(10, 100, 2)])
+            .collect()],
+    );
+    let target = build_state_tracks(
+        &dir.path().join("target.mid"),
+        &[prefix
+            .into_iter()
+            .chain([control_change(10, 100, 2), control_change(10, 6, 76)])
+            .collect()],
+    );
+    let edits = dir.path().join("edits.json");
+    let output = dir.path().join("replay.mid");
+    let report = common::mid()
+        .args(["derive", "--json"])
+        .args([&before, &target])
+        .arg("-o")
+        .arg(&edits)
+        .output()
+        .unwrap();
+    assert!(report.status.success(), "{report:?}");
+    let report: serde_json::Value = serde_json::from_slice(&report.stdout).unwrap();
+    assert_eq!(report["replay"]["kind"], "event_for_event");
+    common::mid()
+        .arg("apply")
+        .args([&before, &edits])
+        .arg("-o")
+        .arg(&output)
+        .assert()
+        .success();
+    assert_eq!(event_stream(&output), event_stream(&target));
+}
+
+#[test]
+fn derive_chooses_one_of_two_same_value_rpn_sources() {
+    use common::{build_state_tracks, control_change, event_stream};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut source = vec![
+        control_change(0, 101, 0),
+        control_change(0, 100, 2),
+        control_change(10, 100, 1),
+        control_change(10, 6, 76),
+        control_change(10, 100, 1),
+    ];
+    let target = build_state_tracks(
+        &dir.path().join("target.mid"),
+        &[vec![
+            control_change(0, 101, 0),
+            control_change(10, 100, 1),
+            control_change(10, 100, 2),
+            control_change(10, 6, 76),
+        ]],
+    );
+    let edits = dir.path().join("edits.json");
+    let replay = dir.path().join("replay.mid");
+    for count in [1, 2] {
+        if count == 2 {
+            source.insert(2, control_change(5, 100, 2));
+        }
+        let before = build_state_tracks(
+            &dir.path().join("before.mid"),
+            std::slice::from_ref(&source),
+        );
+        let report = common::mid()
+            .args(["derive", "--json"])
+            .args([&before, &target])
+            .arg("-o")
+            .arg(&edits)
+            .output()
+            .unwrap();
+        assert!(report.status.success(), "{report:?}");
+        let report: serde_json::Value = serde_json::from_slice(&report.stdout).unwrap();
+        assert_eq!(report["replay"]["kind"], "event_for_event");
+        common::mid()
+            .arg("apply")
+            .args([&before, &edits])
+            .arg("-o")
+            .arg(&replay)
+            .assert()
+            .success();
+        assert_eq!(event_stream(&replay), event_stream(&target));
+        let set: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&edits).unwrap()).unwrap();
+        let relocation = set["edits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|edit| edit["kind"] == "move_controller")
+            .unwrap();
+        assert_eq!(relocation["tick"], 0);
+    }
+}
