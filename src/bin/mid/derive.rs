@@ -150,6 +150,7 @@ fn refusal(error: &Error, args: &Args) -> Option<Value> {
             }))
         }
         Error::DeriveInvalidTrackEnds { differences }
+        | Error::DeriveMatchedStrikeOrder { differences }
         | Error::DeriveUnreachable { differences }
         | Error::DeriveVerificationFailed { differences }
         | Error::DeriveReplayFailed { differences, .. } => {

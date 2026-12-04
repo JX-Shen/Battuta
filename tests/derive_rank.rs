@@ -813,3 +813,61 @@ fn a_refusal_keeps_only_the_differences_left_after_a_successful_repair() {
     );
     assert_eq!(std::fs::read(&edits).unwrap(), b"existing output");
 }
+
+#[test]
+fn derive_names_the_shared_correspondence_when_a_sostenuto_exchange_is_held() {
+    use common::{build_state_tracks, control_change, release};
+    use midly::{MidiMessage, TrackEventKind};
+
+    let dir = tempfile::tempdir().unwrap();
+    let strike = |pitch: u8, velocity: u8| {
+        (
+            10,
+            TrackEventKind::Midi {
+                channel: 0.into(),
+                message: MidiMessage::NoteOn {
+                    key: pitch.into(),
+                    vel: velocity.into(),
+                },
+            },
+        )
+    };
+    let pedal = control_change(10, 66, 127);
+    let before = build_state_tracks(
+        &dir.path().join("before.mid"),
+        &[vec![
+            strike(60, 80),
+            pedal,
+            strike(62, 90),
+            release(20, 60),
+            release(20, 62),
+        ]],
+    );
+    let target = build_state_tracks(
+        &dir.path().join("target.mid"),
+        &[vec![
+            strike(62, 80),
+            pedal,
+            strike(60, 90),
+            release(20, 62),
+            release(20, 60),
+        ]],
+    );
+    let edits = dir.path().join("edits.json");
+    let result = mid()
+        .args(["derive", "--json", "--tolerance", "1"])
+        .args([&before, &target])
+        .arg("-o")
+        .arg(&edits)
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "the shared note correspondence keeps these strike pitches",
+        ));
+    let report: Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
+    assert_eq!(
+        report["refusal"],
+        json!([{"kind":"event_order","track":0,"tick":10}])
+    );
+    assert!(!edits.exists());
+}

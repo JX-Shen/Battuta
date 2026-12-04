@@ -318,6 +318,13 @@ impl Verification<'_, '_> {
         if differences.is_empty() && blocked.differences.is_empty() {
             return Ok((edit_set, replay_precision(&re_read, target)));
         }
+        let matching_locks_strikes = edit_set
+            .edits
+            .iter()
+            .all(|edit| matches!(edit, Edit::SetVelocity { .. }))
+            && differences
+                .iter()
+                .any(|difference| exchanges_sostenuto_strikes(input, target, difference));
         if try_resizes && blocked.differences.is_empty() {
             let mut repairs = release_round_trips(
                 self.before_notes,
@@ -375,8 +382,39 @@ impl Verification<'_, '_> {
             return Err(Error::DeriveVerificationFailed { differences });
         }
         differences.extend(blocked.differences);
+        if matching_locks_strikes {
+            differences.sort_unstable();
+            return Err(Error::DeriveMatchedStrikeOrder { differences });
+        }
         Err(unreachable(differences))
     }
+}
+
+fn exchanges_sostenuto_strikes(
+    input: &Smf<'_>,
+    target: &Smf<'_>,
+    difference: &UnreachableDifference,
+) -> bool {
+    let UnreachableDifference {
+        kind: UnreachableKind::EventOrder,
+        track: Some(track),
+        tick: Some(tick),
+    } = *difference
+    else {
+        return false;
+    };
+    let (_, before) = events_at_site(&input.tracks[track], tick);
+    let (_, after) = events_at_site(&target.tracks[track], tick);
+    let (_, before) = departures(&before);
+    let (_, after) = departures(&after);
+    before.difference(&after).any(|(pair, pedal, note)| {
+        *pair == RankedPairKind::SostenutoAndStrike
+            && after
+                .difference(&before)
+                .any(|(new_pair, new_pedal, new_note)| {
+                    new_pair == pair && new_pedal == pedal && new_note != note
+                })
+    })
 }
 
 fn replay_precision(replay: &Smf<'_>, target: &Smf<'_>) -> ReplayPrecision {
