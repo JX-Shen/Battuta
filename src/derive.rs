@@ -943,7 +943,7 @@ struct ChannelValues {
 fn derive_channel_state(
     before: &Smf<'_>,
     after: &Smf<'_>,
-    corrections: &BTreeSet<ChannelAddress>,
+    corrections: &BTreeMap<ChannelAddress, ChannelCorrection>,
     edits: &mut Vec<Edit>,
 ) {
     for (track, (before, after)) in before.tracks.iter().zip(&after.tracks).enumerate() {
@@ -968,9 +968,18 @@ fn derive_channel_state(
         }
 
         let mut kept = BTreeMap::new();
+        // A Controller move replaces a statement at its destination. Use a
+        // Tick where neither Take states the damper on that channel.
+        let mut vacant_damper_ticks = [0i64; 16];
         for (&(tick, statement), values) in &addresses {
+            if statement.state == ChannelState::Controller(64) {
+                let vacant = &mut vacant_damper_ticks[usize::from(statement.channel)];
+                if *vacant == i64::from(tick) {
+                    *vacant += 1;
+                }
+            }
             if let ([before], [(_, after)]) = (values.before.as_slice(), values.after.as_slice()) {
-                if before == after && !corrections.contains(&(track, tick, statement)) {
+                if before == after && !corrections.contains_key(&(track, tick, statement)) {
                     kept.entry(statement).or_insert(tick);
                 }
             }
@@ -1009,6 +1018,7 @@ fn derive_channel_state(
                 _ => None,
             };
             let remaining = &before[..before.len() - usize::from(delete.is_some())];
+            let correction = corrections.get(&(track, tick, statement));
             let replacement =
                 if let Some((&(position, value), target_shadowed)) = after.split_last() {
                     let shadowed = remaining.split_last().map_or(&[][..], |(_, prefix)| prefix);
@@ -1019,9 +1029,8 @@ fn derive_channel_state(
                     {
                         continue;
                     }
-                    (remaining.last() != Some(&value)
-                        || corrections.contains(&(track, tick, statement)))
-                    .then_some((position, value))
+                    (remaining.last() != Some(&value) || correction.is_some())
+                        .then_some((position, value))
                 } else {
                     if !remaining.is_empty() {
                         continue;
@@ -1046,13 +1055,12 @@ fn derive_channel_state(
                 });
             }
             if let Some((position, value)) = replacement {
-                sets.push((
-                    position,
-                    tick,
-                    statement,
-                    value,
-                    if delete.is_none() { remaining.len() } else { 0 },
-                ));
+                let held = if delete.is_none() { remaining.len() } else { 0 };
+                // The return leg must leave no other statement to replace.
+                let move_damper = held == 1
+                    && remaining.last() == Some(&value)
+                    && correction == Some(&ChannelCorrection::MoveDamper);
+                sets.push((position, tick, statement, value, held, move_damper));
             }
         }
 
@@ -1060,11 +1068,27 @@ fn derive_channel_state(
         // order the Edit Set asks for. Read that order from the target.
         sets.sort_unstable_by_key(|&(position, ..)| position);
         let mut moved = BTreeSet::new();
-        for (_, tick, statement, value, held) in sets {
+        for (_, tick, statement, value, held, move_damper) in sets {
             // Setting an occupied preparation keeps its Rank. Moving the
             // removed statement places it before its reader (#120).
-            if held > 0 && corrections.contains(&(track, tick, statement)) {
+            if held > 0 && corrections.contains_key(&(track, tick, statement)) {
                 if let ChannelState::Controller(controller) = statement.state {
+                    let vacant = vacant_damper_ticks[usize::from(statement.channel)];
+                    if move_damper && vacant <= i64::from(u32::MAX) {
+                        // A repeated value keeps its Rank. Move the damper
+                        // through an unused Tick to place it again (#143).
+                        let distance = vacant - i64::from(tick);
+                        edits.extend([distance, -distance].map(|delta_ticks| {
+                            Edit::MoveController {
+                                track: track as i64,
+                                channel: i64::from(statement.channel),
+                                controller: i64::from(controller),
+                                tick: i64::from(tick),
+                                delta_ticks,
+                            }
+                        }));
+                        continue;
+                    }
                     let rpn_selector = matches!(controller, 100 | 101);
                     let sources = removed.entry((statement, value)).or_default();
                     let source = if rpn_selector || sources.len() == 1 {
@@ -1134,6 +1158,12 @@ fn set_channel_state(track: usize, tick: u32, statement: Statement, value: u8) -
 type ChannelAddress = (usize, u32, Statement);
 type EventAddress = (UnreachableKind, u8, u8);
 
+#[derive(PartialEq, Eq)]
+enum ChannelCorrection {
+    Restate,
+    MoveDamper,
+}
+
 fn planned_state_addresses(edits: &[Edit]) -> BTreeSet<(usize, u32, EventAddress)> {
     let mut addresses: BTreeSet<_> = edits
         .iter()
@@ -1196,8 +1226,11 @@ fn planned_state_addresses(edits: &[Edit]) -> BTreeSet<(usize, u32, EventAddress
 
 /// Read new counter-rule pairs and repairs of existing pairs independently
 /// of apply: an authored Edit Set can also land a new counter-rule pair (#91).
-fn rank_changes(before: &Smf<'_>, after: &Smf<'_>) -> (BTreeSet<ChannelAddress>, Vec<NewOrder>) {
-    let mut corrections = BTreeSet::new();
+fn rank_changes(
+    before: &Smf<'_>,
+    after: &Smf<'_>,
+) -> (BTreeMap<ChannelAddress, ChannelCorrection>, Vec<NewOrder>) {
+    let mut corrections = BTreeMap::new();
     let mut refusals = Vec::new();
     for (track, (before, after)) in before.tracks.iter().zip(&after.tracks).enumerate() {
         for (tick, (before, after)) in event_sites(before, after, |_, _, _, _| true) {
@@ -1209,14 +1242,14 @@ fn rank_changes(before: &Smf<'_>, after: &Smf<'_>) -> (BTreeSet<ChannelAddress>,
             corrections.extend(
                 gm_before
                     .difference(&gm_after)
-                    .map(|&statement| (track, tick, statement)),
+                    .map(|&statement| ((track, tick, statement), ChannelCorrection::Restate)),
             );
             let reset_before = reset_controllers(&before);
             let reset_after = reset_controllers(&after);
             corrections.extend(
                 reset_before
                     .difference(&reset_after)
-                    .map(|&statement| (track, tick, statement)),
+                    .map(|&statement| ((track, tick, statement), ChannelCorrection::Restate)),
             );
             let (_, old) = departures(&before);
             let (target_events, new) = departures(&after);
@@ -1229,12 +1262,11 @@ fn rank_changes(before: &Smf<'_>, after: &Smf<'_>) -> (BTreeSet<ChannelAddress>,
                 refusals.push(NewOrder { track, tick, pairs });
             }
             for &(pair, governing, governed) in old.difference(&new) {
-                let can_restate = pair.is_preparation()
-                    || matches!(
-                        pair,
-                        RankedPairKind::ProgramBeforeStrike | RankedPairKind::DamperAfterRelease
-                    );
-                if !can_restate
+                let move_damper = pair == RankedPairKind::DamperAfterRelease;
+                let can_correct = pair.is_preparation()
+                    || pair == RankedPairKind::ProgramBeforeStrike
+                    || move_damper;
+                if !can_correct
                     || !target_events.contains_key(&governing)
                     || !target_events.contains_key(&governed)
                 {
@@ -1245,15 +1277,22 @@ fn rank_changes(before: &Smf<'_>, after: &Smf<'_>) -> (BTreeSet<ChannelAddress>,
                     message: governing.message,
                 };
                 if let Some((statement, _)) = channel_statement(&event) {
-                    // Restating the last damper cannot move one it shadows.
-                    if pair == RankedPairKind::DamperAfterRelease
+                    // A damper Edit addresses the last one at the Tick.
+                    if move_damper
                         && after[target_events[&governing] + 1..]
                             .iter()
                             .any(|event| stated_by(event) == Some(statement))
                     {
                         continue;
                     }
-                    corrections.insert((track, tick, statement));
+                    let address = (track, tick, statement);
+                    if move_damper {
+                        corrections
+                            .entry(address)
+                            .or_insert(ChannelCorrection::MoveDamper);
+                    } else {
+                        corrections.insert(address, ChannelCorrection::Restate);
+                    }
                 }
             }
         }
@@ -1265,11 +1304,12 @@ fn rank_changes(before: &Smf<'_>, after: &Smf<'_>) -> (BTreeSet<ChannelAddress>,
                 order.pair == RankedPairKind::PortamentoAndStrike && order.after_state_first
             })
             .map(|order| {
-                (
+                let address = (
                     order.track,
                     order.tick,
                     Statement::controller(order.channel, crate::rank::PORTAMENTO),
-                )
+                );
+                (address, ChannelCorrection::Restate)
             }),
     );
     (corrections, refusals)

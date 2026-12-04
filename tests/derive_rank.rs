@@ -121,6 +121,38 @@ fn refuse_a_new_counter_rule_damper_order_even_if_the_edit_could_replay_it() {
 }
 
 #[test]
+fn a_damper_can_move_behind_an_unpaired_release() {
+    use common::{build_state_tracks, control_change, event_stream, release};
+
+    let dir = tempfile::tempdir().unwrap();
+    let earlier = control_change(479, 64, 0);
+    let damper = control_change(480, 64, 127);
+    let release = release(480, 60);
+    let later = control_change(481, 64, 0);
+    let before = build_state_tracks(
+        &dir.path().join("before.mid"),
+        &[vec![earlier, damper, release, later]],
+    );
+    let target = build_state_tracks(
+        &dir.path().join("target.mid"),
+        &[vec![earlier, release, damper, later]],
+    );
+    let edits = dir.path().join("edits.json");
+    derive(&before, &target, &edits)
+        .success()
+        .stdout(predicates::str::contains("event_for_event"));
+    let replay = dir.path().join("replay.mid");
+    mid()
+        .arg("apply")
+        .args([&before, &edits])
+        .arg("-o")
+        .arg(&replay)
+        .assert()
+        .success();
+    assert_eq!(event_stream(&replay), event_stream(&target));
+}
+
+#[test]
 fn stacked_strikes_keep_their_note_identities() {
     let dir = tempfile::tempdir().unwrap();
     let a = dir.path().join("a.mid");
