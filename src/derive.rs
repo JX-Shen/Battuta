@@ -300,7 +300,7 @@ impl Verification<'_, '_> {
                 .filter(|order| !order.carried(input, &re_read, &origins))
                 .map(|order| order.location()),
         );
-        let mut misplaced_controllers = BTreeSet::new();
+        let mut controller_order_mismatches = BTreeSet::new();
         let mut replay_differences = event_differences(
             &re_read,
             target,
@@ -313,9 +313,8 @@ impl Verification<'_, '_> {
                 }
             },
             |track, tick, statement| {
-                let address = (track, tick, statement);
-                if carried_controllers.contains_key(&address) {
-                    misplaced_controllers.insert(address);
+                if !carried_controllers.is_empty() {
+                    controller_order_mismatches.insert((track, tick, statement));
                 }
             },
         );
@@ -338,22 +337,44 @@ impl Verification<'_, '_> {
         if differences.is_empty() && blocked.differences.is_empty() {
             return Ok((edit_set, replay_precision(&re_read, target)));
         }
+        let misplaced_controllers: BTreeSet<_> = controller_order_mismatches
+            .iter()
+            .copied()
+            .filter(|address| carried_controllers.contains_key(address))
+            .collect();
         if blocked.differences.is_empty() && !misplaced_controllers.is_empty() {
             let takes = [input, &re_read, target];
-            let placements =
-                related_controller_placements(takes, misplaced_controllers, carried_controllers);
-            if !placements.is_empty() {
+            let mut attempted = BTreeSet::new();
+            let mut equivalent = None;
+            for links in [&misplaced_controllers, &controller_order_mismatches] {
+                let placements = related_controller_placements(
+                    target,
+                    &misplaced_controllers,
+                    links,
+                    carried_controllers,
+                );
+                if placements == attempted {
+                    continue;
+                }
                 let candidate =
                     add_controller_round_trips(&edit_set, &placements, carried_controllers, &takes);
-                if let Ok(verified) = self.replay(
+                attempted = placements;
+                match self.replay(
                     candidate,
                     structural.clone(),
                     blocked.clone(),
                     &BTreeMap::new(),
                     try_resizes,
                 ) {
-                    return Ok(verified);
+                    Ok(verified @ (_, ReplayPrecision::EventForEvent)) => return Ok(verified),
+                    Ok(verified) => {
+                        equivalent.get_or_insert(verified);
+                    }
+                    Err(_) => {}
                 }
+            }
+            if let Some(verified) = equivalent {
+                return Ok(verified);
             }
         }
         let matching_locks_strikes = edit_set
@@ -1190,77 +1211,34 @@ enum ChannelCorrection {
 
 /// A changed neighbour can need to return along with the mismatched pair (#143).
 fn related_controller_placements(
-    takes: [&Smf<'_>; 3],
-    mut placements: BTreeSet<ChannelAddress>,
+    target: &Smf<'_>,
+    misplaced: &BTreeSet<ChannelAddress>,
+    links: &BTreeSet<ChannelAddress>,
     carried: &BTreeMap<ChannelAddress, u8>,
 ) -> BTreeSet<ChannelAddress> {
-    let sites: BTreeSet<_> = placements
+    let mut placements = misplaced.clone();
+    let sites: BTreeSet<_> = misplaced
         .iter()
         .map(|&(track, tick, _)| (track, tick))
         .collect();
-    let mut history = None;
     for (track, tick) in sites {
-        let [source, current, target] =
-            takes.map(|take| events_at_site(&take.tracks[track], tick).1);
-        let mut candidates: Vec<_> = target
-            .iter()
-            .filter_map(|&event| {
-                let (statement, value) = channel_statement(&event)?;
-                let address = (track, tick, statement);
-                if carried.get(&address).is_none_or(|&old| old == value)
-                    && !placements.contains(&address)
-                {
-                    return None;
-                }
-                Some((address, event))
-            })
-            .collect();
-        let original: BTreeMap<_, _> = source.iter().filter_map(channel_statement).collect();
-        let final_values: BTreeMap<_, _> = target.iter().filter_map(channel_statement).collect();
-        let mut changes = [0; 16];
-        for (statement, value) in final_values {
-            if matches!(statement.state, ChannelState::Controller(_))
-                && original.get(&statement).is_some_and(|&old| {
-                    old != value || placements.contains(&(track, tick, statement))
-                })
-            {
-                changes[usize::from(statement.channel)] += 1;
-            }
-        }
-        if changes.into_iter().any(|count| count > 1) {
-            let mut blocked = controllers_crossing_readers(&source, &current, &target);
-            if candidates.iter().any(|&((_, _, statement), _)| {
-                statement.state == ChannelState::Controller(crate::rank::PORTAMENTO)
-                    && changes[usize::from(statement.channel)] > 1
-            }) {
-                let history = history
-                    .get_or_insert_with(|| crate::rank::history_order_changes(takes[1], takes[2]));
-                blocked.extend(history.iter().filter_map(|order| {
-                    (order.pair == RankedPairKind::PortamentoAndStrike
-                        && (order.track, order.tick) == (track, tick)
-                        && order.strike_is_in(&source))
-                    .then_some(Statement::controller(
-                        order.channel,
-                        crate::rank::PORTAMENTO,
-                    ))
-                }));
-            }
-            candidates.retain(|(address @ (_, _, statement), _)| {
-                if changes[usize::from(statement.channel)] > 1 && blocked.contains(statement) {
-                    placements.remove(address);
-                    return false;
-                }
-                true
-            });
-        }
-        let (mut placed, mut pending): (Vec<_>, Vec<_>) = candidates
-            .into_iter()
-            .partition(|(address, _)| placements.contains(address));
+        let (_, target_events) = events_at_site(&target.tracks[track], tick);
+        let candidates = target_events.into_iter().filter_map(|event| {
+            let (statement, value) = channel_statement(&event)?;
+            let address = (track, tick, statement);
+            (links.contains(&address) || carried.get(&address).is_some_and(|&old| old != value))
+                .then_some((address, event))
+        });
+        let (mut placed, mut pending): (Vec<_>, Vec<_>) =
+            candidates.partition(|(address, _)| placements.contains(address));
         let mut next = 0;
         while let Some(&(_, event)) = placed.get(next) {
             pending.retain(|&(address, other)| {
                 if crate::rank::midi_rank_pair(&event, &other).is_some() {
-                    placements.insert(address);
+                    // A mismatched reader can link two changed Controllers (#143).
+                    if carried.contains_key(&address) {
+                        placements.insert(address);
+                    }
                     placed.push((address, other));
                     false
                 } else {
@@ -1271,41 +1249,6 @@ fn related_controller_placements(
         }
     }
     placements
-}
-
-/// A multi-statement placement cannot cross an unchanged reader (#143).
-fn controllers_crossing_readers(
-    source: &[TrackEventKind<'_>],
-    current: &[TrackEventKind<'_>],
-    target: &[TrackEventKind<'_>],
-) -> BTreeSet<Statement> {
-    let (original_positions, _) = departures(source);
-    let (current_positions, old) = departures(current);
-    let (target_positions, new) = departures(target);
-    old.symmetric_difference(&new)
-        .flat_map(|&(pair, first, second)| [(pair, first, second), (pair, second, first)])
-        .filter_map(|(pair, state, reader)| {
-            if !pair.is_controller_reader(reader.message) {
-                return None;
-            }
-            let (current_state, current_reader) = (
-                *current_positions.get(&state)?,
-                *current_positions.get(&reader)?,
-            );
-            let (target_state, target_reader) = (
-                *target_positions.get(&state)?,
-                *target_positions.get(&reader)?,
-            );
-            let original_reader = *original_positions.get(&reader)?;
-            if (current_state < current_reader) == (target_state < target_reader)
-                || source[original_reader] != target[target_reader]
-                || current[current_reader] != target[target_reader]
-            {
-                return None;
-            }
-            stated_by(&target[target_state])
-        })
-        .collect()
 }
 
 /// Move and return a changed statement with its input origin intact (#143).

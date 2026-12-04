@@ -92,20 +92,6 @@ impl RankedPairKind {
         )
     }
 
-    /// Which participant reads a Controller in this causal pair (#143).
-    pub(crate) fn is_controller_reader(self, message: MidiMessage) -> bool {
-        matches!(
-            (self, Part::of(&message)),
-            (Self::BankSelectBeforeProgram, Some(Part::Program))
-                | (
-                    Self::ParameterSelectBeforeData,
-                    Some(Part::ParameterData(_))
-                )
-                | (Self::SostenutoAndStrike, Some(Part::Strike))
-                | (Self::ControllerOrder, Some(Part::ParameterData(96 | 97)))
-        )
-    }
-
     /// Whether this pair has a placement convention to report.
     pub fn has_placement_convention(self) -> bool {
         self.placement_order().is_some()
@@ -1471,25 +1457,6 @@ pub(crate) struct HistoryOrderChange {
     pub(crate) channel: u8,
     pub(crate) pair: RankedPairKind,
     pub(crate) after_state_first: bool,
-    strike: Statement,
-}
-
-impl HistoryOrderChange {
-    pub(crate) fn strike_is_in(&self, events: &[TrackEventKind<'_>]) -> bool {
-        events
-            .iter()
-            .filter(|&&event| {
-                matches!(
-                    event,
-                    TrackEventKind::Midi { channel, message: MidiMessage::NoteOn { key, vel } }
-                        if channel.as_int() == self.channel
-                            && Some(key.as_int()) == self.strike.key
-                            && i16::from(vel.as_int()) == self.strike.value
-                )
-            })
-            .nth(self.strike.occurrence)
-            .is_some()
-    }
 }
 
 /// Where replay flips a written pair that depends on earlier key history,
@@ -1510,7 +1477,7 @@ pub(crate) fn history_order_changes(
         };
         let (tick, channel, kind) = site;
         for (pair, relation) in claim.relations {
-            let (Participant::Statement(statement), Participant::Statement(strike)) = pair else {
+            let (Participant::Statement(statement), Participant::Statement(_)) = pair else {
                 continue;
             };
             let Some(new) = other.relations.get(&pair) else {
@@ -1525,7 +1492,6 @@ pub(crate) fn history_order_changes(
                     channel,
                     pair: kind,
                     after_state_first: new.first,
-                    strike,
                 });
             }
         }
