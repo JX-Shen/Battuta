@@ -169,8 +169,11 @@ impl<'a> PassageDisclosure<'a> {
     }
 }
 
-/// Check the source Take before preparing anything for playback or rendering.
-pub(crate) fn take_for_rig(path: &Path) -> Result<(Take, usize)> {
+/// Validate the source and prepare any requested passage before resolving the Rig.
+pub(crate) fn take_for_rig(
+    path: &Path,
+    bars: Option<BarRange>,
+) -> Result<(Take, Option<PreparedPassage>, usize)> {
     let take = Take::read(path)?;
     take.require_complete()?;
     take.require_shared_timeline()?;
@@ -196,11 +199,13 @@ pub(crate) fn take_for_rig(path: &Path) -> Result<(Take, usize)> {
             tick,
         });
     }
-    Ok((take, actual))
+    let passage = bars.map(|bars| take.prepare_passage(bars)).transpose()?;
+    check_rig_escapes(&take, passage.as_ref().map(|passage| &passage.take))?;
+    Ok((take, passage, actual))
 }
 
 /// FluidSynth refuses SMF F7 events, including continuations in its actual input (#109, #136).
-pub(crate) fn check_rig_escapes(source: &Take, passage: Option<&Take>) -> Result<()> {
+fn check_rig_escapes(source: &Take, passage: Option<&Take>) -> Result<()> {
     let smf = passage.unwrap_or(source).smf()?;
     for (track, events) in smf.tracks.iter().enumerate() {
         let mut tick = 0;
@@ -283,11 +288,8 @@ pub fn play_with_passage_disclosure(
     disclose: &mut dyn FnMut(&Rig),
     disclose_passage: &mut dyn FnMut(PassageDisclosure<'_>),
 ) -> Result<Audition> {
-    // The Take's format and the requested passage are decided before the Rig.
-    let (parsed, tracks) = take_for_rig(take)?;
-    let passage = bars.map(|bars| parsed.prepare_passage(bars)).transpose()?;
+    let (parsed, passage, tracks) = take_for_rig(take, bars)?;
     let selected = passage.as_ref().map(|passage| &passage.take);
-    check_rig_escapes(&parsed, selected)?;
     let rig = Rig::select(rig)?;
     let input = TemporaryTake::holding(&parsed, selected)?;
     let soundfont = rig.snapshot()?;

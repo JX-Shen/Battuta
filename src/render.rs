@@ -15,8 +15,8 @@ use crate::edit::same_file;
 use crate::error::{Error, Result};
 use crate::passage::{pedal_tail::sostenuto_sites, PassageNoteOverlap};
 use crate::rig::{
-    check_rig_escapes, check_track_count, fluidsynth_version, take_for_rig, PassageDisclosure,
-    PassageRigLimits, Rig, FLUIDSYNTH_2_6_0,
+    check_track_count, fluidsynth_version, take_for_rig, PassageDisclosure, PassageRigLimits, Rig,
+    FLUIDSYNTH_2_6_0,
 };
 use crate::temporary::{Synthesiser, TemporaryFile, TemporaryTake};
 use serde::Serialize;
@@ -113,13 +113,8 @@ pub fn render_with_passage_disclosure(
             input: take.to_path_buf(),
         });
     }
-    // The passage is cut before the Rig is resolved, as `play` cuts it, so a
-    // Bar range that cannot be honoured is refused in the same words whether or
-    // not a Rig is configured here.
-    let (parsed, tracks) = take_for_rig(take)?;
-    let passage = bars.map(|bars| parsed.prepare_passage(bars)).transpose()?;
+    let (parsed, passage, tracks) = take_for_rig(take, bars)?;
     let selected = passage.as_ref().map(|passage| &passage.take);
-    check_rig_escapes(&parsed, selected)?;
     let rig = Rig::select(rig)?;
     if same_file(&rig.soundfont, output) {
         return Err(Error::RenderOverInput {
