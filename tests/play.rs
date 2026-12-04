@@ -355,14 +355,6 @@ impl Playback {
     }
 }
 
-/// The Ticks the notes of the file FluidSynth was handed start on.
-fn starts_handed(playback: &Playback) -> Vec<u64> {
-    common::notes(&common::inspect_json(&playback.handed))
-        .iter()
-        .map(|note| note["start"].as_u64().expect("start is a number"))
-        .collect()
-}
-
 /// Bars 5–8 of the fixture and nothing else, moved to the front so that the
 /// passage starts when playback does. FluidSynth plays a file from the
 /// beginning and has no range playback, so a passage left at its original Ticks
@@ -377,15 +369,7 @@ fn a_bar_range_hands_fluidsynth_that_passage_and_nothing_else() {
         String::from_utf8_lossy(&played.output.stderr)
     );
 
-    let mut passage: Vec<u64> = common::notes(&common::inspect_json(std::path::Path::new(FIXTURE)))
-        .iter()
-        .map(|note| note["start"].as_u64().expect("start is a number"))
-        .filter(|start| (5760..11520).contains(start))
-        .map(|start| start - 5760)
-        .collect();
-    passage.sort_unstable();
-    assert_eq!(passage.len(), 18, "the fixture's Bars 5-8 hold 18 notes");
-    assert_eq!(starts_handed(&played), passage);
+    common::assert_fixture_bars_five_to_eight_strikes(&played.handed);
 }
 
 /// The passage is heard as the Take states it. One that lost its tempo would

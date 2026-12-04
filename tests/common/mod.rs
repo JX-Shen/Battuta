@@ -251,6 +251,22 @@ pub fn note_events(path: &Path) -> Vec<(u32, &'static str, u8)> {
     found
 }
 
+/// Check the strikes in the fixture's Bars 5–8, which cover [5760, 11520).
+pub fn assert_fixture_bars_five_to_eight_strikes(handed: &Path) {
+    let strikes = |path: &Path| {
+        note_events(path)
+            .into_iter()
+            .filter_map(|(tick, event, pitch)| (event == "strikes").then_some((tick, pitch)))
+    };
+    let mut expected: Vec<_> = strikes(Path::new(FIXTURE))
+        .filter(|&(tick, _)| (5760..11520).contains(&tick))
+        .map(|(tick, pitch)| (tick - 5760, pitch))
+        .collect();
+    expected.sort_by_key(|&(tick, _)| tick);
+    assert_eq!(expected.len(), 18);
+    assert_eq!(strikes(handed).collect::<Vec<_>>(), expected);
+}
+
 /// One track's events in file order, as (tick, what it does) — enough to see
 /// which of two events sharing a Tick the synthesiser meets first.
 pub fn events_of_track(path: &Path, track: usize) -> Vec<(u32, &'static str)> {

@@ -245,26 +245,14 @@ fn the_file_is_what_fluidsynth_wrote_with_the_attribution_after_it() {
     );
 }
 
-/// A passage is rendered as `play` plays one — the fixture's Bars 5-8 moved to
-/// the front — and the attribution says which passage it was.
+/// The fixture's Bars 5–8 are moved to the front, and the attribution names them.
 #[test]
-fn a_passage_is_handed_over_as_play_hands_it_and_named_in_the_file() {
+fn a_passage_is_handed_to_the_rig_and_named_in_the_file() {
     let dir = tempfile::tempdir().expect("temp dir");
     let rendered = render(dir.path(), &[FIXTURE, "--bars", "5:8"]);
     assert!(rendered.output.status.success(), "{}", rendered.stderr());
 
-    let mut passage: Vec<u64> = common::notes(&common::inspect_json(Path::new(FIXTURE)))
-        .iter()
-        .map(|note| note["start"].as_u64().unwrap())
-        .filter(|start| (5760..11520).contains(start))
-        .map(|start| start - 5760)
-        .collect();
-    passage.sort_unstable();
-    let handed: Vec<u64> = common::notes(&common::inspect_json(&rendered.handed))
-        .iter()
-        .map(|note| note["start"].as_u64().unwrap())
-        .collect();
-    assert_eq!(handed, passage);
+    common::assert_fixture_bars_five_to_eight_strikes(&rendered.handed);
     assert!(
         !Path::new(rendered.argv.last().unwrap()).exists(),
         "the temporary passage outlived the command"
@@ -798,41 +786,63 @@ fn riff_midi(bytes: &[u8]) -> Vec<u8> {
 
 #[test]
 fn wrapped_and_extended_take_headers_reach_the_rig_as_a_standard_header() {
+    use midly::{Format, Header, MetaMessage, Smf, Timing, TrackEventKind::Meta};
+
     let dir = tempfile::tempdir().unwrap();
     let fake = common::fake_fluidsynth(dir.path());
     let wav = dir.path().join("take.wav");
     std::fs::write(&fake.renders, wave(&[1, 2, 3, 4])).unwrap();
     let rig = common::fake_soundfont(&dir.path().join("chosen.sf2"));
-    let control = one_bar(&dir.path().join("control.mid"));
-    let bare = std::fs::read(&control).unwrap();
+    let plain = one_bar(&dir.path().join("plain.mid"));
+    let bare = std::fs::read(&plain).unwrap();
     let mut extended = bare.clone();
     extended[4..8].copy_from_slice(&8u32.to_be_bytes());
     extended.splice(14..14, [0, 0]);
+    let wrapped_path = dir.path().join("wrapped.mid");
+    let extended_path = dir.path().join("extended.mid");
+    std::fs::write(&wrapped_path, riff_midi(&bare)).unwrap();
+    std::fs::write(&extended_path, extended).unwrap();
+
+    let expected = [
+        (0, Meta(MetaMessage::TimeSignature(4, 2, 24, 8))),
+        common::strike(120, 60),
+        common::release(480, 60),
+        common::strike(960, 67),
+        common::release(1440, 67),
+        (1920, Meta(MetaMessage::EndOfTrack)),
+    ];
 
     for name in ["play", "render"] {
         for bars in [false, true] {
-            let result = handoff(name, bars, &control, &rig, &fake.dir, &wav);
-            assert!(result.status.success(), "{name}, {bars}: {result:?}");
-            let control_events = common::event_stream(&fake.handed);
-            for (filename, bytes) in [
-                ("wrapped.mid", riff_midi(&bare)),
-                ("extended.mid", extended.clone()),
-            ] {
-                let take = dir.path().join(filename);
-                std::fs::write(&take, bytes).unwrap();
-                let result = handoff(name, bars, &take, &rig, &fake.dir, &wav);
+            for take in [&plain, &wrapped_path, &extended_path] {
+                let result = handoff(name, bars, take, &rig, &fake.dir, &wav);
                 assert!(
                     result.status.success(),
-                    "{name}, {filename}, {bars}: {result:?}"
+                    "{name}, {take:?}, {bars}: {result:?}"
                 );
                 let handed = std::fs::read(&fake.handed).unwrap();
                 assert_eq!(&handed[..8], b"MThd\0\0\0\x06");
-                assert_eq!(common::event_stream(&fake.handed), control_events);
+                let smf = Smf::parse(&handed).unwrap();
+                assert_eq!(
+                    smf.header,
+                    Header::new(Format::SingleTrack, Timing::Metrical(480.into()))
+                );
+                let [track] = smf.tracks.as_slice() else {
+                    panic!("{name}, {take:?}, {bars}: expected a single track");
+                };
+                let events: Vec<_> = track
+                    .iter()
+                    .scan(0, |tick, event| {
+                        *tick += event.delta.as_int();
+                        Some((*tick, event.kind))
+                    })
+                    .collect();
+                assert_eq!(events, expected, "{name}, {take:?}, {bars}");
                 if name == "render" {
                     let json: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
-                    assert_eq!(json["attribution"]["take_sha256"], sha256(&take));
+                    assert_eq!(json["attribution"]["take_sha256"], sha256(take));
                     let audio = std::fs::read(&wav).unwrap();
-                    assert!(info(&audio, b"ICMT").unwrap().contains(&sha256(&take)));
+                    assert!(info(&audio, b"ICMT").unwrap().contains(&sha256(take)));
                 }
             }
         }
