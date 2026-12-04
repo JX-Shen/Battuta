@@ -227,6 +227,74 @@ fn beethoven_restatement_compares_the_parameter_that_receives_it() {
 }
 
 #[test]
+fn same_tick_restatement_of_the_selected_coarse_value_adds_no_difference() {
+    use common::{build_state_tracks, control_change, release, strike};
+
+    let dir = tempfile::tempdir().unwrap();
+    let take = |name, order| {
+        let mut events = vec![
+            control_change(0, 101, 0),
+            control_change(0, 100, 2),
+            control_change(0, 6, 64),
+        ];
+        events.extend(order);
+        events.extend([strike(20, 60), release(500, 60)]);
+        build_state_tracks(&dir.path().join(name), &[events])
+    };
+    let select = control_change(10, 100, 2);
+    let data = control_change(10, 6, 64);
+    let before = take("before.mid", [select, data]);
+    let after = take("after.mid", [data, select]);
+    let comparison = diff(&before, &after);
+    assert_eq!(comparison["parameters"], json!([]));
+    assert_eq!(comparison["rank_disagreements"], json!([]));
+    assert_eq!(
+        common::human_output(&["diff", before.to_str().unwrap(), after.to_str().unwrap()]).trim(),
+        "no differences"
+    );
+}
+
+#[test]
+fn same_tick_reselection_to_a_different_recipient_keeps_the_order_comparison() {
+    use common::{build_state_tracks, control_change, release, strike};
+
+    let dir = tempfile::tempdir().unwrap();
+    let take = |name, order| {
+        let mut events = vec![
+            control_change(0, 101, 0),
+            control_change(0, 100, 2),
+            control_change(0, 6, 64),
+            control_change(5, 100, 1),
+            control_change(5, 6, 64),
+        ];
+        events.extend(order);
+        events.extend([strike(20, 60), release(500, 60)]);
+        build_state_tracks(&dir.path().join(name), &[events])
+    };
+    for value in [64, 65] {
+        let select = control_change(10, 100, 2);
+        let data = control_change(10, 6, value);
+        let before = take("before.mid", [select, data]);
+        let after = take("after.mid", [data, select]);
+        let comparison = diff(&before, &after);
+        let ranks = comparison["rank_disagreements"].as_array().unwrap();
+        assert_eq!(ranks.len(), 1);
+        assert_eq!(ranks[0]["pair"], "parameter_select_before_data");
+        assert_eq!(ranks[0]["tick"], 10);
+        let parameters = comparison["parameters"].as_array().unwrap();
+        if value == 64 {
+            assert!(parameters.is_empty(), "both recipients held MSB 64");
+        } else {
+            assert_eq!(parameters.len(), 2);
+            assert_eq!(parameters[0]["parameter"]["lsb"], 1);
+            assert_eq!(parameters[0]["after"], json!({"msb": 65, "lsb": null}));
+            assert_eq!(parameters[1]["parameter"]["lsb"], 2);
+            assert_eq!(parameters[1]["before"], json!({"msb": 65, "lsb": null}));
+        }
+    }
+}
+
+#[test]
 fn repeat_increment_and_decrement_each_change_the_coarse_value() {
     use common::{build_state_tracks, control_change, release, strike};
     let dir = tempfile::tempdir().unwrap();

@@ -15,7 +15,9 @@
 
 use crate::error::Result;
 use crate::note::{Note, NoteId};
-use crate::parameter::{Operation as ParameterOperation, Selection as ParameterSelection};
+use crate::parameter::{
+    Analysis as ParameterAnalysis, Operation as ParameterOperation, Selection as ParameterSelection,
+};
 use crate::take::Take;
 use crate::{Parameter, ParameterKind, ParameterTarget};
 use midly::{num::u7, MidiMessage, TrackEventKind};
@@ -1458,8 +1460,8 @@ pub(crate) fn history_order_changes(
     if before.tracks == after.tracks {
         return BTreeSet::new();
     }
-    let mine = claims(before, &[], true);
-    let theirs = claims(after, &[], true);
+    let mine = claims(before, &[], true, None);
+    let theirs = claims(after, &[], true, None);
     let mut changes = BTreeSet::new();
     for (site, claim) in mine {
         let Some(other) = theirs.get(&site) else {
@@ -1502,6 +1504,7 @@ struct Claim {
 struct Relation {
     first: bool,
     causal: bool,
+    restated_parameter: Option<Parameter>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -1510,7 +1513,12 @@ enum Participant {
     Note(usize),
 }
 
-fn claims(smf: &midly::Smf<'_>, notes: &[Note], history_only: bool) -> Claims {
+fn claims(
+    smf: &midly::Smf<'_>,
+    notes: &[Note],
+    history_only: bool,
+    parameters: Option<&ParameterAnalysis>,
+) -> Claims {
     let keys = KeyHistory::read(smf);
     let note_events: BTreeMap<_, _> = notes
         .iter()
@@ -1665,9 +1673,19 @@ fn claims(smf: &midly::Smf<'_>, notes: &[Note], history_only: bool) -> Claims {
                 }
                 let first = at < other_at;
                 claim.follows_convention &= pair.placement_order() == Some(first);
-                claim
-                    .relations
-                    .insert((state, note), Relation { first, causal });
+                let restated_parameter = if pair == RankedPairKind::ParameterSelectBeforeData {
+                    parameters.and_then(|read| read.restated_parameter(track, other_at))
+                } else {
+                    None
+                };
+                claim.relations.insert(
+                    (state, note),
+                    Relation {
+                        first,
+                        causal,
+                        restated_parameter,
+                    },
+                );
             },
         );
     }
@@ -1694,9 +1712,10 @@ pub(crate) fn rank_differences(
     after_notes: &[Note],
     matched_to: &[Option<usize>],
     programs: [&crate::program::ProgramHistory; 2],
+    parameters: [&ParameterAnalysis; 2],
 ) -> Result<RankDifferences> {
-    let before_claims = claims(&before.smf()?, before_notes, false);
-    let after_claims = claims(&after.smf()?, after_notes, false);
+    let before_claims = claims(&before.smf()?, before_notes, false, Some(parameters[0]));
+    let after_claims = claims(&after.smf()?, after_notes, false, Some(parameters[1]));
     let matched = |participant| match participant {
         Participant::Note(index) => matched_to[index].map(Participant::Note),
         Participant::Statement(_) => Some(participant),
@@ -1785,6 +1804,12 @@ pub(crate) fn rank_differences(
                 if same_strike_program(note, after_note) {
                     continue;
                 }
+            }
+            // The matched Data Entry only restates the same parameter in both Takes (#148).
+            if before.restated_parameter.is_some()
+                && before.restated_parameter == after.restated_parameter
+            {
+                continue;
             }
             if !before.causal && !after.causal {
                 if let (RankedPairKind::ReleaseAndStrike, Participant::Statement(release)) =

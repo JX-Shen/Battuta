@@ -629,7 +629,9 @@ pub fn diff(before: &Take, after: &Take, tolerance: Option<u32>) -> Result<Diff>
         ]
     });
     let (rank, bend, program, strikes, controller, tempo, unranked_state_sites) =
-        if let Some([mine, theirs]) = &program_histories {
+        if let (Some([mine, theirs]), Some([before_parameters, after_parameters])) =
+            (&program_histories, &parameter_readings)
+        {
             (
                 crate::rank::rank_differences(
                     before,
@@ -638,6 +640,7 @@ pub fn diff(before: &Take, after: &Take, tolerance: Option<u32>) -> Result<Diff>
                     &after_notes,
                     &matched_to,
                     [mine, theirs],
+                    [before_parameters, after_parameters],
                 )?,
                 bend_differences(before, after)?,
                 program_differences(mine, theirs),

@@ -307,6 +307,17 @@ struct Channel {
 struct Outcome {
     target: ParameterTarget,
     covered: bool,
+    restates: bool,
+}
+
+impl Outcome {
+    fn unresolved(target: ParameterTarget) -> Self {
+        Self {
+            target,
+            covered: false,
+            restates: false,
+        }
+    }
 }
 
 fn agree<T: Copy + Eq>(before: Option<T>, after: Option<T>) -> Option<T> {
@@ -332,12 +343,14 @@ impl Channel {
             _ => {}
         }
         let target = self.selection.target();
+        let mut restates = false;
         let covered = match target {
             ParameterTarget::Selected { parameter } => {
                 let current = self.values.entry(parameter).or_default();
                 match operation {
                     Operation::Entry { part, value } => {
                         if part == 0 || !parameter.msb_only() {
+                            restates = current.0[part] == Byte::Known(value);
                             current.0[part] = Byte::Known(value);
                         }
                         true
@@ -362,7 +375,11 @@ impl Channel {
                 false
             }
         };
-        Some(Outcome { target, covered })
+        Some(Outcome {
+            target,
+            covered,
+            restates,
+        })
     }
 
     fn end_written_values(&mut self) {
@@ -506,9 +523,11 @@ impl Orders {
                 if prior.target != outcome.target {
                     prior.target = ParameterTarget::Undeterminable;
                     prior.covered = false;
+                    prior.restates = false;
                     self.unranked.insert(event.source);
                 }
                 prior.covered &= outcome.covered;
+                prior.restates &= outcome.restates;
             }
             let previous = std::mem::replace(&mut tracks[track], tail);
             self.visit(&next, tracks, remaining)?;
@@ -521,7 +540,7 @@ impl Orders {
 #[derive(Default)]
 pub(crate) struct Analysis {
     values: BTreeMap<Address, Vec<(u32, Value)>>,
-    targets: BTreeMap<Source, ParameterTarget>,
+    outcomes: BTreeMap<Source, Outcome>,
     covered: BTreeSet<Source>,
     unranked: BTreeSet<Source>,
 }
@@ -566,9 +585,10 @@ impl Analysis {
                 };
                 if smf.header.format == Format::Sequential {
                     if operation.is_data() {
-                        analysis
-                            .targets
-                            .insert(source, ParameterTarget::Undeterminable);
+                        analysis.record_outcome(
+                            source,
+                            Outcome::unresolved(ParameterTarget::Undeterminable),
+                        );
                     }
                 } else {
                     moments
@@ -628,8 +648,14 @@ impl Analysis {
                 return;
             }
         } else {
+            let mut all_restate = true;
             for &Event { source, operation } in events {
-                if let Some(outcome) = state.receive(operation) {
+                if let Some(mut outcome) = state.receive(operation) {
+                    if !one_track {
+                        // Any track could have been first among these identical writes.
+                        all_restate &= outcome.restates;
+                        outcome.restates = all_restate;
+                    }
                     self.record_outcome(source, outcome);
                 }
             }
@@ -644,7 +670,7 @@ impl Analysis {
     }
 
     fn record_outcome(&mut self, source: Source, outcome: Outcome) {
-        self.targets.insert(source, outcome.target);
+        self.outcomes.insert(source, outcome);
         if outcome.covered && !self.unranked.contains(&source) {
             self.covered.insert(source);
         }
@@ -668,12 +694,25 @@ impl Analysis {
         }
         for event in events.iter().filter(|event| event.operation.is_data()) {
             self.unranked.insert(event.source);
-            self.targets.insert(event.source, state.selection.target());
+            self.record_outcome(event.source, Outcome::unresolved(state.selection.target()));
         }
     }
 
     pub(crate) fn target(&self, track: usize, event: usize) -> Option<ParameterTarget> {
-        self.targets.get(&(track, event)).copied()
+        self.outcomes
+            .get(&(track, event))
+            .map(|outcome| outcome.target)
+    }
+
+    pub(crate) fn restated_parameter(&self, track: usize, event: usize) -> Option<Parameter> {
+        match self.outcomes.get(&(track, event))? {
+            Outcome {
+                target: ParameterTarget::Selected { parameter },
+                restates: true,
+                ..
+            } => Some(*parameter),
+            _ => None,
+        }
     }
 
     pub(crate) fn covered(&self, track: usize, event: usize) -> bool {
