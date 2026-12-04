@@ -1093,7 +1093,7 @@ fn derive_channel_state(
                         });
                         continue;
                     }
-                    if held == 1 && rpn_selector {
+                    if held == 1 && (rpn_selector || controller == crate::rank::PORTAMENTO) {
                         edits.push(Edit::DeleteController {
                             track: track as i64,
                             tick: i64::from(tick),
@@ -1268,6 +1268,20 @@ fn rank_changes(before: &Smf<'_>, after: &Smf<'_>) -> (BTreeSet<ChannelAddress>,
             }
         }
     }
+    corrections.extend(
+        crate::rank::history_order_changes(before, after)
+            .into_iter()
+            .filter(|order| {
+                order.pair == RankedPairKind::PortamentoAndStrike && order.after_state_first
+            })
+            .map(|order| {
+                (
+                    order.track,
+                    order.tick,
+                    Statement::controller(order.channel, crate::rank::PORTAMENTO),
+                )
+            }),
+    );
     (corrections, refusals)
 }
 
@@ -1411,7 +1425,9 @@ fn release_round_trips(
             {
                 event.kind = *kind;
             }
-            !crate::rank::release_order_changes(&take, target).contains(&(track, tick))
+            !crate::rank::history_order_changes(&take, target)
+                .iter()
+                .any(|order| order.track == track && order.tick == tick)
         };
         let Some(indices) = releases_to_front(
             &current,
@@ -1654,8 +1670,9 @@ fn event_differences(
                 UnreachableDifference::at(kind, track, tick)
             }),
     );
-    for (track, tick) in crate::rank::release_order_changes(before, after) {
-        let difference = UnreachableDifference::at(UnreachableKind::EventOrder, track, tick);
+    for order in crate::rank::history_order_changes(before, after) {
+        let difference =
+            UnreachableDifference::at(UnreachableKind::EventOrder, order.track, order.tick);
         if !differences.contains(&difference) {
             differences.push(difference);
         }

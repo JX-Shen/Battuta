@@ -1855,6 +1855,122 @@ fn single_track_rank_take(
     path
 }
 
+fn portamento_take(
+    path: &std::path::Path,
+    earlier_release: u32,
+    initial_switch: u8,
+    (switch_first, value): (bool, u8),
+) -> std::path::PathBuf {
+    use common::{control_change, release, strike};
+
+    let mut events = vec![
+        control_change(0, 5, 32),
+        control_change(0, 37, 0),
+        control_change(0, 65, initial_switch),
+        strike(240, 60),
+    ];
+    let mut same_tick = [control_change(480, 65, value), strike(480, 67)];
+    if !switch_first {
+        same_tick.swap(0, 1);
+    }
+    events.extend(same_tick);
+    events.extend([release(earlier_release, 60), release(960, 67)]);
+    events.sort_by_key(|event| event.0);
+    single_track_rank_take(path, events)
+}
+
+#[test]
+fn the_portamento_switch_ranks_against_a_strike_when_another_key_is_held() {
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let take = |name, release, initial, switch_first, value| {
+        portamento_take(
+            &dir.path().join(name),
+            release,
+            initial,
+            (switch_first, value),
+        )
+    };
+    let switch = take("switch-first.mid", 720, 0, true, 127);
+    let strike = take("strike-first.mid", 720, 0, false, 127);
+    for (before, after, before_state_first) in [(&switch, &strike, true), (&strike, &switch, false)]
+    {
+        let result = diff_json(before, after);
+        assert_eq!(result["controllers"], json!([]));
+        let sites = result["rank_disagreements"].as_array().unwrap();
+        assert_eq!(sites.len(), 1);
+        assert_eq!(sites[0]["pair"], "portamento_and_strike");
+        assert_eq!(sites[0]["tick"], 480);
+        assert_eq!(sites[0]["channel"], 0);
+        assert_eq!(sites[0]["relations"][0]["statement"]["track"], 0);
+        assert_eq!(sites[0]["relations"][0]["statement"]["controller"], 65);
+        assert_eq!(sites[0]["relations"][0]["before_note"], "t0:c0:p67:s480:n0");
+        assert_eq!(
+            sites[0]["relations"][0]["before_state_first"],
+            before_state_first
+        );
+        assert!(diff(before, after).contains("portamento and strike"));
+    }
+    assert_eq!(diff(&switch, &switch).trim(), "no differences");
+    for (release, initial) in [(360, 0), (720, 127)] {
+        let a = take("control-switch-first.mid", release, initial, true, 127);
+        let b = take("control-strike-first.mid", release, initial, false, 127);
+        assert_eq!(diff(&a, &b).trim(), "no differences");
+    }
+    let changed = take("changed-value.mid", 720, 0, true, 64);
+    let result = diff_json(&switch, &changed);
+    assert_eq!(result["rank_disagreements"], json!([]));
+    assert_eq!(result["controllers"][0]["controller"], 65);
+}
+
+#[test]
+fn derive_verifies_the_portamento_switch_order_only_where_a_key_overlaps() {
+    use serde_json::{json, Value};
+
+    let dir = tempfile::tempdir().unwrap();
+    for earlier_release in [720, 360] {
+        let a = portamento_take(&dir.path().join("a.mid"), earlier_release, 0, (true, 127));
+        let b = portamento_take(&dir.path().join("b.mid"), earlier_release, 0, (false, 127));
+        for (before, after, switch_first) in [(&a, &b, false), (&b, &a, true)] {
+            let edits = dir.path().join("edits.json");
+            let result = common::mid()
+                .args(["derive", "--json"])
+                .args([before, after])
+                .arg("-o")
+                .arg(&edits)
+                .output()
+                .unwrap();
+            let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+            if earlier_release == 720 && !switch_first {
+                assert_eq!(result.status.code(), Some(1), "{report}");
+                assert_eq!(
+                    report["refusal"],
+                    json!([{"kind":"event_order","track":0,"tick":480}])
+                );
+                assert!(!edits.exists());
+            } else {
+                assert!(result.status.success(), "{report}");
+                if earlier_release == 720 {
+                    let replay = dir.path().join("replay.mid");
+                    common::mid()
+                        .arg("apply")
+                        .args([before, &edits])
+                        .arg("-o")
+                        .arg(&replay)
+                        .assert()
+                        .success();
+                    assert_eq!(report["replay"]["kind"], "event_for_event");
+                    assert_eq!(common::event_stream(&replay), common::event_stream(after));
+                } else {
+                    assert_eq!(report["replay"]["kind"], "rank_equivalent");
+                }
+                std::fs::remove_file(edits).unwrap();
+            }
+        }
+    }
+}
+
 #[test]
 fn apply_resolves_carried_strikes_after_a_later_edit_vacates_the_pitch() {
     use common::{control_change, event_stream, release, strike};

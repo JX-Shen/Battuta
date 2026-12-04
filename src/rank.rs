@@ -22,6 +22,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 const DAMPER: u8 = 64;
+pub(crate) const PORTAMENTO: u8 = 65;
 const SOSTENUTO: u8 = 66;
 const ALL_SOUND_OFF: u8 = 120;
 const ALL_NOTES_OFF: u8 = 123;
@@ -69,6 +70,8 @@ pub enum RankedPairKind {
     ControllerOrder,
     /// An unheld key’s release and strike at the same Tick. #111.
     ReleaseAndStrike,
+    /// A portamento switch and a strike while another key is held. #134.
+    PortamentoAndStrike,
 }
 
 impl RankedPairKind {
@@ -114,6 +117,7 @@ impl RankedPairKind {
             RankedPairKind::ControllerResetOrder => "controller reset and statement",
             RankedPairKind::ControllerOrder => "controller order",
             RankedPairKind::ReleaseAndStrike => "release and strike of the same key",
+            RankedPairKind::PortamentoAndStrike => "portamento and strike",
         }
     }
 
@@ -137,6 +141,7 @@ impl RankedPairKind {
             | RankedPairKind::ControllerResetOrder => "controller reset",
             RankedPairKind::ControllerOrder => "controller statement",
             RankedPairKind::ReleaseAndStrike => "release",
+            RankedPairKind::PortamentoAndStrike => "portamento switch",
         }
     }
 
@@ -148,6 +153,7 @@ impl RankedPairKind {
             | Self::AllSoundOffAndStrike
             | Self::AllNotesOffAndStrike
             | Self::SostenutoAndStrike
+            | Self::PortamentoAndStrike
             | Self::ReleaseAndStrike => "strikes",
             Self::DamperAfterRelease | Self::SostenutoAndRelease => "releases",
             Self::BankSelectBeforeProgram => "program changes",
@@ -295,7 +301,7 @@ const RESET_CONTROLLERS: [(u8, u8); 10] = [
     (1, 0),
     (11, 127),
     (DAMPER, 0),
-    (65, 0),
+    (PORTAMENTO, 0),
     (SOSTENUTO, 0),
     (67, 0),
     (98, 127),
@@ -902,7 +908,12 @@ fn pairs<T>(
             Excluded((channel, part)),
             Included((channel, Part::Release)),
         )) {
-            if !part.could_order(other) && (part, other) != (Part::Strike, Part::Release) {
+            if !part.could_order(other)
+                && !matches!(
+                    (part, other),
+                    (Part::Strike, Part::Release) | (Part::Controller(PORTAMENTO), Part::Strike)
+                )
+            {
                 continue;
             }
             for &(first_message, ref a) in first {
@@ -926,16 +937,19 @@ fn pairs<T>(
 /// addressed statement, whichever of the two an Edit wrote.
 #[derive(Default)]
 pub(crate) struct KeyHistory {
-    notes: BTreeMap<(u8, u8), BTreeMap<u32, Vec<KeyWrite>>>,
-    cuts: BTreeMap<u8, BTreeMap<u32, Vec<KeyWrite>>>,
+    notes: BTreeMap<(u8, u8), SwitchHistory>,
+    cuts: BTreeMap<u8, SwitchHistory>,
+    portamento: BTreeMap<u8, SwitchHistory>,
     sequential: bool,
 }
 
+type SwitchHistory = BTreeMap<u32, Vec<SwitchWrite>>;
+
 #[derive(Clone, Copy)]
-struct KeyWrite {
+struct SwitchWrite {
     track: usize,
     order: usize,
-    held: bool,
+    on: bool,
 }
 
 impl KeyHistory {
@@ -959,7 +973,7 @@ impl KeyHistory {
             return;
         };
         let channel = channel.as_int();
-        let (history, held) = match message {
+        let (history, on) = match message {
             MidiMessage::NoteOn { key, vel } => (
                 self.notes.entry((channel, key.as_int())).or_default(),
                 vel.as_int() != 0,
@@ -968,6 +982,15 @@ impl KeyHistory {
                 self.notes.entry((channel, key.as_int())).or_default(),
                 false,
             ),
+            MidiMessage::Controller { controller, value } if controller.as_int() == PORTAMENTO => (
+                self.portamento.entry(channel).or_default(),
+                value.as_int() >= 64,
+            ),
+            MidiMessage::Controller { controller, .. }
+                if controller.as_int() == crate::controller::RESET_ALL_CONTROLLERS =>
+            {
+                (self.portamento.entry(channel).or_default(), false)
+            }
             MidiMessage::Controller { controller, .. }
                 if matches!(
                     Part::controller(controller.as_int()),
@@ -981,7 +1004,7 @@ impl KeyHistory {
         history
             .entry(tick)
             .or_default()
-            .push(KeyWrite { track, order, held });
+            .push(SwitchWrite { track, order, on });
     }
 
     /// Whether the history supplies an unheld key before the pair (#111, #133).
@@ -997,7 +1020,7 @@ impl KeyHistory {
             return false;
         }
         let histories = [self.notes.get(&(channel, key)), self.cuts.get(&channel)];
-        let mut prefix = BTreeMap::<usize, KeyWrite>::new();
+        let mut prefix = BTreeMap::<usize, SwitchWrite>::new();
         let mut another_track_strikes = false;
         for write in histories
             .into_iter()
@@ -1020,7 +1043,7 @@ impl KeyHistory {
                         *latest = *write;
                     }
                 }
-                None if write.held => another_track_strikes = true,
+                None if write.on => another_track_strikes = true,
                 // The earlier events of this track can run up to this release
                 // before either member of the pair. Its place is open (#133).
                 None => return true,
@@ -1031,37 +1054,106 @@ impl KeyHistory {
             return false;
         }
         if !prefix.is_empty() {
-            return prefix.values().all(|write| !write.held);
+            return prefix.values().all(|write| !write.on);
         }
 
+        self.earlier_writes(histories, tick, first.0)
+            .values()
+            .all(|write| !write.on)
+    }
+
+    fn earlier_writes(
+        &self,
+        histories: [Option<&SwitchHistory>; 2],
+        tick: u32,
+        track: usize,
+    ) -> BTreeMap<usize, SwitchWrite> {
         let previous = histories
             .into_iter()
             .flatten()
             .filter_map(|events| {
                 events.range(..tick).rev().find(|(_, writes)| {
-                    !self.sequential || writes.iter().any(|write| write.track == first.0)
+                    !self.sequential || writes.iter().any(|write| write.track == track)
                 })
             })
             .map(|(&tick, _)| tick)
             .max();
-        let Some(previous) = previous else {
-            return true;
-        };
+        let mut last_by_track = BTreeMap::new();
         for write in histories
             .into_iter()
             .flatten()
-            .filter_map(|events| events.get(&previous))
+            .filter_map(|events| events.get(&previous?))
             .flatten()
         {
-            if self.sequential && first.0 != write.track {
+            if self.sequential && track != write.track {
                 continue;
             }
-            let latest = prefix.entry(write.track).or_insert(*write);
+            let latest = last_by_track.entry(write.track).or_insert(*write);
             if latest.order < write.order {
                 *latest = *write;
             }
         }
-        prefix.values().all(|write| !write.held)
+        last_by_track
+    }
+
+    fn settled_before(
+        &self,
+        histories: [Option<&SwitchHistory>; 2],
+        tick: u32,
+        track: usize,
+        order: usize,
+    ) -> Option<bool> {
+        let at_tick = || {
+            histories
+                .into_iter()
+                .flatten()
+                .filter_map(|history| history.get(&tick))
+                .flatten()
+        };
+        let on = if let Some(write) = at_tick()
+            .filter(|write| write.track == track && write.order < order)
+            .max_by_key(|write| write.order)
+        {
+            write.on
+        } else {
+            let mut preceding = self.earlier_writes(histories, tick, track).into_values();
+            let on = preceding.next().is_some_and(|write| write.on);
+            if preceding.any(|write| write.on != on) {
+                return None;
+            }
+            on
+        };
+        // Other tracks can reach any of their writes at this Tick before this
+        // in-track position, or can still be waiting when it is reached.
+        (self.sequential || at_tick().all(|write| write.track == track || write.on == on))
+            .then_some(on)
+    }
+
+    fn portamento_changes_strike(
+        &self,
+        tick: u32,
+        channel: u8,
+        track: usize,
+        order: usize,
+        value: i16,
+        key: u8,
+    ) -> bool {
+        // CC65 switches the glide on/off (MIDI 1.0 4.2.1, #134). Read the
+        // written overlap and switch; CC84 belongs to its own consumed state.
+        self.settled_before([self.portamento.get(&channel), None], tick, track, order)
+            .is_some_and(|before| before != (value >= 64))
+            && self
+                .notes
+                .range((channel, 0)..=(channel, 127))
+                .any(|(&(_, other), writes)| {
+                    other != key
+                        && self.settled_before(
+                            [Some(writes), self.cuts.get(&channel)],
+                            tick,
+                            track,
+                            order,
+                        ) == Some(true)
+                })
     }
 
     pub(crate) fn rank_pair_at(
@@ -1274,12 +1366,24 @@ pub(crate) fn departures(
     (ranked, departures)
 }
 
-/// Where replay flips a written release/strike pair common to both streams,
-/// including on a held key (#134).
-pub(crate) fn release_order_changes(
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct HistoryOrderChange {
+    pub(crate) track: usize,
+    pub(crate) tick: u32,
+    pub(crate) channel: u8,
+    pub(crate) pair: RankedPairKind,
+    pub(crate) after_state_first: bool,
+}
+
+/// Where replay flips a written pair that depends on earlier key history,
+/// including release and strike on a held key (#134).
+pub(crate) fn history_order_changes(
     before: &midly::Smf<'_>,
     after: &midly::Smf<'_>,
-) -> BTreeSet<(usize, u32)> {
+) -> BTreeSet<HistoryOrderChange> {
+    if before.tracks == after.tracks {
+        return BTreeSet::new();
+    }
     let mine = claims(before, &[], true);
     let theirs = claims(after, &[], true);
     let mut changes = BTreeSet::new();
@@ -1287,15 +1391,24 @@ pub(crate) fn release_order_changes(
         let Some(other) = theirs.get(&site) else {
             continue;
         };
+        let (tick, channel, kind) = site;
         for (pair, relation) in claim.relations {
-            if let (Participant::Statement(release), Participant::Statement(_)) = pair {
-                if other
-                    .relations
-                    .get(&pair)
-                    .is_some_and(|new| relation.first != new.first)
-                {
-                    changes.insert((release.track, site.0));
-                }
+            let (Participant::Statement(statement), Participant::Statement(_)) = pair else {
+                continue;
+            };
+            let Some(new) = other.relations.get(&pair) else {
+                continue;
+            };
+            if relation.first != new.first
+                && (kind == RankedPairKind::ReleaseAndStrike || relation.causal || new.causal)
+            {
+                changes.insert(HistoryOrderChange {
+                    track: statement.track,
+                    tick,
+                    channel,
+                    pair: kind,
+                    after_state_first: new.first,
+                });
             }
         }
     }
@@ -1323,7 +1436,7 @@ enum Participant {
     Note(usize),
 }
 
-fn claims(smf: &midly::Smf<'_>, notes: &[Note], releases_only: bool) -> Claims {
+fn claims(smf: &midly::Smf<'_>, notes: &[Note], history_only: bool) -> Claims {
     let keys = KeyHistory::read(smf);
     let note_events: BTreeMap<_, _> = notes
         .iter()
@@ -1347,7 +1460,12 @@ fn claims(smf: &midly::Smf<'_>, notes: &[Note], releases_only: bool) -> Claims {
             let Some(part) = Part::of(&message) else {
                 continue;
             };
-            if releases_only && !matches!(part, Part::Strike | Part::Release) {
+            if history_only
+                && !matches!(
+                    part,
+                    Part::Strike | Part::Release | Part::Controller(PORTAMENTO)
+                )
+            {
                 continue;
             }
             let channel = channel.as_int();
@@ -1441,14 +1559,22 @@ fn claims(smf: &midly::Smf<'_>, notes: &[Note], releases_only: bool) -> Claims {
             |_, _| true,
             // Keep the written order even when this Take's history leaves
             // the key held. The other Take may rank that same pair (#133).
-            |_, a, b, _, _| release_strike_key(a, b).map(|_| RankedPairKind::ReleaseAndStrike),
+            |_, a, b, _, _| {
+                if release_strike_key(a, b).is_some() {
+                    Some(RankedPairKind::ReleaseAndStrike)
+                } else if Part::of(&a) == Some(Part::Controller(PORTAMENTO)) && is_strike(&b) {
+                    Some(RankedPairKind::PortamentoAndStrike)
+                } else {
+                    None
+                }
+            },
             |channel,
              pair,
-             &(track, at, (state, strike)),
-             &(other_track, other_at, (note, release))| {
-                let (at, state, other_at, note, causal) =
-                    if pair == RankedPairKind::ReleaseAndStrike {
-                        let release = release.expect("a release");
+             &(track, at, (state, first_note)),
+             &(other_track, other_at, (note, second_note))| {
+                let (at, state, other_at, note, causal) = match pair {
+                    RankedPairKind::ReleaseAndStrike => {
+                        let release = second_note.expect("a release");
                         let key = release.key.expect("a release has a key");
                         let causal =
                             keys.unheld(tick, channel, key, (track, at), (other_track, other_at));
@@ -1456,12 +1582,32 @@ fn claims(smf: &midly::Smf<'_>, notes: &[Note], releases_only: bool) -> Claims {
                             other_at,
                             Participant::Statement(release),
                             at,
-                            Participant::Statement(strike.expect("a strike")),
+                            Participant::Statement(first_note.expect("a strike")),
                             causal,
                         )
-                    } else {
-                        (at, state, other_at, note, true)
-                    };
+                    }
+                    RankedPairKind::PortamentoAndStrike => {
+                        if track != other_track {
+                            return;
+                        }
+                        let Participant::Statement(switch) = state else {
+                            unreachable!("CC65 is a statement");
+                        };
+                        let key = second_note
+                            .and_then(|strike| strike.key)
+                            .expect("a strike key");
+                        let causal = keys.portamento_changes_strike(
+                            tick,
+                            channel,
+                            track,
+                            at.min(other_at),
+                            switch.value,
+                            key,
+                        );
+                        (at, state, other_at, note, causal)
+                    }
+                    _ => (at, state, other_at, note, true),
+                };
                 if track != other_track && !causal {
                     return;
                 }
@@ -1567,7 +1713,9 @@ pub(crate) fn rank_differences(
                 continue;
             }
             if !before.causal && !after.causal {
-                if let Participant::Statement(release) = first {
+                if let (RankedPairKind::ReleaseAndStrike, Participant::Statement(release)) =
+                    (pair, first)
+                {
                     result.held_key_orders.insert((
                         release.track,
                         tick,
@@ -1585,7 +1733,9 @@ pub(crate) fn rank_differences(
                 ) => RankRelationChange::StatementNote {
                     statement: describe(
                         statement,
-                        statement.controller.is_some_and(|cc| cc >= 124),
+                        statement
+                            .controller
+                            .is_some_and(|cc| cc >= 124 || cc == PORTAMENTO),
                     )?,
                     before_note: before_notes[note].id.clone(),
                     after_note: after_notes[after_note].id.clone(),

@@ -441,6 +441,7 @@ pub fn rank_difference(names: TrackNames, difference: &battuta::RankDisagreement
                     RankedPairKind::AllSoundOffAndStrike => ("CC120", "strike"),
                     RankedPairKind::AllNotesOffAndStrike => ("CC123", "strike"),
                     RankedPairKind::SostenutoAndStrike => ("CC66", "strike"),
+                    RankedPairKind::PortamentoAndStrike => ("CC65", "strike"),
                     RankedPairKind::SostenutoAndRelease => ("CC66", "release"),
                     RankedPairKind::ReleaseAndStrike => ("release", "strike"),
                     _ => unreachable!("this pair has two statements"),
