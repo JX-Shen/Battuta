@@ -97,12 +97,12 @@ nothing caps how long an Edit Set may be in order to keep it readable — the di
 is what makes a long one auditable.
 
 **Judge by the music.** When a behaviour could be strict or lenient, the ear
-decides, not the ease of the check. A tool that refuses an edit over a release
+decides, not the ease of the check. A tool that refuses an Edit over a release
 velocity nobody hears, or draws bar lines no score shows, is guarding itself,
 not the work. Let the change land; the diff will say what happened.
 
 **Fix the general; state the rare.** Ask two things of every counterexample. Did
-a real file or a real edit produce it? Does the tool report a success that is
+a real Take or a real Edit produce it? Does the tool report a success that is
 false? A false success is always fixed, and refusing is often the fix. A refusal
 of an input that nothing real produces is left as it is, or stated in one line.
 A counterexample earns a refactor only when a second, independent one argues
