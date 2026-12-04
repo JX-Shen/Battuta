@@ -13,8 +13,11 @@
 use crate::bars::BarRange;
 use crate::edit::same_file;
 use crate::error::{Error, Result};
-use crate::passage::PassageNoteOverlap;
-use crate::rig::{check_rig_escapes, check_track_count, fluidsynth_version, take_for_rig, Rig};
+use crate::passage::{pedal_tail::sostenuto_sites, PassageNoteOverlap};
+use crate::rig::{
+    check_rig_escapes, check_track_count, fluidsynth_version, take_for_rig, PassageDisclosure,
+    PassageRigLimits, Rig, FLUIDSYNTH_2_6_0,
+};
 use crate::temporary::{Synthesiser, TemporaryFile, TemporaryTake};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -89,6 +92,21 @@ pub fn render_with_note_overlaps(
     disclose: &mut dyn FnMut(&Rig),
     disclose_overlaps: &mut dyn FnMut(&[PassageNoteOverlap]),
 ) -> Result<Rendering> {
+    render_with_passage_disclosure(take, bars, rig, output, stdout, disclose, &mut |passage| {
+        disclose_overlaps(passage.note_overlaps);
+    })
+}
+
+/// Render and disclose the passage's note overlaps and measured Rig limits (#136, #145).
+pub fn render_with_passage_disclosure(
+    take: &Path,
+    bars: Option<BarRange>,
+    rig: Option<PathBuf>,
+    output: &Path,
+    stdout: Option<OwnedFd>,
+    disclose: &mut dyn FnMut(&Rig),
+    disclose_passage: &mut dyn FnMut(PassageDisclosure<'_>),
+) -> Result<Rendering> {
     if same_file(take, output) {
         return Err(Error::RenderOverInput {
             output: output.to_path_buf(),
@@ -99,10 +117,8 @@ pub fn render_with_note_overlaps(
     // Bar range that cannot be honoured is refused in the same words whether or
     // not a Rig is configured here.
     let (parsed, tracks) = take_for_rig(take)?;
-    let passage = bars
-        .map(|bars| parsed.passage_with_note_overlaps(bars))
-        .transpose()?;
-    let selected = passage.as_ref().map(|(take, _)| take);
+    let passage = bars.map(|bars| parsed.prepare_passage(bars)).transpose()?;
+    let selected = passage.as_ref().map(|passage| &passage.take);
     check_rig_escapes(&parsed, selected)?;
     let rig = Rig::select(rig)?;
     if same_file(&rig.soundfont, output) {
@@ -118,6 +134,12 @@ pub fn render_with_note_overlaps(
     };
     let version = fluidsynth_version()?;
     check_track_count(take, tracks, &version)?;
+    let rig_limits = if let Some(passage) = passage.as_ref().filter(|_| version == FLUIDSYNTH_2_6_0)
+    {
+        PassageRigLimits::measured(&version, sostenuto_sites(passage)?)
+    } else {
+        None
+    };
     let attribution = Attribution {
         battuta: env!("CARGO_PKG_VERSION").to_string(),
         take_sha256: format!("{:x}", Sha256::digest(parsed.bytes())),
@@ -143,8 +165,8 @@ pub fn render_with_note_overlaps(
         stdout,
     )?;
     disclose(&rig);
-    if let Some((_, overlaps)) = passage {
-        disclose_overlaps(&overlaps);
+    if let Some(passage) = passage.as_ref() {
+        disclose_passage(PassageDisclosure::new(passage, rig_limits.as_ref()));
     }
     let status = child.wait().map_err(Error::FluidsynthUnusable)?;
     if !status.success() {

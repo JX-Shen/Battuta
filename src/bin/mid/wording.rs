@@ -2242,21 +2242,49 @@ fn ranked_against(pair: battuta::RankedPairKind) -> &'static str {
 }
 
 #[derive(serde::Serialize)]
-pub struct WithNoteOverlaps<T> {
+pub struct WithPassageDisclosure<T> {
     #[serde(flatten)]
     pub receipt: T,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub passage_note_overlaps: Vec<battuta::passage::PassageNoteOverlap>,
+    #[serde(flatten)]
+    pub passage: PassageDisclosures,
 }
 
-pub fn disclose_note_overlaps(
-    notes: &[battuta::passage::PassageNoteOverlap],
-    disclosed: &mut Vec<battuta::passage::PassageNoteOverlap>,
-) {
-    for note in notes {
-        eprintln!("{}", passage_note_overlap(note));
+#[derive(Default, serde::Serialize)]
+pub struct PassageDisclosures {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    passage_note_overlaps: Vec<battuta::passage::PassageNoteOverlap>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    passage_rig_limits: Option<battuta::rig::PassageRigLimits>,
+}
+
+impl PassageDisclosures {
+    pub fn disclose(&mut self, passage: battuta::rig::PassageDisclosure<'_>) {
+        for note in passage.note_overlaps {
+            eprintln!("{}", passage_note_overlap(note));
+        }
+        self.passage_note_overlaps
+            .extend_from_slice(passage.note_overlaps);
+        if let Some(limits) = passage.rig_limits {
+            for site in &limits.sites {
+                eprintln!("{}", passage_rig_limit(&limits.fluidsynth, site));
+            }
+            self.passage_rig_limits = Some(limits.clone());
+        }
     }
-    disclosed.extend_from_slice(notes);
+}
+
+fn passage_rig_limit(version: &str, site: &battuta::rig::SostenutoSite) -> String {
+    use battuta::rig::SostenutoSiteKind::*;
+    let effect = match site.kind {
+        SostenutoLiftUnderDamper => "can release CC66-latched notes while the damper is still held",
+        SostenutoRestatementWhileKeyHeld => "can latch held keys at a same-value CC66 restatement",
+        _ => "may play these pitches differently at this CC66 event",
+    };
+    format!(
+        "FluidSynth {version} {effect} at passage track {}, tick {} (channel {}, pitches {:?}). \
+         The passage may sound different from the whole Take.",
+        site.track, site.tick, site.channel, site.pitches,
+    )
 }
 
 fn passage_note_overlap(overlap: &battuta::passage::PassageNoteOverlap) -> String {

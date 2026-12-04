@@ -40,6 +40,13 @@ pub struct PassageNoteOverlap {
     pub tick: u32,
 }
 
+pub(crate) struct PreparedPassage {
+    pub(crate) take: Take,
+    pub(crate) note_overlaps: Vec<PassageNoteOverlap>,
+    /// The end of the selected Bars, in passage Ticks. Any tail starts here.
+    pub(crate) selection_end: u32,
+}
+
 impl Take {
     /// The Take restricted to a Bar range: that passage, and nothing else.
     ///
@@ -61,9 +68,14 @@ impl Take {
         &self,
         bars: BarRange,
     ) -> Result<(Take, Vec<PassageNoteOverlap>)> {
+        self.prepare_passage(bars)
+            .map(|passage| (passage.take, passage.note_overlaps))
+    }
+
+    pub(crate) fn prepare_passage(&self, bars: BarRange) -> Result<PreparedPassage> {
         self.require_complete()?;
         let (span, take_end) = self.bar_span_and_length(bars)?;
-        let length =
+        let selection_end =
             u32::try_from(span.end - u64::from(span.start)).map_err(|_| Error::PassageTooLong {
                 start: span.start,
                 end: span.end,
@@ -109,7 +121,8 @@ impl Take {
                 });
             }
         }
-        let length = still_sounding.map_or(length, |_| length.max(take_end - span.start));
+        let length =
+            still_sounding.map_or(selection_end, |_| selection_end.max(take_end - span.start));
         let window = PassageWindow {
             span,
             // Keep the Take's own closing events as well (#113).
@@ -157,7 +170,11 @@ impl Take {
         keeps_the_sysex_orders(&sysex_landings, &landings)?;
         keeps_the_orders_the_take_stated(&landings, &source, &smf)?;
         let take = Take::from_smf(&smf)?;
-        Ok((take, note_overlaps(&all_notes, &kept, window)))
+        Ok(PreparedPassage {
+            take,
+            note_overlaps: note_overlaps(&all_notes, &kept, window),
+            selection_end,
+        })
     }
 }
 

@@ -626,6 +626,143 @@ fn the_rig_receives_events_in_tick_order_with_written_order_at_ties() {
     }
 }
 
+#[test]
+fn the_measured_rig_discloses_a_latched_note_at_the_sostenuto_lift_in_the_tail() {
+    use common::{build_take_setting, control_change};
+
+    let dir = tempfile::tempdir().unwrap();
+    let rig = common::fake_soundfont(&dir.path().join("chosen.sf2"));
+    let wav = dir.path().join("out.wav");
+    let take = |name, latch| {
+        build_take_setting(
+            &dir.path().join(name),
+            480,
+            &[(0, 4, 4)],
+            &[
+                control_change(latch, 66, 127),
+                control_change(1680, 64, 127),
+                control_change(2160, 66, 0),
+                control_change(3360, 64, 0),
+            ],
+            &[(1560, 240, 60)],
+        )
+    };
+    let latched = take("latched.mid", 1600);
+    let unlatched = take("unlatched.mid", 1520);
+    for version in ["2.6.0", "2.6.1"] {
+        let fake = common::versioned_fake_fluidsynth(&dir.path().join(version), version);
+        std::fs::write(&fake.renders, wave(&[1, 2, 3, 4])).unwrap();
+        for command in ["play", "render"] {
+            for (source, bars) in [(&latched, true), (&unlatched, true), (&latched, false)] {
+                let result = handoff(command, bars, source, &rig, &fake.dir, &wav);
+                assert!(result.status.success(), "{command}, {bars}: {result:?}");
+                let text = String::from_utf8(result.stderr).unwrap();
+                let receipt: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+                if source == &latched && bars && version == "2.6.0" {
+                    assert!(
+                        text.contains("FluidSynth 2.6.0")
+                            && text.contains("tick 2160")
+                            && text.contains("CC66")
+                            && text.contains("damper"),
+                        "{text}"
+                    );
+                    assert_eq!(
+                        receipt["passage_rig_limits"],
+                        serde_json::json!({
+                            "fluidsynth": "2.6.0",
+                            "sites": [{
+                                "kind": "sostenuto_lift_under_damper",
+                                "track": 1,
+                                "tick": 2160,
+                                "channel": 0,
+                                "pitches": [60],
+                            }],
+                        })
+                    );
+                } else {
+                    assert!(!text.contains("CC66"), "{text}");
+                    assert!(receipt.get("passage_rig_limits").is_none(), "{receipt}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_measured_rig_discloses_a_same_value_sostenuto_restatement_while_a_key_is_held() {
+    use common::{build_take_setting, control_change};
+
+    let dir = tempfile::tempdir().unwrap();
+    let rig = common::fake_soundfont(&dir.path().join("chosen.sf2"));
+    let wav = dir.path().join("out.wav");
+    let fake = common::versioned_fake_fluidsynth(dir.path(), "2.6.0");
+    std::fs::write(&fake.renders, wave(&[1, 2, 3, 4])).unwrap();
+    let no_version = common::versioned_fake_fluidsynth(&dir.path().join("no-version"), "");
+    let cc66 = |tick, value| control_change(tick, 66, value);
+    let take = |name, switches: &[_]| {
+        let mut events = switches.to_vec();
+        events.push(cc66(2160, 0));
+        build_take_setting(
+            &dir.path().join(name),
+            480,
+            &[(0, 4, 4)],
+            &events,
+            &[(600, 720, 64)],
+        )
+    };
+    let held = take("held.mid", &[cc66(240, 127), cc66(960, 127)]);
+    let controls = [
+        take("before-strike.mid", &[cc66(240, 127), cc66(480, 127)]),
+        take("first-press.mid", &[cc66(960, 127)]),
+        take("distinct-value.mid", &[cc66(240, 127), cc66(960, 100)]),
+        take("both-up.mid", &[cc66(240, 0), cc66(960, 0)]),
+        take(
+            "after-reset.mid",
+            &[cc66(240, 127), control_change(720, 121, 0), cc66(960, 127)],
+        ),
+    ];
+
+    for command in ["play", "render"] {
+        let result = handoff(command, true, &held, &rig, &fake.dir, &wav);
+        assert!(result.status.success(), "{command}: {result:?}");
+        let text = String::from_utf8(result.stderr).unwrap();
+        assert!(
+            text.contains("FluidSynth 2.6.0")
+                && text.contains("tick 960")
+                && text.contains("CC66")
+                && text.contains("restatement"),
+            "{text}"
+        );
+        let receipt: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(
+            receipt["passage_rig_limits"],
+            serde_json::json!({
+                "fluidsynth": "2.6.0",
+                "sites": [{
+                    "kind": "sostenuto_restatement_while_key_held",
+                    "track": 1,
+                    "tick": 960,
+                    "channel": 0,
+                    "pitches": [64],
+                }],
+            })
+        );
+        for source in &controls {
+            let result = handoff(command, true, source, &rig, &fake.dir, &wav);
+            assert!(result.status.success(), "{command}, {source:?}: {result:?}");
+            let text = String::from_utf8(result.stderr).unwrap();
+            assert!(!text.contains("CC66"), "{command}, {source:?}: {text}");
+            let receipt: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+            assert!(receipt.get("passage_rig_limits").is_none(), "{receipt}");
+        }
+    }
+    let unknown = handoff("play", true, &held, &rig, &no_version.dir, &wav);
+    assert!(unknown.status.success(), "{unknown:?}");
+    assert!(!String::from_utf8(unknown.stderr).unwrap().contains("CC66"));
+    let receipt: serde_json::Value = serde_json::from_slice(&unknown.stdout).unwrap();
+    assert!(receipt.get("passage_rig_limits").is_none(), "{receipt}");
+}
+
 /// Two notes in a single Bar, with another track carrying its time signature.
 fn one_bar(path: &Path) -> PathBuf {
     common::build_state_tracks(

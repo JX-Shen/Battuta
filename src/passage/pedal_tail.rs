@@ -1,9 +1,11 @@
-use super::NoteSelection;
+use super::{NoteSelection, PreparedPassage};
 use crate::bars::HeldVoices;
+use crate::error::Result;
 use crate::note::{Note, NoteId};
 use crate::rank::{pedal_action, PedalAction};
 use midly::{Format, MidiMessage, Smf, TrackEvent, TrackEventKind};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Action {
@@ -20,6 +22,7 @@ struct Event {
     index: usize,
     action: Action,
     key: Option<u8>,
+    controller_value: Option<u8>,
 }
 
 impl Event {
@@ -63,10 +66,7 @@ pub(super) fn sounding_end<'note>(
 /// Read earlier strikes at the passage boundary with the same voice model (#137).
 pub(crate) fn sounding_at(tracks: &[Vec<TrackEvent<'_>>], notes: &[Note], tick: u32) -> HeldVoices {
     let earlier = notes.iter().filter(|note| note.start < tick);
-    let releases: HashSet<_> = notes
-        .iter()
-        .map(|note| (note.track, note.off_event))
-        .collect();
+    let releases = paired_releases(notes);
     let timelines = voice_timelines(
         tracks,
         earlier.clone().map(|note| note.channel),
@@ -98,10 +98,7 @@ pub(crate) fn damper_lifts(
     smf: &Smf<'_>,
     notes: &[Note],
 ) -> BTreeMap<(usize, u32, u8), Vec<NoteId>> {
-    let releases: HashSet<_> = notes
-        .iter()
-        .map(|note| (note.track, note.off_event))
-        .collect();
+    let releases = paired_releases(notes);
     let timelines = voice_timelines(
         &smf.tracks,
         notes.iter().map(|note| note.channel),
@@ -168,6 +165,109 @@ pub(crate) fn damper_lifts(
     lifts
 }
 
+/// A carried CC66 event and the pitches it meets in the passage (#145).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct SostenutoSite {
+    pub kind: SostenutoSiteKind,
+    /// The track and Tick in the passage, before its tracks are combined for the Rig.
+    pub track: usize,
+    pub tick: u32,
+    pub channel: u8,
+    pub pitches: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum SostenutoSiteKind {
+    SostenutoLiftUnderDamper,
+    SostenutoRestatementWhileKeyHeld,
+}
+
+pub(crate) fn sostenuto_sites(passage: &PreparedPassage) -> Result<Vec<SostenutoSite>> {
+    let smf = passage.take.smf()?;
+    if !smf.tracks.iter().flatten().any(|event| {
+        matches!(event.kind, TrackEventKind::Midi {
+            message: MidiMessage::Controller { controller, value }, ..
+        } if matches!(pedal_action(controller.as_int(), value.as_int()), Some(PedalAction::Sostenuto(_))))
+    }) {
+        return Ok(Vec::new());
+    }
+    let notes = passage.take.notes()?;
+    let releases = paired_releases(&notes);
+    let timelines = voice_timelines(
+        &smf.tracks,
+        notes.iter().map(|note| note.channel),
+        None,
+        |track, index, _| !releases.contains(&(track, index)),
+    );
+    let mut sites = BTreeMap::<_, BTreeSet<_>>::new();
+    for note in &notes {
+        let timeline = &timelines[usize::from(note.channel)];
+        if !timeline.engaged {
+            continue;
+        }
+        let mut state = State::default();
+        let mut sostenuto_value = None;
+        // Follow the same tie order as the Rig handoff (#145).
+        for event in voice_events(note, timeline.events.iter().copied()) {
+            let kind = match event.action {
+                Action::Pedal(PedalAction::Sostenuto(down)) => {
+                    let same_value = event.controller_value == sostenuto_value;
+                    sostenuto_value = event.controller_value;
+                    match state.voice {
+                        Voice::Held { .. } if down && same_value => {
+                            Some(SostenutoSiteKind::SostenutoRestatementWhileKeyHeld)
+                        }
+                        Voice::Released {
+                            damper: true,
+                            sostenuto: true,
+                        } if !down && event.tick >= passage.selection_end => {
+                            Some(SostenutoSiteKind::SostenutoLiftUnderDamper)
+                        }
+                        _ => None,
+                    }
+                }
+                Action::Pedal(PedalAction::Reset) | Action::SystemReset => {
+                    sostenuto_value = None;
+                    None
+                }
+                _ => None,
+            };
+            if let Some(kind) = kind {
+                sites
+                    .entry((event.place(), note.channel, kind))
+                    .or_default()
+                    .insert(note.pitch);
+            }
+            state = state.receive(event.action);
+            if state.voice == Voice::Stopped {
+                break;
+            }
+        }
+    }
+    Ok(sites
+        .into_iter()
+        .map(
+            |(((tick, track, _), channel, kind), pitches)| SostenutoSite {
+                kind,
+                track,
+                tick,
+                channel,
+                pitches: pitches.into_iter().collect(),
+            },
+        )
+        .collect())
+}
+
+fn paired_releases(notes: &[Note]) -> HashSet<(usize, usize)> {
+    notes
+        .iter()
+        .map(|note| (note.track, note.off_event))
+        .collect()
+}
+
 #[derive(Default)]
 struct ChannelTimeline {
     events: Vec<Event>,
@@ -206,6 +306,7 @@ fn voice_timelines(
                             index,
                             action: Action::SystemReset,
                             key: None,
+                            controller_value: None,
                         });
                     }
                 }
@@ -224,17 +325,17 @@ fn voice_timelines(
             if !used[channel] {
                 continue;
             }
-            let (action, key) = match message {
+            let (action, key, controller_value) = match message {
                 MidiMessage::Controller { controller, value } => {
                     let Some(action) = pedal_action(controller.as_int(), value.as_int()) else {
                         continue;
                     };
-                    (Action::Pedal(action), None)
+                    (Action::Pedal(action), None, Some(value.as_int()))
                 }
                 MidiMessage::NoteOff { key, .. } | MidiMessage::NoteOn { key, .. }
                     if !crate::rank::is_strike(&message) && unpaired(track, index, tick) =>
                 {
-                    (Action::Release, Some(key.as_int()))
+                    (Action::Release, Some(key.as_int()), None)
                 }
                 _ => continue,
             };
@@ -249,6 +350,7 @@ fn voice_timelines(
                 index,
                 action,
                 key,
+                controller_value,
             });
         }
     }
@@ -261,18 +363,10 @@ fn voice_timelines(
     timelines
 }
 
-struct VoiceHistory {
-    stopped_at: Option<u32>,
-    could_have_stopped: bool,
-}
-
-fn replay_voice(
-    note: &Note,
-    timeline: impl Iterator<Item = Event>,
-    through: Option<u32>,
-) -> VoiceHistory {
+fn voice_events(note: &Note, timeline: impl Iterator<Item = Event>) -> impl Iterator<Item = Event> {
+    let pitch = note.pitch;
     let mut channel = timeline
-        .filter(|event| event.key.is_none_or(|key| key == note.pitch))
+        .filter(move |event| event.key.is_none_or(|key| key == pitch))
         .peekable();
     let mut own = [
         Event {
@@ -281,6 +375,7 @@ fn replay_voice(
             index: note.on_event,
             action: Action::Strike,
             key: None,
+            controller_value: None,
         },
         Event {
             tick: note.start + note.duration,
@@ -288,11 +383,12 @@ fn replay_voice(
             index: note.off_event,
             action: Action::Release,
             key: None,
+            controller_value: None,
         },
     ]
     .into_iter()
     .peekable();
-    let mut events = std::iter::from_fn(|| {
+    std::iter::from_fn(move || {
         if own.peek().is_some_and(|note_event| {
             channel
                 .peek()
@@ -303,8 +399,19 @@ fn replay_voice(
             channel.next()
         }
     })
-    .peekable();
+}
 
+struct VoiceHistory {
+    stopped_at: Option<u32>,
+    could_have_stopped: bool,
+}
+
+fn replay_voice(
+    note: &Note,
+    timeline: impl Iterator<Item = Event>,
+    through: Option<u32>,
+) -> VoiceHistory {
+    let mut events = voice_events(note, timeline).peekable();
     let mut states = HashSet::from([State::default()]);
     let mut batch = Vec::new();
     let mut could_have_stopped = false;

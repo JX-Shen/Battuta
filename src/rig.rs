@@ -1,6 +1,6 @@
 use crate::bars::BarRange;
 use crate::error::{Error, Result};
-use crate::passage::PassageNoteOverlap;
+use crate::passage::{pedal_tail::sostenuto_sites, PassageNoteOverlap, PreparedPassage};
 use crate::take::Take;
 use crate::temporary::{Synthesiser, TemporaryFile, TemporaryTake};
 use crate::track::invalid_track_ends;
@@ -11,6 +11,9 @@ use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+pub use crate::passage::pedal_tail::{SostenutoSite, SostenutoSiteKind};
+
+pub(crate) const FLUIDSYNTH_2_6_0: &str = "2.6.0";
 // The audited FluidSynth 2.6.0 build loses the track count at 128 (#132).
 const FLUIDSYNTH_2_6_0_MAX_TRACKS: usize = 127;
 
@@ -129,6 +132,43 @@ pub struct Audition {
     pub rig: PathBuf,
 }
 
+/// Where the measured receiver can depart from the passage's written pedal behaviour (#145).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct PassageRigLimits {
+    pub fluidsynth: String,
+    pub sites: Vec<SostenutoSite>,
+}
+
+impl PassageRigLimits {
+    pub(crate) fn measured(version: &str, sites: Vec<SostenutoSite>) -> Option<Self> {
+        (version == FLUIDSYNTH_2_6_0 && !sites.is_empty()).then(|| Self {
+            fluidsynth: version.to_string(),
+            sites,
+        })
+    }
+}
+
+/// Facts the consumer receives once the Rig starts playing or rendering a passage.
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct PassageDisclosure<'a> {
+    pub note_overlaps: &'a [PassageNoteOverlap],
+    pub rig_limits: Option<&'a PassageRigLimits>,
+}
+
+impl<'a> PassageDisclosure<'a> {
+    pub(crate) fn new(
+        passage: &'a PreparedPassage,
+        rig_limits: Option<&'a PassageRigLimits>,
+    ) -> Self {
+        Self {
+            note_overlaps: &passage.note_overlaps,
+            rig_limits,
+        }
+    }
+}
+
 /// Check the source Take before preparing anything for playback or rendering.
 pub(crate) fn take_for_rig(path: &Path) -> Result<(Take, usize)> {
     let take = Take::read(path)?;
@@ -180,7 +220,7 @@ pub(crate) fn check_rig_escapes(source: &Take, passage: Option<&Take>) -> Result
 }
 
 pub(crate) fn check_track_count(path: &Path, tracks: usize, version: &str) -> Result<()> {
-    if version == "2.6.0" && tracks > FLUIDSYNTH_2_6_0_MAX_TRACKS {
+    if version == FLUIDSYNTH_2_6_0 && tracks > FLUIDSYNTH_2_6_0_MAX_TRACKS {
         return Err(Error::RigCannotReadTrackCount {
             path: path.to_path_buf(),
             tracks,
@@ -229,23 +269,47 @@ pub fn play_with_note_overlaps(
     disclose: &mut dyn FnMut(&Rig),
     disclose_overlaps: &mut dyn FnMut(&[PassageNoteOverlap]),
 ) -> Result<Audition> {
+    play_with_passage_disclosure(take, bars, rig, stdout, disclose, &mut |passage| {
+        disclose_overlaps(passage.note_overlaps);
+    })
+}
+
+/// Play and disclose the passage's note overlaps and measured Rig limits (#136, #145).
+pub fn play_with_passage_disclosure(
+    take: &Path,
+    bars: Option<BarRange>,
+    rig: Option<PathBuf>,
+    stdout: Option<OwnedFd>,
+    disclose: &mut dyn FnMut(&Rig),
+    disclose_passage: &mut dyn FnMut(PassageDisclosure<'_>),
+) -> Result<Audition> {
     // The Take's format and the requested passage are decided before the Rig.
     let (parsed, tracks) = take_for_rig(take)?;
-    let passage = bars
-        .map(|bars| parsed.passage_with_note_overlaps(bars))
-        .transpose()?;
-    let selected = passage.as_ref().map(|(take, _)| take);
+    let passage = bars.map(|bars| parsed.prepare_passage(bars)).transpose()?;
+    let selected = passage.as_ref().map(|passage| &passage.take);
     check_rig_escapes(&parsed, selected)?;
     let rig = Rig::select(rig)?;
     let input = TemporaryTake::holding(&parsed, selected)?;
     let soundfont = rig.snapshot()?;
-    if tracks > FLUIDSYNTH_2_6_0_MAX_TRACKS {
+    let sites = passage
+        .as_ref()
+        .map(sostenuto_sites)
+        .transpose()?
+        .unwrap_or_default();
+    let needs_track_check = tracks > FLUIDSYNTH_2_6_0_MAX_TRACKS;
+    let rig_limits = if needs_track_check || !sites.is_empty() {
         match fluidsynth_version() {
-            Ok(version) => check_track_count(take, tracks, &version)?,
-            Err(Error::FluidsynthVersionUnreadable(_)) => {}
-            Err(error) => return Err(error),
+            Ok(version) => {
+                check_track_count(take, tracks, &version)?;
+                PassageRigLimits::measured(&version, sites)
+            }
+            Err(Error::FluidsynthVersionUnreadable(_)) => None,
+            Err(error) if needs_track_check => return Err(error),
+            Err(_) => None,
         }
-    }
+    } else {
+        None
+    };
     let snapshot_rig = Rig {
         soundfont: soundfont.path().to_path_buf(),
     };
@@ -254,8 +318,8 @@ pub fn play_with_note_overlaps(
     // Disclosed only once FluidSynth has actually started, so what the caller
     // is told is which Rig was used rather than which one would have been.
     disclose(&rig);
-    if let Some((_, overlaps)) = passage {
-        disclose_overlaps(&overlaps);
+    if let Some(passage) = passage.as_ref() {
+        disclose_passage(PassageDisclosure::new(passage, rig_limits.as_ref()));
     }
 
     let status = child.wait().map_err(Error::FluidsynthUnusable)?;
