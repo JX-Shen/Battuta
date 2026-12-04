@@ -483,6 +483,71 @@ fn a_premature_track_end_is_reported_on_each_side_that_writes_it() {
     );
 }
 
+fn portamento_control_takes(dir: &Path) -> [PathBuf; 3] {
+    let c = common::strike(10, 60);
+    let e = common::strike(10, 64);
+    let portamento = common::control_change(10, 84, 48);
+    [
+        ("between.mid", [c, portamento, e]),
+        ("first.mid", [portamento, c, e]),
+        ("reversed.mid", [e, portamento, c]),
+    ]
+    .map(|(name, order)| {
+        let mut events: Vec<_> = order.into();
+        events.extend([
+            common::release(20, 60),
+            common::release(20, 64),
+            track_end(20),
+        ]);
+        save_take(
+            dir.join(name),
+            midly::Header::new(
+                midly::Format::SingleTrack,
+                midly::Timing::Metrical(480.into()),
+            ),
+            vec![events],
+        )
+    })
+}
+
+#[test]
+fn cc84_written_in_a_different_order_is_disclosed_without_reading_its_effect() {
+    let dir = tempfile::tempdir().unwrap();
+    let [between, first, reversed] = portamento_control_takes(dir.path());
+    for (before, after) in [
+        (&between, &first),
+        (&first, &between),
+        (&between, &reversed),
+        (&reversed, &between),
+    ] {
+        let diff = diff_json(before.to_str().unwrap(), after);
+        assert_eq!(
+            diff["not_compared"],
+            json!([{
+                "kind": "message_context", "before": 1, "after": 1,
+                "locations": [{"track": 0, "before_track_names": [], "after_track_names": [], "tick": 10}]
+            }])
+        );
+        for field in DETERMINATE {
+            assert_eq!(diff[field], json!([]), "{field}");
+        }
+        let human =
+            common::human_output(&["diff", before.to_str().unwrap(), after.to_str().unwrap()]);
+        assert!(
+            human.contains("not compared: MIDI messages in context (before 1, after 1)"),
+            "{human}"
+        );
+        assert!(
+            human.contains("message placement differs on track 0 at Tick 10"),
+            "{human}"
+        );
+    }
+    assert_eq!(
+        diff_json(between.to_str().unwrap(), &between)["not_compared"],
+        json!([])
+    );
+}
+
 fn two_independent_sequences(dir: &Path) -> PathBuf {
     use midly::{Format, Header, Smf, Timing, TrackEvent};
 
@@ -547,6 +612,14 @@ fn every_kind_not_compared_is_named_rather_than_no_differences() {
             let before = damper_lift_take(&dir.path().join("damper-before.mid"), 360, None, 960);
             let take = damper_lift_take(&dir.path().join("damper-after.mid"), 360, Some(960), 960);
             (before, take, "damper lift", Count::Events(0, 1))
+        } else if kind == "message_context" {
+            let [before, take, _] = portamento_control_takes(dir.path());
+            (
+                before,
+                take,
+                "MIDI messages in context",
+                Count::Events(1, 1),
+            )
         } else if kind == "independent_sequences" {
             let same = two_independent_sequences(dir.path());
             (
@@ -575,12 +648,18 @@ fn every_kind_not_compared_is_named_rather_than_no_differences() {
                 "`{kind}` alone made a determinate difference in `{field}`, so it is compared"
             );
         }
-        if let Some(summary) = diff["not_compared"][0].as_object_mut() {
-            summary.remove("locations");
+        for summary in diff["not_compared"].as_array_mut().unwrap() {
+            summary.as_object_mut().unwrap().remove("locations");
+        }
+        let mut expected = vec![count.json(&kind)];
+        let mut summary = format!("{words} ({})", count.said());
+        if kind == "channel_mode" {
+            expected.push(Count::Events(1, 2).json("message_context"));
+            summary.push_str(", MIDI messages in context (before 1, after 2)");
         }
         assert_eq!(
             diff["not_compared"],
-            json!([count.json(&kind)]),
+            json!(expected),
             "`{kind}` is not disclosed as it should be"
         );
 
@@ -594,7 +673,7 @@ fn every_kind_not_compared_is_named_rather_than_no_differences() {
                 .lines()
                 .next()
                 .expect("a summary"),
-            format!("{prefix}not compared: {words} ({})", count.said()),
+            format!("{prefix}not compared: {summary}"),
             "`{kind}`"
         );
     }

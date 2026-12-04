@@ -1902,6 +1902,20 @@ pub fn not_compared(track_names: TrackNames, kinds: &[battuta::NotCompared]) -> 
                         .expect("writing to a string cannot fail");
                 }
             }
+            NotComparedLocation::MessageContext {
+                track,
+                before_track_names,
+                after_track_names,
+                tick,
+            } => {
+                let named =
+                    track_in_both(*track, before_track_names, after_track_names, track_names);
+                write!(
+                    disclosure,
+                    "\n  message placement differs on {named} at Tick {tick}"
+                )
+                .expect("writing to a string cannot fail");
+            }
             _ => {}
         }
     }
@@ -1930,6 +1944,7 @@ fn uncompared(kind: battuta::Uncompared) -> &'static str {
         Uncompared::IndependentSequences => {
             "shared state, Rank, Bars and Elapsed time for independent sequences"
         }
+        Uncompared::MessageContext => "MIDI messages in context",
         _ => "unrecognised content kind",
     }
 }

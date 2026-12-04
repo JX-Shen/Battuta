@@ -1,16 +1,15 @@
 //! What `diff` does not compare, and whether two Takes differ in it — #62,
 //! under ADR-0009.
 //!
-//! `uncompared` is the one place that says, for every event the format can
-//! hold, whether `diff` compares it. Its match names every variant and has no
-//! wildcard, so an event kind `midly` adds is a compile error here rather than
-//! something silently filed on one side. The disclosure is read from it and
-//! from `Uncompared`'s variants, so neither is written down anywhere else.
+//! `uncompared` classifies each event for content comparison. Its match names
+//! every variant and has no wildcard, so an event kind `midly` adds is a compile
+//! error here. The order and context disclosures below also use the original
+//! event stream.
 
 use crate::controller::FIRST_CHANNEL_MODE;
 use crate::note::{Note, NoteId};
 use crate::track::{PrematureTrackEnd, TrackEnding};
-use midly::{MetaMessage, MidiMessage, TrackEventKind};
+use midly::{MetaMessage, MidiMessage, TrackEvent, TrackEventKind};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -56,6 +55,8 @@ pub enum Uncompared {
     Other,
     /// Shared-timeline readings omitted when either Take has independent sequences (#138).
     IndependentSequences,
+    /// Changed placement of messages whose context is not yet compared (#123).
+    MessageContext,
 }
 
 /// Content `diff` did not compare, with its count and any known differences (#62, #138).
@@ -134,6 +135,12 @@ pub enum NotComparedLocation {
         before_sequences: Option<Vec<crate::take::IndependentSequence>>,
         after_sequences: Option<Vec<crate::take::IndependentSequence>>,
         state_statements_differ_on: Vec<usize>,
+    },
+    MessageContext {
+        track: usize,
+        before_track_names: Arc<[String]>,
+        after_track_names: Arc<[String]>,
+        tick: u32,
     },
 }
 
@@ -387,6 +394,15 @@ pub(crate) fn not_compared(
         found.insert(kind, count);
         written_locations.insert(kind, locations);
     }
+    if let Some(NotCompared {
+        kind,
+        count,
+        locations,
+    }) = message_context(before_smf, after_smf, &mut names_at)
+    {
+        found.insert(kind, count);
+        written_locations.insert(kind, locations);
+    }
     if let Some((count, locations)) = damper_lift_locations(
         before_smf,
         after_smf,
@@ -556,6 +572,99 @@ fn track_end_disclosures(
         count: Counted::Events { before, after },
         locations,
     })
+}
+
+/// Disclose placement only. The state a message reads or leaves in force is #123.
+fn message_context(
+    before_smf: &midly::Smf<'_>,
+    after_smf: &midly::Smf<'_>,
+    names_at: &mut impl FnMut(usize) -> [Arc<[String]>; 2],
+) -> Option<NotCompared> {
+    if before_smf.tracks == after_smf.tracks {
+        return None;
+    }
+    let [before, after] = [before_smf, after_smf].map(message_context_sites);
+    let sites: BTreeSet<_> = before.keys().chain(after.keys()).copied().collect();
+    let locations: Vec<_> = sites
+        .into_iter()
+        .filter_map(|site @ (track, tick)| {
+            let [before, after] =
+                [&before, &after].map(|sites| sites.get(&site).copied().unwrap_or(&[]));
+            if !message_placement_differs(before, after) {
+                return None;
+            }
+            let [before_track_names, after_track_names] = names_at(track);
+            Some(NotComparedLocation::MessageContext {
+                track,
+                before_track_names,
+                after_track_names,
+                tick,
+            })
+        })
+        .collect();
+    if locations.is_empty() {
+        return None;
+    }
+    let [before, after] = [before, after].map(|sites| {
+        sites
+            .values()
+            .map(|events| message_placements(events).count())
+            .sum()
+    });
+    Some(NotCompared {
+        kind: Uncompared::MessageContext,
+        count: Counted::Events { before, after },
+        locations,
+    })
+}
+
+fn message_context_sites<'track, 'data>(
+    smf: &'track midly::Smf<'data>,
+) -> BTreeMap<(usize, u32), &'track [TrackEvent<'data>]> {
+    let mut sites = BTreeMap::new();
+    for (track, events) in smf.tracks.iter().enumerate() {
+        let mut tick = 0;
+        for at_tick in events.chunk_by(|_, next| next.delta.as_int() == 0) {
+            tick += at_tick[0].delta.as_int();
+            if message_placements(at_tick).next().is_some() {
+                sites.insert((track, tick), at_tick);
+            }
+        }
+    }
+    sites
+}
+
+fn message_placement_differs(before: &[TrackEvent<'_>], after: &[TrackEvent<'_>]) -> bool {
+    if message_placements(before).ne(message_placements(after)) {
+        return true;
+    }
+    // A message can stay at the same ordinal while the events around it trade places.
+    let [before, after] =
+        [before, after].map(|events| events.iter().map(|event| event.kind).collect::<Vec<_>>());
+    order_reversed(&before, &after, |first, second| {
+        context_message_address(first).is_some() || context_message_address(second).is_some()
+    })
+}
+
+fn message_placements<'a>(
+    events: &'a [TrackEvent<'_>],
+) -> impl Iterator<Item = (usize, u8, u8)> + 'a {
+    events.iter().enumerate().filter_map(|(position, event)| {
+        context_message_address(&event.kind).map(|(channel, number)| (position, channel, number))
+    })
+}
+
+fn context_message_address(event: &TrackEventKind<'_>) -> Option<(u8, u8)> {
+    let TrackEventKind::Midi {
+        channel,
+        message: MidiMessage::Controller { controller, .. },
+    } = event
+    else {
+        return None;
+    };
+    let number = controller.as_int();
+    matches!(number, 0 | 32 | 6 | 38 | 96..=101 | 84 | 88 | FIRST_CHANNEL_MODE..=127)
+        .then_some((channel.as_int(), number))
 }
 
 fn damper_lift_locations(
