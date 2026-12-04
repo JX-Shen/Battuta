@@ -3,8 +3,8 @@ use serde::Serialize;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
-/// Two groups of simultaneous strikes admit another correspondence at the
-/// same total pitch distance (#121).
+/// A site belongs to a window with another correspondence at the same
+/// total Tick and pitch distances (#121, #135).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct AmbiguousNoteMatch {
     pub track: usize,
@@ -20,7 +20,12 @@ pub(crate) struct NoteMatching {
 }
 
 impl NoteMatching {
-    pub fn ambiguous(&self, before: &[Note], after: &[Note]) -> Vec<AmbiguousNoteMatch> {
+    pub fn ambiguous(
+        &self,
+        before: &[Note],
+        after: &[Note],
+        bound: Option<u32>,
+    ) -> Vec<AmbiguousNoteMatch> {
         let mut groups = BTreeMap::<_, Vec<_>>::new();
         for (note, partner) in before.iter().zip(&self.partners) {
             let Some(other) = partner.map(|index| &after[index]) else {
@@ -48,7 +53,7 @@ impl NoteMatching {
                 .zip(&self.taken)
                 .filter_map(|(note, taken)| (!taken).then_some(note)),
         );
-        groups
+        let mut ties: BTreeSet<_> = groups
             .into_iter()
             .filter_map(|(site, pitches)| {
                 let before = unmatched_before.get(&(site.track, site.channel, site.before_tick));
@@ -60,7 +65,23 @@ impl NoteMatching {
                 )
                 .then_some(site)
             })
-            .collect()
+            .collect();
+        if let Some(bound) = bound.filter(|&bound| bound > 0) {
+            let has_tick_moves = before.iter().zip(&self.partners).any(|(note, partner)| {
+                partner.is_some_and(|index| note.start != after[index].start)
+            });
+            if has_tick_moves {
+                for (left, right) in matching_groups(before, after, false) {
+                    for_each_window(&left, &right, bound, |left, right| {
+                        let selected = left.iter().filter_map(|&(index, from)| {
+                            Some((from, &after[self.partners[index]?]))
+                        });
+                        window_ties(left, right, selected, bound, &mut ties);
+                    });
+                }
+            }
+        }
+        ties.into_iter().collect()
     }
 }
 
@@ -149,13 +170,32 @@ fn pitch_distance(a: u8, b: u8) -> i128 {
 /// editable attributes and order (#121).
 /// An absent bound pairs the same Tick and pitch, including within a stack.
 pub(crate) fn match_notes(before: &[Note], after: &[Note], tolerance: Option<u32>) -> NoteMatching {
+    let mut partners = vec![None; before.len()];
+    let mut taken = vec![false; after.len()];
+    let bound = tolerance.unwrap_or(0);
+    for (before, after) in matching_groups(before, after, tolerance.is_none()) {
+        for_each_window(&before, &after, bound, |before, after| {
+            pair_window(before, after, bound, &mut |source, target| {
+                partners[source] = Some(target);
+                taken[target] = true;
+            });
+        });
+    }
+    NoteMatching { partners, taken }
+}
+
+fn matching_groups<'a>(
+    before: &'a [Note],
+    after: &'a [Note],
+    split_pitches: bool,
+) -> impl Iterator<Item = (Vec<IndexedNote<'a>>, Vec<IndexedNote<'a>>)> {
     let mut groups = BTreeMap::<_, (Vec<_>, Vec<_>)>::new();
     for (index, note) in before.iter().enumerate() {
         groups
             .entry((
                 note.track,
                 note.channel,
-                tolerance.is_none().then_some(note.pitch),
+                split_pitches.then_some(note.pitch),
             ))
             .or_default()
             .0
@@ -166,37 +206,30 @@ pub(crate) fn match_notes(before: &[Note], after: &[Note], tolerance: Option<u32
             .entry((
                 note.track,
                 note.channel,
-                tolerance.is_none().then_some(note.pitch),
+                split_pitches.then_some(note.pitch),
             ))
             .or_default()
             .1
             .push((index, note));
     }
-
-    let mut partners = vec![None; before.len()];
-    let mut taken = vec![false; after.len()];
-    for (mut before, mut after) in groups.into_values() {
-        // Distinct pitches struck at a Tick commute. Occurrence still gives the
-        // written order within one pitch.
+    groups.into_values().map(|(mut before, mut after)| {
+        // Distinct pitches struck at a Tick commute. Occurrence still gives
+        // the written order within one pitch.
         let order = |&(_, note): &IndexedNote<'_>| (note.start, note.pitch, note.occurrence);
         before.sort_unstable_by_key(order);
         after.sort_unstable_by_key(order);
-        pair_windows(&before, &after, tolerance.unwrap_or(0), |source, target| {
-            partners[source] = Some(target);
-            taken[target] = true;
-        });
-    }
-    NoteMatching { partners, taken }
+        (before, after)
+    })
 }
 
 type IndexedNote<'a> = (usize, &'a Note);
 
 /// A gap wider than the bound separates independent assignments.
-fn pair_windows(
+fn for_each_window(
     mut before: &[IndexedNote<'_>],
     mut after: &[IndexedNote<'_>],
     bound: u32,
-    mut pair: impl FnMut(usize, usize),
+    mut window: impl FnMut(&[IndexedNote<'_>], &[IndexedNote<'_>]),
 ) {
     while let (Some(&(_, first)), Some(&(_, second))) = (before.first(), after.first()) {
         let mut until = first.start.min(second.start);
@@ -217,7 +250,7 @@ fn pair_windows(
         let (window_before, rest_before) = before.split_at(left);
         let (window_after, rest_after) = after.split_at(right);
         if !window_before.is_empty() && !window_after.is_empty() {
-            pair_window(window_before, window_after, bound, &mut pair);
+            window(window_before, window_after);
         }
         (before, after) = (rest_before, rest_after);
     }
@@ -326,46 +359,28 @@ fn assign(
     {
         return pair_stack(before, after, pair);
     }
-    let key = |&(_, note): &IndexedNote<'_>| {
-        (
-            note.start,
-            note.pitch,
-            note.occurrence,
-            note.duration,
-            note.velocity,
-            note.release_velocity,
-        )
-    };
     // The graph is built in the same direction for both calls, so residual
     // path ties cannot pick a different correspondence when the Takes swap.
-    let swapped = before.iter().map(key).gt(after.iter().map(key));
+    let swapped = before
+        .iter()
+        .map(assignment_key)
+        .gt(after.iter().map(assignment_key));
     let (left, right) = if swapped {
         (after, before)
     } else {
         (before, after)
     };
-    let mut candidates = Vec::new();
-    for (i, &(_, note)) in left.iter().enumerate() {
-        let low = note.start.saturating_sub(bound);
-        let high = note.start.saturating_add(bound);
-        let from = right.partition_point(|&(_, other)| other.start < low);
-        let until = right.partition_point(|&(_, other)| other.start <= high);
-        for (j, &(_, other)) in right.iter().enumerate().take(until).skip(from) {
-            let [release, editable] = attribute_differences(note, other);
-            candidates.push(Candidate {
-                left: i,
-                right: j,
-                cost: [
-                    i128::from(note.start.abs_diff(other.start)),
-                    pitch_distance(note.pitch, other.pitch),
-                    release as i128,
-                    editable as i128,
-                    i.abs_diff(j) as i128,
-                    i as i128 + j as i128,
-                ],
-            });
-        }
-    }
+    let candidates = candidates_within(left, right, bound, |i, j, note, other| {
+        let [release, editable] = attribute_differences(note, other);
+        [
+            i128::from(note.start.abs_diff(other.start)),
+            pitch_distance(note.pitch, other.pitch),
+            release as i128,
+            editable as i128,
+            i.abs_diff(j) as i128,
+            i as i128 + j as i128,
+        ]
+    });
     let mut pair_in_direction = |a, b| {
         if swapped {
             pair(b, a);
@@ -377,6 +392,166 @@ fn assign(
     for (i, j) in ordered_assignment(left, right, candidates) {
         pair_in_direction(left[i].0, right[j].0);
     }
+}
+
+fn candidates_within(
+    left: &[IndexedNote<'_>],
+    right: &[IndexedNote<'_>],
+    bound: u32,
+    cost: impl Fn(usize, usize, &Note, &Note) -> Cost,
+) -> Vec<Candidate> {
+    let mut candidates = Vec::new();
+    for (i, &(_, note)) in left.iter().enumerate() {
+        let low = note.start.saturating_sub(bound);
+        let high = note.start.saturating_add(bound);
+        let from = right.partition_point(|&(_, other)| other.start < low);
+        let until = right.partition_point(|&(_, other)| other.start <= high);
+        for (j, &(_, other)) in right.iter().enumerate().take(until).skip(from) {
+            candidates.push(Candidate {
+                left: i,
+                right: j,
+                cost: cost(i, j, note, other),
+            });
+        }
+    }
+    candidates
+}
+
+fn window_ties<'a>(
+    left: &[IndexedNote<'_>],
+    right: &[IndexedNote<'_>],
+    selected: impl Iterator<Item = (&'a Note, &'a Note)>,
+    bound: u32,
+    ties: &mut BTreeSet<AmbiguousNoteMatch>,
+) {
+    let swapped = left
+        .iter()
+        .map(assignment_key)
+        .gt(right.iter().map(assignment_key));
+    let (left, right) = if swapped {
+        (right, left)
+    } else {
+        (left, right)
+    };
+    let addresses = |from: &Note, to: &Note| ((from.start, from.pitch), (to.start, to.pitch));
+    let mut used = BTreeMap::<_, usize>::new();
+    let mut count = 0;
+    let mut ticks = 0;
+    let mut pitches = 0;
+    for (first, second) in selected {
+        let (first, second) = if swapped {
+            (second, first)
+        } else {
+            (first, second)
+        };
+        *used.entry(addresses(first, second)).or_default() += 1;
+        count += 1;
+        ticks += i128::from(first.start.abs_diff(second.start));
+        pitches += pitch_distance(first.pitch, second.pitch);
+    }
+    // At zero Tick cost only correspondence within one Tick can tie.
+    if ticks == 0 {
+        return;
+    }
+    let bound = bound.min(u32::try_from(ticks).unwrap_or(u32::MAX));
+    let mut candidates = candidates_within(left, right, bound, |_, _, first, second| {
+        [
+            i128::from(first.start.abs_diff(second.start)),
+            pitch_distance(first.pitch, second.pitch),
+            0,
+            0,
+            0,
+            0,
+        ]
+    });
+    candidates.retain(|candidate| candidate.cost[1] <= pitches);
+    if candidates.len() == count {
+        return;
+    }
+
+    let report_alternative = |increasing: Option<_>, ties: &mut BTreeSet<AmbiguousNoteMatch>| {
+        let mut probe = candidates.clone();
+        for candidate in &mut probe {
+            let address = addresses(left[candidate.left].1, right[candidate.right].1);
+            candidate.cost[2] = i128::from(increasing.map_or_else(
+                || used.contains_key(&address),
+                |selected| address != selected,
+            ));
+        }
+        let alternative = ordered_assignment(left, right, probe);
+        if alternative.len() != count {
+            return false;
+        }
+        let mut alt_used = BTreeMap::<_, usize>::new();
+        let mut alt_ticks = 0;
+        let mut alt_pitches = 0;
+        for (first, second) in alternative {
+            let first = left[first].1;
+            let second = right[second].1;
+            alt_ticks += i128::from(first.start.abs_diff(second.start));
+            alt_pitches += pitch_distance(first.pitch, second.pitch);
+            *alt_used.entry(addresses(first, second)).or_default() += 1;
+        }
+        if alt_ticks != ticks || alt_pitches != pitches {
+            return false;
+        }
+        let mut found = false;
+        for (&pair, &count) in &used {
+            if alt_used.get(&pair).copied().unwrap_or(0) < count {
+                let ((first, _), (second, _)) = pair;
+                // The display uses the chosen pair's Tick coordinates.
+                let (before_tick, after_tick) = if swapped {
+                    (second, first)
+                } else {
+                    (first, second)
+                };
+                ties.insert(AmbiguousNoteMatch {
+                    track: left[0].1.track,
+                    channel: left[0].1.channel,
+                    before_tick,
+                    after_tick,
+                });
+                found = true;
+            }
+        }
+        found
+    };
+    // With unique addresses, an alternative must introduce an address pair
+    // absent from the chosen correspondence. Find one in one additional solve.
+    if report_alternative(None, ties) {
+        return;
+    }
+    // An alternative limited to the same address pairs can only increase the
+    // use of a pair where both of its addresses name more than one strike.
+    let repeated = |notes: &[IndexedNote<'_>]| {
+        notes
+            .windows(2)
+            .filter_map(|pair| {
+                let (a, b) = (pair[0].1, pair[1].1);
+                (a.start == b.start && a.pitch == b.pitch).then_some((a.start, a.pitch))
+            })
+            .collect::<BTreeSet<_>>()
+    };
+    let repeats = [repeated(left), repeated(right)];
+    for &pair in used.keys() {
+        if repeats[0].contains(&pair.0)
+            && repeats[1].contains(&pair.1)
+            && report_alternative(Some(pair), ties)
+        {
+            break;
+        }
+    }
+}
+
+fn assignment_key(&(_, note): &IndexedNote<'_>) -> (u32, u8, u32, u32, u8, Option<u8>) {
+    (
+        note.start,
+        note.pitch,
+        note.occurrence,
+        note.duration,
+        note.velocity,
+        note.release_velocity,
+    )
 }
 
 fn ordered_assignment(
@@ -506,6 +681,7 @@ type Pair = (usize, usize);
 type Cost = [i128; 6];
 const ZERO: Cost = [0; 6];
 
+#[derive(Clone, Copy)]
 struct Candidate {
     left: usize,
     right: usize,

@@ -528,7 +528,7 @@ pub fn diff_report(before: &Take, after: &Take, tolerance: Option<u32>) -> Resul
     let same_tick_only = tolerance.is_none() && tolerance_ticks == 0;
     let bound = (same_tick_only || tolerance_ticks > 0).then_some(tolerance_ticks);
     let matching = match_notes(&before_notes, &after_notes, bound);
-    let ambiguous_note_matches = matching.ambiguous(&before_notes, &after_notes);
+    let ambiguous_note_matches = matching.ambiguous(&before_notes, &after_notes, bound);
     let stacked_note_matches = matching.stacked(&before_notes, &after_notes);
     let NoteMatching {
         partners: matched_to,

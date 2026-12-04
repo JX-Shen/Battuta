@@ -1588,3 +1588,58 @@ fn a_chord_discloses_a_tie_about_which_pitch_was_removed() {
         }
     }
 }
+
+#[test]
+fn equally_good_note_matches_span_the_whole_tolerance_window() {
+    use common::{build_note_event_take, mid};
+    use serde_json::Value;
+
+    let dir = tempfile::tempdir().unwrap();
+    let make = |name: &str, notes: [(u32, u8, u8); 4]| {
+        let mut events: Vec<_> = notes
+            .into_iter()
+            .flat_map(|(tick, pitch, velocity)| {
+                [(tick, 0x90, pitch, velocity), (tick + 8, 0x80, pitch, 17)]
+            })
+            .collect();
+        events.sort_unstable_by_key(|event| event.0);
+        build_note_event_take(&dir.path().join(format!("{name}.mid")), &[events])
+    };
+    let before = make(
+        "before",
+        [(100, 60, 40), (100, 64, 80), (110, 61, 60), (110, 65, 100)],
+    );
+    let after = make(
+        "after",
+        [(120, 67, 40), (120, 69, 60), (130, 71, 80), (130, 72, 100)],
+    );
+    let unique = make(
+        "unique",
+        [(120, 60, 40), (120, 64, 80), (130, 61, 60), (130, 65, 100)],
+    );
+    let compare = |before, after, bound| {
+        let result = mid()
+            .args(["diff", "--json", "--tolerance", bound])
+            .args([before, after])
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+        report["ambiguous_note_matches"].as_array().unwrap().clone()
+    };
+    let forward = compare(&before, &after, "120");
+    let reverse = compare(&after, &before, "120");
+    assert!(
+        !forward.is_empty(),
+        "the Tick and pitch distances tie across start Ticks"
+    );
+    assert_eq!(forward.len(), reverse.len());
+    for site in forward {
+        assert!(reverse.contains(&serde_json::json!({
+            "track": site["track"], "channel": site["channel"],
+            "before_tick": site["after_tick"], "after_tick": site["before_tick"]
+        })));
+    }
+    assert!(compare(&before, &after, "0").is_empty());
+    assert!(compare(&before, &unique, "120").is_empty());
+}
