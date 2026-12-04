@@ -835,12 +835,12 @@ impl Take {
         // Restating the same time signature is what some exports do at every
         // Bar; it changes nothing. Stating a different one moves every later Bar
         // line, which is what this cannot answer for.
-        // A statement at the written end governs no Tick before it (#136).
+        // Opening statements must agree (#3). Later statements at the written
+        // end govern no Tick before it (#136).
         let written_end = length_ticks(&smf);
-        if let Some(changed) = stated
-            .iter()
-            .find(|statement| statement.tick < written_end && statement.value != first)
-        {
+        if let Some(changed) = stated.iter().find(|statement| {
+            (statement.tick == 0 || statement.tick < written_end) && statement.value != first
+        }) {
             return Err(Error::TimeSignatureChanges {
                 path: self.described_path(),
                 at_tick: changed.tick,

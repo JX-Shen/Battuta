@@ -1475,6 +1475,47 @@ const FOUR_FOUR: Event = (
 const END_OF_TRACK: TrackEventKind<'static> = TrackEventKind::Meta(MetaMessage::EndOfTrack);
 
 #[test]
+fn a_strike_at_tick_zero_still_needs_one_opening_time_signature() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("opening-and-end.mid");
+    let opening = vec![FOUR_FOUR, (0, END_OF_TRACK)];
+    let voice = vec![
+        common::strike(0, 60),
+        common::release(0, 60),
+        (0, END_OF_TRACK),
+    ];
+    write_source(&path, PPQ, vec![opening.clone(), voice.clone()]);
+    let info = common::info_json(&path);
+    assert_eq!(info["length_ticks"], 0);
+    assert_eq!(info["length_bars"], 1);
+    let selected =
+        common::human_output(&["inspect", path.to_str().unwrap(), "--bars", "1:1", "--json"]);
+    let selected: serde_json::Value = serde_json::from_str(&selected).unwrap();
+    assert_eq!(selected["notes"].as_array().unwrap().len(), 1);
+    assert_eq!(selected["notes"][0]["start"], 0);
+
+    let conflicting = vec![
+        (
+            0,
+            TrackEventKind::Meta(MetaMessage::TimeSignature(3, 2, 24, 8)),
+        ),
+        (0, END_OF_TRACK),
+    ];
+    write_source(&path, PPQ, vec![opening, conflicting, voice]);
+    let info = common::info_json(&path);
+    assert_eq!(info["length_ticks"], 0);
+    assert!(info["time_signature"].is_null());
+    assert!(info["length_bars"].is_null());
+    mid()
+        .arg("inspect")
+        .arg(&path)
+        .args(["--bars", "1:1"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("at tick 0"));
+}
+
+#[test]
 fn a_strike_at_the_written_end_makes_its_bar_selectable() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("strike-at-the-end.mid");
