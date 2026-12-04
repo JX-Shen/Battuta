@@ -418,40 +418,86 @@ fn reordered_tracks<'a>(
     if before.len() != after.len() || before == after {
         return Vec::new();
     }
-    let mut occurrences = HashMap::<&[TrackEvent<'a>], usize>::new();
-    for track in before {
-        *occurrences.entry(track).or_default() += 1;
-    }
-    for track in after {
-        let Some(remaining) = occurrences.remove(track.as_slice()) else {
-            return Vec::new();
-        };
-        if remaining > 1 {
-            occurrences.insert(track, remaining - 1);
-        }
-    }
-    // A Tempo may move between otherwise identical tracks (#90).
+    let source = track_occurrences(before);
+    let target = track_occurrences(after);
+    let whole_permutation = source.len() == target.len()
+        && source.iter().all(|(track, occurrences)| {
+            target
+                .get(track)
+                .is_some_and(|other| other.len() == occurrences.len())
+        });
     let without_tempo = |(_, kind): &(u32, TrackEventKind<'_>)| {
         !matches!(kind, TrackEventKind::Meta(MetaMessage::Tempo(_)))
     };
-    if before.iter().zip(after).all(|(before, after)| {
-        events_at_ticks(before)
+    let tempo_only = |track: usize| {
+        events_at_ticks(&before[track])
             .filter(without_tempo)
-            .eq(events_at_ticks(after).filter(without_tempo))
-    }) {
-        return Vec::new();
+            .eq(events_at_ticks(&after[track]).filter(without_tempo))
+    };
+
+    let mut reordered = Vec::new();
+    if whole_permutation {
+        if (0..before.len()).all(tempo_only) {
+            // A Tempo may move between otherwise identical tracks (#90).
+            return Vec::new();
+        }
+        reordered.extend(
+            before
+                .iter()
+                .zip(after)
+                .enumerate()
+                .filter(|(_, (before, after))| before != after)
+                .map(|(track, _)| track),
+        );
+    } else {
+        let mut destinations = vec![None; before.len()];
+        for (events, origins) in &source {
+            if let ([origin], Some([destination])) =
+                (origins.as_slice(), target.get(events).map(Vec::as_slice))
+            {
+                if origin != destination {
+                    destinations[*origin] = Some(*destination);
+                }
+            }
+        }
+        let mut visited = vec![false; before.len()];
+        for start in 0..before.len() {
+            let mut here = Some(start);
+            let mut path = Vec::new();
+            while let Some(track) = here {
+                if std::mem::replace(&mut visited[track], true) {
+                    break;
+                }
+                path.push(track);
+                here = destinations[track];
+            }
+            // Exact, unique matches are injective: a path reaching a cycle
+            // has to start within it. Edits on other tracks cannot hide it.
+            if here == Some(start) && !path.iter().copied().all(tempo_only) {
+                reordered.extend(path);
+            }
+        }
     }
-    before
-        .iter()
-        .zip(after)
-        .enumerate()
-        .filter(|(_, (before, after))| before != after)
-        .map(|(track, _)| UnreachableDifference {
+
+    reordered.sort_unstable();
+    reordered
+        .into_iter()
+        .map(|track| UnreachableDifference {
             kind: UnreachableKind::TrackStructure,
             track: Some(track),
             tick: None,
         })
         .collect()
+}
+
+fn track_occurrences<'a, 'm>(
+    tracks: &'a [Vec<TrackEvent<'m>>],
+) -> HashMap<&'a [TrackEvent<'m>], Vec<usize>> {
+    let mut occurrences = HashMap::<_, Vec<_>>::new();
+    for (index, track) in tracks.iter().enumerate() {
+        occurrences.entry(track.as_slice()).or_default().push(index);
+    }
+    occurrences
 }
 
 /// Address the last statement at each track and Tick, as the tempo Edits
