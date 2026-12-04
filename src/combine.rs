@@ -383,6 +383,7 @@ fn combine_reporting(
         shared_release_conflicts(
             kept.iter()
                 .map(|&(built, original)| (built, Some(original))),
+            &[],
             &mut |error| Err(core_invalid(error)),
         )?;
     }

@@ -567,7 +567,7 @@ pub(crate) fn apply_checked(
                 .and_then(|index| original.get(&(note.track, index)).copied());
             (note, source)
         });
-        shared_release_conflicts(kept, &mut |error| {
+        shared_release_conflicts(kept, allowed, &mut |error| {
             if matches!(error, Error::CombinedSharedChannelReleaseCoincidence { .. }) {
                 conflict(error)?;
             }
@@ -746,10 +746,10 @@ fn stay_distinct(
     Ok(expected)
 }
 
-/// One site the run is allowed to leave unranked: a channel-state statement's
-/// track, channel and Tick, including when only the note was edited — #42.
+/// One site the run is allowed to leave unranked: a track, channel and Tick.
 ///
-/// The state event's own address, never the notes' track.
+/// For a channel-state statement and a strike, name the statement (#42).
+/// For two coincident releases across tracks, name either release (#133).
 /// Spelled `t2:c0:s1920` — the same three letters a note's
 /// identity uses for the same three facts (ADR-0002), so that one grammar
 /// answers "which track, which channel, which Tick" wherever it is asked.
@@ -1567,6 +1567,7 @@ fn resolved(path: &Path) -> Option<std::path::PathBuf> {
 /// have to be paired, read against their source notes (#114, #133).
 pub(crate) fn shared_release_conflicts<'a>(
     kept: impl Iterator<Item = (&'a Note, Option<&'a Note>)>,
+    allowed: &[Site],
     conflict: &mut impl FnMut(Error) -> Result<()>,
 ) -> Result<()> {
     let mut by_pitch = BTreeMap::<_, Vec<_>>::new();
@@ -1577,6 +1578,13 @@ pub(crate) fn shared_release_conflicts<'a>(
             .push((built, original));
     }
     let end = |note: &Note| note.start + note.duration;
+    let named = |note: &Note, tick| {
+        allowed.contains(&Site {
+            track: note.track,
+            channel: note.channel,
+            tick,
+        })
+    };
     for notes in by_pitch.values_mut() {
         notes.sort_by_key(|&(built, _)| (built.start, built.track));
         for (index, &(first, original_first)) in notes.iter().enumerate() {
@@ -1598,6 +1606,8 @@ pub(crate) fn shared_release_conflicts<'a>(
                     && !had_coincidence
                     && original_first.unwrap_or(first).release()
                         != original_second.unwrap_or(second).release()
+                    && !named(first, first_end)
+                    && !named(second, second_end)
                 {
                     conflict(Error::CombinedSharedChannelReleaseCoincidence {
                         tick: first_end,

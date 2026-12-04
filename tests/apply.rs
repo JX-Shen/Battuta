@@ -2314,6 +2314,55 @@ fn newly_coincident_releases_across_tracks_cannot_change_messages_by_merge_order
 }
 
 #[test]
+fn either_coincident_release_site_can_be_left_unranked() {
+    let dir = tempfile::tempdir().unwrap();
+    let take = |name: &str, end| {
+        common::build_note_event_take(
+            &dir.path().join(name),
+            &[
+                vec![(0, 0x92, 60, 80), (end, 0x82, 60, 17)],
+                vec![(5, 0x92, 60, 90), (15, 0x82, 60, 99)],
+                vec![(5, 0x92, 62, 90), (15, 0x82, 62, 99)],
+            ],
+        )
+    };
+    let input = take("source.mid", 10);
+    let expected = take("expected.mid", 15);
+    let input_bytes = std::fs::read(&input).unwrap();
+    let edits = edit_set(
+        dir.path(),
+        "resize",
+        r#"{"kind":"resize_note","id":"t0:c2:p60:s0:n0","delta_ticks":5}"#,
+    );
+    let output = dir.path().join("output.mid");
+    let apply = |site: &str| {
+        let mut command = mid();
+        command
+            .arg("apply")
+            .args([&input, &edits])
+            .arg("-o")
+            .arg(&output)
+            .args(["--allow-unranked", site]);
+        command
+    };
+    for site in ["t0:c2:s15", "t1:c2:s15"] {
+        apply(site).assert().success();
+        assert_eq!(event_stream(&output), event_stream(&expected));
+    }
+    let previous = b"previous output";
+    std::fs::write(&output, previous).unwrap();
+    for site in ["t0:c2:s10", "t0:c0:s15", "t2:c2:s15"] {
+        apply(site)
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains("at tick 15"))
+            .stderr(predicates::str::contains("different messages"));
+        assert_eq!(std::fs::read(&output).unwrap(), previous);
+    }
+    assert_eq!(std::fs::read(&input).unwrap(), input_bytes);
+}
+
+#[test]
 fn a_zero_controller_move_preserves_its_place_after_the_program() {
     use common::{build_state_tracks, control_change, program_change, release, strike};
 
