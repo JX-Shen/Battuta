@@ -1340,6 +1340,13 @@ fn event_differences(
                 UnreachableDifference::at(UnreachableKind::Uncompared(site.kind), track, site.tick)
             }),
     );
+    differences.extend(
+        crate::uncompared::split_sysex_changes(before, after)
+            .into_iter()
+            .map(|(track, tick)| {
+                UnreachableDifference::at(UnreachableKind::SysExOrder, track, tick)
+            }),
+    );
     for (track, tick) in crate::rank::release_order_changes(before, after) {
         let difference = UnreachableDifference::at(UnreachableKind::EventOrder, track, tick);
         if !differences.contains(&difference) {

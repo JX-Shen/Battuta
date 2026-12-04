@@ -205,18 +205,27 @@ pub(crate) fn not_compared(
     }
 
     let mut sysex_locations = Vec::new();
-    if let (Some(before), Some(after)) = (
-        before_events.get(&Uncompared::SysEx),
-        after_events.get(&Uncompared::SysEx),
-    ) {
-        if count(before) > 1 && count(after) > 1 {
-            sysex_locations = sysex_order_locations(before_smf, after_smf, &mut names_at);
-            if !sysex_locations.is_empty() {
-                found
-                    .entry(Uncompared::SysEx)
-                    .or_insert_with(|| events_of(count(before), count(after)));
-            }
-        }
+    let same_tick = sysex_order_locations(before_smf, after_smf);
+    for (track, tick) in same_tick
+        .into_iter()
+        .chain(split_sysex_changes(before_smf, after_smf))
+        .collect::<std::collections::BTreeSet<_>>()
+    {
+        let [before_track_names, after_track_names] = names_at(track);
+        sysex_locations.push(NotComparedLocation::SysExOrder {
+            track,
+            before_track_names,
+            after_track_names,
+            tick,
+        });
+    }
+    if !sysex_locations.is_empty() {
+        found.entry(Uncompared::SysEx).or_insert_with(|| {
+            events_of(
+                before_events.get(&Uncompared::SysEx).map_or(0, count),
+                after_events.get(&Uncompared::SysEx).map_or(0, count),
+            )
+        });
     }
 
     let mut written_locations = BTreeMap::<_, Vec<_>>::new();
@@ -462,11 +471,7 @@ fn count(events: &Events) -> usize {
     events.values().sum()
 }
 
-fn sysex_order_locations(
-    before: &midly::Smf<'_>,
-    after: &midly::Smf<'_>,
-    names_at: &mut impl FnMut(usize) -> [Arc<[String]>; 2],
-) -> Vec<NotComparedLocation> {
+fn sysex_order_locations(before: &midly::Smf<'_>, after: &midly::Smf<'_>) -> Vec<(usize, u32)> {
     fn by_site<'a>(smf: &midly::Smf<'a>) -> BTreeMap<(usize, u32), Vec<Cow<'a, [u8]>>> {
         let mut packets = BTreeMap::<_, Vec<_>>::new();
         for (track, events) in smf.tracks.iter().enumerate() {
@@ -495,15 +500,7 @@ fn sysex_order_locations(
         .into_iter()
         .filter_map(|((track, tick), before)| {
             let after = after.get(&(track, tick))?;
-            sysex_order_changed(&before, after).then(|| {
-                let [before_track_names, after_track_names] = names_at(track);
-                NotComparedLocation::SysExOrder {
-                    track,
-                    before_track_names,
-                    after_track_names,
-                    tick,
-                }
-            })
+            sysex_order_changed(&before, after).then_some((track, tick))
         })
         .collect()
 }
@@ -524,22 +521,71 @@ pub(crate) fn sysex_order_changed_at_tick(
 fn complete_sysex_at_tick<'a>(
     events: impl IntoIterator<Item = TrackEventKind<'a>>,
 ) -> Vec<Cow<'a, [u8]>> {
+    complete_sysex(events.into_iter().map(|event| (0, event)))
+        .into_iter()
+        .map(|(_, _, payload)| payload)
+        .collect()
+}
+
+/// End Ticks where a message continued across Ticks assembles to a different payload.
+pub(crate) fn split_sysex_changes(
+    before: &midly::Smf<'_>,
+    after: &midly::Smf<'_>,
+) -> Vec<(usize, u32)> {
+    fn split_payloads<'a>(
+        track: &[midly::TrackEvent<'a>],
+    ) -> BTreeMap<(u32, u32), BTreeMap<Cow<'a, [u8]>, usize>> {
+        let completed = complete_sysex(track.iter().scan(0, |tick, event| {
+            *tick += event.delta.as_int();
+            Some((*tick, event.kind))
+        }));
+        let mut split = BTreeMap::<_, BTreeMap<_, _>>::new();
+        for (start, end, payload) in completed {
+            if start != end {
+                *split
+                    .entry((start, end))
+                    .or_default()
+                    .entry(payload)
+                    .or_default() += 1;
+            }
+        }
+        split
+    }
+
+    let mut changes = Vec::new();
+    for (track, (before, after)) in before.tracks.iter().zip(&after.tracks).enumerate() {
+        if before == after {
+            continue;
+        }
+        let after = split_payloads(after);
+        for (span, payloads) in split_payloads(before) {
+            if after.get(&span).is_some_and(|other| *other != payloads) {
+                changes.push((track, span.1));
+            }
+        }
+    }
+    changes
+}
+
+fn complete_sysex<'a>(
+    events: impl IntoIterator<Item = (u32, TrackEventKind<'a>)>,
+) -> Vec<(u32, u32, Cow<'a, [u8]>)> {
     let mut complete = Vec::new();
-    let mut pending: Option<Vec<u8>> = None;
-    for event in events {
+    let mut pending: Option<(u32, Vec<u8>)> = None;
+    for (tick, event) in events {
         match event {
             TrackEventKind::SysEx(payload) if payload.ends_with(&[0xf7]) => {
                 pending = None;
-                complete.push(Cow::Borrowed(payload));
+                complete.push((tick, tick, Cow::Borrowed(payload)));
             }
-            TrackEventKind::SysEx(payload) => pending = Some(payload.to_vec()),
+            TrackEventKind::SysEx(payload) => pending = Some((tick, payload.to_vec())),
             TrackEventKind::Escape(part) => {
-                if let Some(mut payload) = pending.take() {
+                if let Some((start, mut payload)) = pending.take() {
                     payload.extend_from_slice(part);
                     if part.ends_with(&[0xf7]) {
-                        complete.push(Cow::Owned(payload));
+                        complete.push((start, tick, Cow::Owned(payload)));
                     } else {
-                        pending = Some(payload);
+                        pending = Some((start, payload));
                     }
                 }
             }

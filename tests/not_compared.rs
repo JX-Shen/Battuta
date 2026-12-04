@@ -975,3 +975,49 @@ fn written_pressure_name_and_instrument_scope_changes_are_disclosed() {
         );
     }
 }
+
+#[test]
+fn reordering_continuation_bytes_changes_the_assembled_tuning() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, first, second| {
+        common::build_state_tracks(
+            &dir.path().join(format!("{name}.mid")),
+            &[vec![
+                (100, TrackEventKind::SysEx(&LOWER_C[..7])),
+                (110, TrackEventKind::Escape(first)),
+                (110, TrackEventKind::Escape(second)),
+                (110, TrackEventKind::Escape(&LOWER_C[9..])),
+            ]],
+        )
+    };
+    let a = write("a", &[14], &[64]);
+    let b = write("b", &[64], &[14]);
+    let edits = dir.path().join("edits.json");
+    for (before, after) in [(&a, &b), (&b, &a)] {
+        let diff = diff_json(before.to_str().unwrap(), after);
+        assert_eq!(
+            diff["not_compared"],
+            json!([{"kind":"sysex", "before":1, "after":1, "locations":[
+                {"track":0, "tick":110, "before_track_names":[], "after_track_names":[]}
+            ]}])
+        );
+        let derive = mid()
+            .args(["derive", "--json"])
+            .args([before, after])
+            .arg("-o")
+            .arg(&edits)
+            .output()
+            .unwrap();
+        assert_eq!(derive.status.code(), Some(1));
+        let receipt: Value = serde_json::from_slice(&derive.stdout).unwrap();
+        assert_eq!(
+            receipt["refusal"],
+            json!([{"kind":"sysex_order", "track":0, "tick":110}])
+        );
+        assert!(!edits.exists());
+    }
+    assert_eq!(
+        diff_json(a.to_str().unwrap(), &a)["not_compared"],
+        json!([])
+    );
+}
