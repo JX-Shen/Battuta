@@ -17,9 +17,9 @@
 //! `wording` is ADR-0005's own word for what this does.
 
 use battuta::{
-    BarPositions, BendDifference, BendSide, Controller, ControllerDifference, ControllerSide,
-    ElapsedTimes, Note, Program, ProgramDifference, StatedController, StatedProgram,
-    TempoDifference, TempoSide,
+    Bank, BankByte, BankValue, BarPositions, BendDifference, BendSide, Controller,
+    ControllerDifference, ControllerSide, ElapsedTimes, Note, Program, ProgramDifference,
+    StatedController, StatedProgram, TempoDifference, TempoSide,
 };
 
 pub type TrackNameBytes = [Vec<battuta::TrackNameBytes>];
@@ -621,11 +621,41 @@ fn numbered(on_channel: u8, program: u8) -> String {
 /// difference like any other and a blank there would read as nothing having been
 /// said rather than as the Take saying nothing.
 pub fn program_difference(difference: &ProgramDifference) -> String {
-    let side = |program: Option<u8>| match program {
+    let side = |program: Option<u8>, bank| match program {
         None => "unstated".to_string(),
-        Some(program) => numbered(difference.channel, program),
+        Some(program) => with_bank_value(numbered(difference.channel, program), bank),
     };
-    format!("{} -> {}", side(difference.before), side(difference.after))
+    format!(
+        "{} -> {}",
+        side(difference.before, difference.before_bank),
+        side(difference.after, difference.after_bank)
+    )
+}
+
+pub fn program_strike_difference(difference: &battuta::ProgramStrikeDifference) -> String {
+    let side = |reading: Option<battuta::ProgramSelection>| match reading {
+        None => "unstated".to_string(),
+        Some(reading) => with_bank_value(
+            program(difference.channel, Some(reading.program)),
+            reading.bank,
+        ),
+    };
+    format!(
+        "strike {} reads {} -> {}",
+        difference.before_note,
+        side(difference.before),
+        side(difference.after)
+    )
+}
+
+fn with_bank_value(programme: String, bank: Option<BankValue>) -> String {
+    let Some(bank) = bank else { return programme };
+    let byte = |value: Option<u8>| value.map_or_else(|| "unstated".to_string(), |n| n.to_string());
+    format!(
+        "{programme}, Bank MSB {}, LSB {}",
+        byte(bank.msb),
+        byte(bank.lsb)
+    )
 }
 
 /// What one channel holds for one Controller: the state a passage begins in.
@@ -1572,9 +1602,10 @@ pub fn bend_rows(readings: &Readings, difference: &BendDifference) -> Vec<Vec<St
 /// What one channel is on: the state a passage begins in.
 pub fn programs(readings: &Readings, state: &Program) -> Vec<String> {
     let named = |value: &u8| program(state.channel, Some(*value));
+    let reading = state_reading(readings, &state.program, named, named);
     vec![
         channel(state.channel),
-        state_reading(readings, &state.program, named, named),
+        with_bank(readings, reading, state.bank.as_ref()),
     ]
 }
 
@@ -1594,8 +1625,54 @@ pub fn stated_program(readings: &Readings, stated: &StatedProgram) -> Vec<String
             readings.track_names.before,
         ),
         channel(stated.channel),
-        program(stated.channel, Some(stated.program)),
+        with_bank(
+            readings,
+            program(stated.channel, Some(stated.program)),
+            stated.bank.as_ref(),
+        ),
     ]
+}
+
+fn with_bank(readings: &Readings, programme: String, bank: Option<&Bank>) -> String {
+    match bank {
+        Some(bank) => format!(
+            "{programme}, {}",
+            bank_reading(readings, readings.track_names.before, bank)
+        ),
+        None => programme,
+    }
+}
+
+pub fn bank_reading(readings: &Readings, names: &TrackNameBytes, bank: &Bank) -> String {
+    let address = |source: &battuta::Candidate<u8>| {
+        format!(
+            "{} at {}",
+            track(source.track, &source.track_names, names),
+            at(readings, source.tick)
+        )
+    };
+    let byte = |reading: &BankByte| match reading {
+        BankByte::Unstated => "unstated".to_string(),
+        BankByte::Determinate { value, sources } => {
+            let locations = sources.iter().map(address).collect::<Vec<_>>().join(" or ");
+            format!("{value} from {locations}")
+        }
+        BankByte::Indeterminate {
+            candidates,
+            may_be_unstated,
+        } => {
+            let mut choices: Vec<_> = candidates
+                .iter()
+                .map(|source| format!("{} from {}", source.value, address(source)))
+                .collect();
+            if *may_be_unstated {
+                choices.push("unstated".to_string());
+            }
+            format!("indeterminate ({})", choices.join(" or "))
+        }
+        _ => unreachable!("a Bank byte has a known reading"),
+    };
+    format!("Bank MSB {}, LSB {}", byte(&bank.msb), byte(&bank.lsb))
 }
 
 /// The first Tick's sequence, where the continuing readings alone omit an

@@ -660,7 +660,7 @@ fn the_listed_messages_are_disclosed_when_their_track_or_tick_changes() {
         )
     };
     for number in [
-        0, 32, 6, 38, 96, 97, 98, 99, 100, 101, 84, 88, 120, 121, 122, 123, 124, 125, 126, 127,
+        6, 38, 96, 97, 98, 99, 100, 101, 84, 88, 120, 121, 122, 123, 124, 125, 126, 127,
     ] {
         let original = take("original.mid", 0, 10, number);
         let moved = take("moved.mid", 0, 12, number);

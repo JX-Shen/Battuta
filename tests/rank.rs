@@ -672,7 +672,9 @@ fn a_mixed_site_ignores_strike_permutations_that_do_not_cross_the_state() {
     assert_eq!(diff(&after, &before), "no differences\n");
 }
 
-/// Repeated statements and colliding notes retain their own occurrences. #33.
+/// Repeated statements and colliding notes retain their own occurrences. The
+/// second Program 40 selects a new Bank, so crossing it changes the strike
+/// even though the Program number repeats (#33, #147).
 #[test]
 fn duplicate_notes_and_statements_keep_their_corresponding_relations() {
     let dir = tempfile::tempdir().unwrap();
@@ -681,8 +683,10 @@ fn duplicate_notes_and_statements_keep_their_corresponding_relations() {
         480,
         &[(0, 4, 4)],
         &[
+            common::control_change(0, 0, 0),
             common::strike(0, 60),
             common::program_change(0, 40),
+            common::control_change(0, 0, 8),
             common::strike(0, 60),
             common::program_change(0, 40),
             common::release(480, 60),
@@ -695,8 +699,10 @@ fn duplicate_notes_and_statements_keep_their_corresponding_relations() {
         480,
         &[(0, 4, 4)],
         &[
+            common::control_change(0, 0, 0),
             common::strike(0, 60),
             common::program_change(0, 40),
+            common::control_change(0, 0, 8),
             common::program_change(0, 40),
             common::strike(0, 60),
             common::release(480, 60),
@@ -1517,14 +1523,29 @@ fn apply_inserts_bank_selection_before_program_and_replaces_it_in_place() {
 }
 
 #[test]
-fn diff_reports_bank_value_changes_when_existing_rank_is_kept() {
+fn diff_reports_bank_value_changes_that_the_program_reads_when_rank_is_kept() {
     use serde_json::json;
 
     let dir = tempfile::tempdir().unwrap();
     for (case, before, target) in bank_rank_cases(dir.path()) {
         let report = diff_json(&before, &target);
         assert_eq!(report["rank_disagreements"], json!([]), "{case}");
-        assert_eq!(report["controllers"].as_array().unwrap().len(), 1, "{case}");
+        assert_eq!(report["controllers"], json!([]), "{case}");
+        if case == "replace-after" {
+            assert_eq!(diff(&before, &target), "no differences\n", "{case}");
+            continue;
+        }
+        let programs = report["programs"].as_array().unwrap();
+        assert_eq!(programs.len(), 1, "{case}");
+        assert_eq!(programs[0]["before"], 4);
+        assert_eq!(programs[0]["after"], 4);
+        assert_eq!(programs[0]["after_bank"], json!({"msb": 8, "lsb": null}));
+        let before_bank = if case == "insert" {
+            json!(null)
+        } else {
+            json!({"msb": 0, "lsb": null})
+        };
+        assert_eq!(programs[0]["before_bank"], before_bank);
     }
     let (correct, reversed) = opposed_bank_orders(dir.path());
     for (source, target) in [(&correct, &reversed), (&reversed, &correct)] {

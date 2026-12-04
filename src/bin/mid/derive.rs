@@ -11,7 +11,7 @@ use std::path::PathBuf;
 /// default. A positive tolerance admits moves and transpositions, bounded
 /// by the difference in start Ticks in the source PPQ.
 /// Controller, Program and Tempo statements are reached at their own addresses.
-/// Event order within a Tick follows the same Rank rules as diff. Unreachable
+/// Written Rank within a Tick is verified against the target. Unreachable
 /// differences are listed by kind, track and Tick.
 ///
 /// Before writing, the Edit Set is applied and the resulting Take is

@@ -231,6 +231,10 @@ impl Take {
                 if note.track != state.track
                     && note.tick == state.tick
                     && state.channel == Some(note.channel)
+                    && state
+                        .controller
+                        .and_then(crate::program::bank_byte)
+                        .is_none()
                 {
                     against(note.track, Against::Notes);
                 }

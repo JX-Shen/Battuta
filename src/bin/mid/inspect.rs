@@ -71,6 +71,11 @@ use std::path::PathBuf;
 /// coverage, and `bends[].unranked` carries the intervals and candidate sources.
 /// Programs use `program.kind`; Controllers use `value.kind`, and `peak.kind`
 /// and `lowest.kind` for the two extremes.
+/// A Program reads the pending Bank Select bytes at its own written position.
+/// `programs[].bank` reports the Bank the opening Program read, and
+/// `stated_programs[].bank` gives each written Program's Bank. MSB and LSB
+/// carry their own source tracks and Ticks. A later Bank Select changes the
+/// pending Bank until another Program reads it.
 /// Both carry `unranked` intervals. A Controller candidate whose `value` is
 /// null is a Reset All Controllers: that track's last word at that Tick is a
 /// reset, printed `reset from track N`. `unranked_tempos` lists Tempo conflicts
@@ -379,7 +384,12 @@ pub fn run(args: Args) -> battuta::Result<()> {
         let rows: Vec<Vec<String>> = programs
             .stated
             .iter()
-            .filter(|stated| stated.tick > start)
+            .filter(|stated| {
+                stated.tick > start || stated.bank.is_some() && programs.programs.iter().all(|opening| {
+                    opening.channel != stated.channel || opening.bank != stated.bank
+                        || !matches!(opening.program, battuta::Reading::Determinate { value } if value == stated.program)
+                })
+            })
             .map(|stated| crate::wording::stated_program(readings, stated))
             .collect();
         if !rows.is_empty() {

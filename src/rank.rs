@@ -1693,12 +1693,18 @@ pub(crate) fn rank_differences(
     before_notes: &[Note],
     after_notes: &[Note],
     matched_to: &[Option<usize>],
+    programs: [&crate::program::ProgramHistory; 2],
 ) -> Result<RankDifferences> {
     let before_claims = claims(&before.smf()?, before_notes, false);
     let after_claims = claims(&after.smf()?, after_notes, false);
     let matched = |participant| match participant {
         Participant::Note(index) => matched_to[index].map(Participant::Note),
         Participant::Statement(_) => Some(participant),
+    };
+    let same_strike_program = |note: usize, after_note: usize| {
+        let before = programs[0].at_strike(&before_notes[note]);
+        let after = programs[1].at_strike(&after_notes[after_note]);
+        before.is_some() && before == after
     };
     let describe = |statement: Statement, show_controller: bool| -> Result<RankedStatement> {
         let before_names = before.names_of(statement.track)?;
@@ -1742,6 +1748,23 @@ pub(crate) fn rank_differences(
         let (Some(mine), Some(theirs)) = (mine, theirs) else {
             continue;
         };
+        if pair == RankedPairKind::BankSelectBeforeProgram {
+            let before = programs[0].at(channel, tick);
+            let after = programs[1].at(channel, tick);
+            if before.is_some()
+                && before == after
+                && matched_to.iter().enumerate().all(|(note, &after)| {
+                    let same_site =
+                        before_notes[note].channel == channel && before_notes[note].start == tick;
+                    !same_site
+                        || after.is_none_or(|after| {
+                            after_notes[after].start != tick || same_strike_program(note, after)
+                        })
+                })
+            {
+                continue;
+            }
+        }
         let mut relations = Vec::new();
         for (&(first, second), &before) in &mine.relations {
             let Some((after_first, after_second)) = matched(first).zip(matched(second)) else {
@@ -1752,6 +1775,16 @@ pub(crate) fn rank_differences(
             };
             if before.first == after.first {
                 continue;
+            }
+            if let (
+                RankedPairKind::ProgramBeforeStrike,
+                Participant::Note(note),
+                Participant::Note(after_note),
+            ) = (pair, second, after_second)
+            {
+                if same_strike_program(note, after_note) {
+                    continue;
+                }
             }
             if !before.causal && !after.causal {
                 if let (RankedPairKind::ReleaseAndStrike, Participant::Statement(release)) =

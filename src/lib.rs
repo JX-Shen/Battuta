@@ -44,8 +44,9 @@ pub use controller::{
 };
 pub use diff::{
     BendDifference, BendSide, Change, ControllerCandidateDifference, ControllerDifference,
-    ControllerSide, Diff, NoteChange, ProgramDifference, TempoCandidateDifference, TempoDifference,
-    TempoSide, UnrankedAcross, UnrankedBend, UnrankedController, UnrankedProgram,
+    ControllerSide, Diff, NoteChange, ProgramDifference, ProgramStrikeDifference,
+    TempoCandidateDifference, TempoDifference, TempoSide, UnrankedAcross, UnrankedBend,
+    UnrankedController, UnrankedProgram, UnrankedProgramBank, UnrankedProgramStrike,
     UnrankedStateSite,
 };
 pub use edit::{apply, apply_allowing, Edit, EditSet, Site};
@@ -56,7 +57,10 @@ pub use parameter::{
     Parameter, ParameterAt, ParameterDifference, ParameterKind, ParameterReading, ParameterTarget,
     ParameterValue,
 };
-pub use program::{gm_name, Program, Programs, StatedProgram, GM_PERCUSSION_CHANNEL};
+pub use program::{
+    gm_name, Bank, BankByte, BankValue, Program, ProgramSelection, Programs, StatedProgram,
+    GM_PERCUSSION_CHANNEL,
+};
 pub use rank::{RankDisagreement, RankedPairKind, UnrankedSite};
 pub use reading::{Candidate, Reading, UnrankedComparison, UnrankedSpan};
 pub use render::{Attribution, Rendering};

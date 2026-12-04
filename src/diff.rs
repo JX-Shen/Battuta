@@ -1,5 +1,6 @@
 use crate::error::{Error, Result};
-use crate::note::{match_notes, AmbiguousNoteMatch, Note, NoteMatching, StackedNoteMatch};
+use crate::note::{match_notes, AmbiguousNoteMatch, Note, NoteId, NoteMatching, StackedNoteMatch};
+use crate::program::{Bank, BankValue, ProgramHistory, ProgramSelection};
 use crate::rank::{RankDisagreement, UnrankedSite};
 use crate::take::{Take, Tempo};
 use serde::Serialize;
@@ -36,6 +37,8 @@ pub struct Diff {
     /// difference: which Program is selected is in the file, and what it sounds
     /// like is not compared here at all.
     pub programs: Vec<ProgramDifference>,
+    /// Where matched strikes read different Programs within their Tick (#147).
+    pub program_strikes: Vec<ProgramStrikeDifference>,
 
     /// Where the two Takes hold different values for a Controller. Never a Rig
     /// difference either, and never a list of events: what is compared is what
@@ -74,6 +77,8 @@ pub struct Diff {
     /// Tempo comparisons involving at least one candidate set (#117, #137).
     pub tempo_candidate_differences: Vec<TempoCandidateDifference>,
     pub unranked_programs: Vec<UnrankedProgram>,
+    pub unranked_program_banks: Vec<UnrankedProgramBank>,
+    pub unranked_program_strikes: Vec<UnrankedProgramStrike>,
     pub unranked_controllers: Vec<UnrankedController>,
     /// Channel-state/strike relations, distinct from continuing value conflicts — #42.
     pub unranked_state_sites: Vec<UnrankedStateSite>,
@@ -142,6 +147,17 @@ pub struct UnrankedProgram {
     pub channel: u8,
     #[serde(flatten)]
     pub interval: crate::UnrankedComparison<u8>,
+}
+
+/// A Program's selected Bank is not fully determined throughout this interval (#42, #147).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct UnrankedProgramBank {
+    pub channel: u8,
+    pub from: u32,
+    pub until: Option<u32>,
+    pub before: Option<Bank>,
+    pub after: Option<Bank>,
 }
 
 /// Controller intervals excluded from value comparison — #42. A candidate of
@@ -386,6 +402,35 @@ pub struct ProgramDifference {
     pub until: Option<u32>,
     pub before: Option<u8>,
     pub after: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub before_bank: Option<BankValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after_bank: Option<BankValue>,
+}
+
+/// Different Programs read by a matched strike before its Tick is over (#147).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct ProgramStrikeDifference {
+    pub at: u32,
+    pub channel: u8,
+    pub before_note: NoteId,
+    pub after_note: NoteId,
+    pub before: Option<ProgramSelection>,
+    pub after: Option<ProgramSelection>,
+}
+
+/// A matched strike whose selection remains unranked despite determinate
+/// continuing selections on both sides (#42, #147).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct UnrankedProgramStrike {
+    pub at: u32,
+    pub channel: u8,
+    pub before_note: NoteId,
+    pub after_note: NoteId,
+    pub in_before: bool,
+    pub in_after: bool,
 }
 
 /// One note of the before Take and the note of the after Take it was matched
@@ -426,6 +471,8 @@ impl Diff {
             || !self.unranked_bends.is_empty()
             || !self.unranked_tempos.is_empty()
             || !self.unranked_programs.is_empty()
+            || !self.unranked_program_banks.is_empty()
+            || !self.unranked_program_strikes.is_empty()
             || !self.unranked_controllers.is_empty()
             || !self.unranked_state_sites.is_empty()
             || self.not_compared.iter().any(|entry| {
@@ -458,6 +505,7 @@ impl Diff {
             && self.removed.is_empty()
             && self.changed.is_empty()
             && self.programs.is_empty()
+            && self.program_strikes.is_empty()
             && self.controllers.is_empty()
             && self.parameters.is_empty()
             && !self
@@ -574,25 +622,48 @@ pub fn diff(before: &Take, after: &Take, tolerance: Option<u32>) -> Result<Diff>
         .map_or_else(Vec::new, |[before, after]| {
             crate::parameter::differences(before, after)
         });
-    let (rank, bend, program, controller, tempo, unranked_state_sites) = if shared_timeline {
-        (
-            crate::rank::rank_differences(before, after, &before_notes, &after_notes, &matched_to)?,
-            bend_differences(before, after)?,
-            program_differences(before, after)?,
-            controller_differences(before, after)?,
-            tempo_differences(before, after)?,
-            state_sites(before, after, &before_notes, &after_notes)?,
-        )
-    } else {
-        Default::default()
-    };
+    let program_histories = shared_timeline.then(|| {
+        [
+            ProgramHistory::read(&before_smf, true),
+            ProgramHistory::read(&after_smf, true),
+        ]
+    });
+    let (rank, bend, program, strikes, controller, tempo, unranked_state_sites) =
+        if let Some([mine, theirs]) = &program_histories {
+            (
+                crate::rank::rank_differences(
+                    before,
+                    after,
+                    &before_notes,
+                    &after_notes,
+                    &matched_to,
+                    [mine, theirs],
+                )?,
+                bend_differences(before, after)?,
+                program_differences(mine, theirs),
+                program_strike_differences(mine, theirs, &before_notes, &after_notes, &matched_to),
+                controller_differences(before, after)?,
+                tempo_differences(before, after)?,
+                state_sites(before, after, &before_notes, &after_notes, [mine, theirs])?,
+            )
+        } else {
+            Default::default()
+        };
     let crate::rank::RankDifferences {
         disagreements: rank_disagreements,
         unranked: unranked_sites,
         held_key_orders,
     } = rank;
     let (bends, unranked_bends) = bend;
-    let (programs, unranked_programs) = program;
+    let ProgramDifferences {
+        differences: programs,
+        unranked: unranked_programs,
+        unranked_banks: unranked_program_banks,
+    } = program;
+    let ProgramStrikeDifferences {
+        differences: program_strikes,
+        unranked: unranked_program_strikes,
+    } = strikes;
     let ControllerDifferences {
         differences: controllers,
         unranked: unranked_controllers,
@@ -603,9 +674,14 @@ pub fn diff(before: &Take, after: &Take, tolerance: Option<u32>) -> Result<Diff>
         unranked: unranked_tempos,
         candidate_differences: tempo_candidate_differences,
     } = tempo;
+    let mut unranked_bank_sources = BTreeSet::new();
+    if let Some(programs) = &program_histories {
+        for history in programs {
+            history.unranked_bank_sources(&mut unranked_bank_sources);
+        }
+    }
     let mut not_compared = crate::uncompared::not_compared(
-        &before_smf,
-        &after_smf,
+        [&before_smf, &after_smf],
         &before_notes,
         &after_notes,
         &matched_to,
@@ -613,6 +689,11 @@ pub fn diff(before: &Take, after: &Take, tolerance: Option<u32>) -> Result<Diff>
         parameter_readings
             .as_ref()
             .map(|[before, after]| [before, after]),
+        |track, tick, channel, controller| {
+            shared_timeline
+                && crate::program::bank_byte(controller).is_some()
+                && !unranked_bank_sources.contains(&(track, tick, channel, controller))
+        },
     );
     not_compared.extend(sequences);
     let length_ticks = if shared_timeline {
@@ -630,7 +711,10 @@ pub fn diff(before: &Take, after: &Take, tolerance: Option<u32>) -> Result<Diff>
         removed,
         changed,
         programs,
+        program_strikes,
         unranked_programs,
+        unranked_program_banks,
+        unranked_program_strikes,
         controllers,
         parameters,
         unranked_controllers,
@@ -1063,8 +1147,12 @@ fn state_sites(
     after: &Take,
     before_notes: &[Note],
     after_notes: &[Note],
+    histories: [&ProgramHistory; 2],
 ) -> Result<Vec<UnrankedStateSite>> {
-    let sites = |take: &Take, notes: &[Note]| -> Result<Vec<crate::Unranked>> {
+    let sites = |take: &Take,
+                 notes: &[Note],
+                 programs: &ProgramHistory|
+     -> Result<Vec<crate::Unranked>> {
         let mut strikes: std::collections::BTreeMap<(u32, u8), std::collections::BTreeSet<usize>> =
             std::collections::BTreeMap::new();
         for note in notes {
@@ -1084,7 +1172,7 @@ fn state_sites(
                 None,
             ));
         }
-        for statement in take.stated_programs()? {
+        for statement in &programs.stated {
             statements.push((
                 statement.tick,
                 statement.channel,
@@ -1094,6 +1182,9 @@ fn state_sites(
             ));
         }
         for statement in take.stated_controllers()? {
+            if crate::program::bank_byte(statement.controller).is_some() {
+                continue;
+            }
             statements.push((
                 statement.tick,
                 statement.channel,
@@ -1136,8 +1227,8 @@ fn state_sites(
         found.dedup();
         Ok(found)
     };
-    let before_sites = sites(before, before_notes)?;
-    let after_sites = sites(after, after_notes)?;
+    let before_sites = sites(before, before_notes, histories[0])?;
+    let after_sites = sites(after, after_notes, histories[1])?;
     let mut union = before_sites.clone();
     for site in &after_sites {
         if !union.contains(site) {
@@ -1188,25 +1279,31 @@ fn as_bend(value: i64) -> i16 {
     value as i16
 }
 
-/// Compare each determinate Program pair, bounded by the next pair or conflict — #42.
+#[derive(Default)]
+struct ProgramDifferences {
+    differences: Vec<ProgramDifference>,
+    unranked: Vec<UnrankedProgram>,
+    unranked_banks: Vec<UnrankedProgramBank>,
+}
+
+/// Compare each determinate Program pair, bounded by the next pair or conflict — #42, #147.
 fn program_differences(
-    before: &Take,
-    after: &Take,
-) -> Result<(Vec<ProgramDifference>, Vec<UnrankedProgram>)> {
-    let before_stated = before.stated_programs()?;
-    let after_stated = after.stated_programs()?;
+    before_history: &ProgramHistory,
+    after_history: &ProgramHistory,
+) -> ProgramDifferences {
+    let before_stated = &before_history.stated;
+    let after_stated = &after_history.stated;
     let mut channels: Vec<_> = before_stated
         .iter()
-        .chain(&after_stated)
+        .chain(after_stated)
         .map(|stated| stated.channel)
         .collect();
     channels.sort_unstable();
     channels.dedup();
-    let mut differences: Vec<ProgramDifference> = Vec::new();
-    let mut unranked = Vec::new();
+    let mut found = ProgramDifferences::default();
     for channel in channels {
-        let mine = crate::program::timeline(&before_stated, channel);
-        let theirs = crate::program::timeline(&after_stated, channel);
+        let mine = crate::program::timeline(before_stated, channel);
+        let theirs = crate::program::timeline(after_stated, channel);
         let comparison = compare(&mine, &theirs);
         for (index, &at) in comparison.moments.iter().enumerate() {
             let (Some(before), Some(after)) =
@@ -1214,35 +1311,115 @@ fn program_differences(
             else {
                 continue;
             };
-            if before == after {
+            let before_reading = before_history.bank_at(channel, at);
+            let after_reading = after_history.bank_at(channel, at);
+            let before_bank = before_reading.map_or(Some(None), Bank::value);
+            let after_bank = after_reading.map_or(Some(None), Bank::value);
+            let until = comparison.moments.get(index + 1).copied();
+            if before_bank.is_none() || after_bank.is_none() {
+                if let Some(last) = found.unranked_banks.last_mut().filter(|last| {
+                    last.channel == channel
+                        && last.until == Some(at)
+                        && last.before.as_ref() == before_reading
+                        && last.after.as_ref() == after_reading
+                }) {
+                    last.until = until;
+                } else {
+                    found.unranked_banks.push(UnrankedProgramBank {
+                        channel,
+                        from: at,
+                        until,
+                        before: before_reading.cloned(),
+                        after: after_reading.cloned(),
+                    });
+                }
+            }
+            let bank_differs = before_bank.zip(after_bank).is_some_and(|(a, b)| a != b);
+            if before == after && !bank_differs {
                 continue;
             }
-            let until = comparison.moments.get(index + 1).copied();
-            if let Some(last) = differences.last_mut().filter(|last| {
+            let before_bank = before_bank.flatten();
+            let after_bank = after_bank.flatten();
+            if let Some(last) = found.differences.last_mut().filter(|last| {
                 last.channel == channel
                     && last.until == Some(at)
                     && last.before == before
                     && last.after == after
+                    && last.before_bank == before_bank
+                    && last.after_bank == after_bank
             }) {
                 last.until = until;
             } else {
-                differences.push(ProgramDifference {
+                found.differences.push(ProgramDifference {
                     channel,
                     at,
                     until,
                     before,
                     after,
+                    before_bank,
+                    after_bank,
                 });
             }
         }
-        unranked.extend(
+        found.unranked.extend(
             comparison
                 .unranked
                 .into_iter()
                 .map(|interval| UnrankedProgram { channel, interval }),
         );
     }
-    Ok((differences, unranked))
+    found
+}
+
+#[derive(Default)]
+struct ProgramStrikeDifferences {
+    differences: Vec<ProgramStrikeDifference>,
+    unranked: Vec<UnrankedProgramStrike>,
+}
+
+fn program_strike_differences(
+    before: &ProgramHistory,
+    after: &ProgramHistory,
+    before_notes: &[Note],
+    after_notes: &[Note],
+    matched_to: &[Option<usize>],
+) -> ProgramStrikeDifferences {
+    let mut found = ProgramStrikeDifferences::default();
+    for (mine, &partner) in before_notes.iter().zip(matched_to) {
+        let Some(partner) = partner else { continue };
+        let theirs = &after_notes[partner];
+        if mine.start != theirs.start {
+            continue;
+        }
+        let before_strike = before.at_strike(mine);
+        let after_strike = after.at_strike(theirs);
+        let before_end = before.at(mine.channel, mine.start);
+        let after_end = after.at(theirs.channel, theirs.start);
+        if let (Some(before), Some(after)) = (before_strike, after_strike) {
+            let continuing = before_strike == before_end && after_strike == after_end;
+            if before == after || continuing {
+                continue;
+            }
+            found.differences.push(ProgramStrikeDifference {
+                at: mine.start,
+                channel: mine.channel,
+                before_note: mine.id.clone(),
+                after_note: theirs.id.clone(),
+                before,
+                after,
+            });
+        } else if before_end.is_some() && after_end.is_some() {
+            found.unranked.push(UnrankedProgramStrike {
+                at: mine.start,
+                channel: mine.channel,
+                before_note: mine.id.clone(),
+                after_note: theirs.id.clone(),
+                in_before: before_strike.is_none(),
+                in_after: after_strike.is_none(),
+            });
+        }
+    }
+    found
 }
 
 #[derive(Default)]
@@ -1262,7 +1439,10 @@ fn controller_differences(before: &Take, after: &Take) -> Result<ControllerDiffe
         .iter()
         .chain(&after_stated)
         .map(|found| (found.stated.channel, found.stated.controller))
-        .filter(|&(_, controller)| !crate::parameter::is_parameter_controller(controller))
+        .filter(|&(_, controller)| {
+            !crate::parameter::is_parameter_controller(controller)
+                && crate::program::bank_byte(controller).is_none()
+        })
         .collect();
     pairs.sort_unstable();
     pairs.dedup();

@@ -18,9 +18,81 @@ use crate::bars::BarRange;
 use crate::error::Result;
 use crate::reading::{Candidate, Reading, Timeline, UnrankedSpan};
 use crate::take::Take;
-use midly::{MidiMessage, TrackEventKind};
 use serde::Serialize;
 use std::sync::Arc;
+
+mod history;
+pub(crate) use history::{bank_byte, ProgramHistory};
+
+/// The Bank bytes a Program reads. An unstated byte has no value in the Take (#147).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct BankValue {
+    pub msb: Option<u8>,
+    pub lsb: Option<u8>,
+}
+
+/// A selected Bank, with the sources of the bytes the Program read (#147).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct Bank {
+    pub msb: BankByte,
+    pub lsb: BankByte,
+}
+
+/// A Bank Select byte as read by a Program. Equally valued sources can agree
+/// without the Take ranking one source last (#42, #147).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum BankByte {
+    Unstated,
+    Determinate {
+        value: u8,
+        sources: Vec<Candidate<u8>>,
+    },
+    Indeterminate {
+        candidates: Vec<Candidate<u8>>,
+        may_be_unstated: bool,
+    },
+}
+
+impl Bank {
+    pub(crate) fn is_unstated(&self) -> bool {
+        matches!(
+            (&self.msb, &self.lsb),
+            (BankByte::Unstated, BankByte::Unstated)
+        )
+    }
+
+    // Outer None means the Take settles no value for at least one byte.
+    pub(crate) fn value(&self) -> Option<Option<BankValue>> {
+        let value = BankValue {
+            msb: self.msb.value()?,
+            lsb: self.lsb.value()?,
+        };
+        Some((value.msb.is_some() || value.lsb.is_some()).then_some(value))
+    }
+}
+
+impl BankByte {
+    fn value(&self) -> Option<Option<u8>> {
+        match self {
+            Self::Unstated => Some(None),
+            Self::Determinate { value, .. } => Some(Some(*value)),
+            Self::Indeterminate { .. } => None,
+        }
+    }
+}
+
+/// The Program and Bank in force when a strike occurs (#147).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct ProgramSelection {
+    pub program: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bank: Option<BankValue>,
+}
 
 /// A channel's starting Program reading and any indeterminate intervals — #42.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -29,6 +101,9 @@ pub struct Program {
     pub channel: u8,
     pub program: Reading<u8>,
     pub unranked: Vec<UnrankedSpan<u8>>,
+    /// The Bank read by the Program in force at the start.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bank: Option<Bank>,
 }
 
 /// One place a Take states a Program: which track says it, on which channel, at
@@ -47,15 +122,17 @@ pub struct StatedProgram {
     pub channel: u8,
     pub tick: u32,
     pub program: u8,
+    /// The Bank this statement reads on the shared timeline.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bank: Option<Bank>,
 }
 
 /// The orchestration of a passage: what each of its channels is on when it
 /// begins, and where the passage states another.
 ///
-/// A Program stated at the passage's own first Tick belongs to the state, not to
-/// the events: it is in force from the moment the passage starts, which is what
-/// a listener hears and what `play` hands the synthesiser. So each fact appears
-/// once, and the events are the changes that happen *during* the passage.
+/// The opening state gives the selection in force after the passage's first
+/// Tick. The written Programs retain their own Bank readings, including any
+/// other selections stated at the opening Tick (#147).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[non_exhaustive] // #146
 pub struct Programs {
@@ -85,34 +162,7 @@ impl Take {
     /// obliges an export to put a channel's program change on the track whose
     /// notes play through it.
     pub fn stated_programs(&self) -> Result<Vec<StatedProgram>> {
-        let smf = self.smf()?;
-        let mut stated = Vec::new();
-
-        for (track, events) in smf.tracks.iter().enumerate() {
-            let name = crate::take::track_names(events);
-            let mut tick = 0u32;
-            for event in events {
-                tick += event.delta.as_int();
-                if let TrackEventKind::Midi {
-                    channel,
-                    message: MidiMessage::ProgramChange { program },
-                } = event.kind
-                {
-                    stated.push(StatedProgram {
-                        track,
-                        track_names: name.clone(),
-                        channel: channel.as_int(),
-                        tick,
-                        program: program.as_int(),
-                    });
-                }
-            }
-        }
-
-        // Stable listing order preserves written order within a track; #42's
-        // timeline determines whether the continuing value is known.
-        stated.sort_by_key(|stated| stated.tick);
-        Ok(stated)
+        Ok(ProgramHistory::read(&self.smf()?, false).stated)
     }
 
     /// The Programs of a passage, or of the whole Take when no Bar range is
@@ -132,7 +182,8 @@ impl Take {
         let span = bars.map(|bars| self.bar_span(bars)).transpose()?;
         let start = span.map_or(0, |span| span.start);
         let end = span.and_then(|span| span.end_tick());
-        let all = self.stated_programs()?;
+        let history = ProgramHistory::read(&self.smf()?, false);
+        let all = &history.stated;
 
         let mut channels: Vec<u8> = self
             .notes_in(bars)?
@@ -149,15 +200,17 @@ impl Take {
         let programs = channels
             .into_iter()
             .map(|channel| {
-                let reading = timeline(&all, channel);
+                let reading = timeline(all, channel);
                 Program {
                     channel,
                     program: reading.at(start),
                     unranked: reading.unranked(start, end),
+                    bank: history.bank_at(channel, start).cloned(),
                 }
             })
             .collect();
-        let stated = all
+        let stated = history
+            .stated
             .into_iter()
             .filter(|stated| start <= stated.tick && end.is_none_or(|end| stated.tick < end))
             .collect();

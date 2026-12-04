@@ -55,6 +55,13 @@ use std::path::PathBuf;
 /// are different Pieces here, although they sound identical on a General MIDI
 /// bank. Which Program is selected is in the file and so is the Piece; what it
 /// sounds like is the Rig, and is not compared.
+/// The Program comparison includes the Bank it read. Bank Select affects the
+/// comparison once a Program reads it, and a restatement of the same selection
+/// reports no change. `programs` carries `before_bank` and `after_bank` where
+/// the Take states those values. `program_strikes` reports a difference at a
+/// matched strike that the continuing selections at its Tick leave out.
+/// `unranked_program_banks` and `unranked_program_strikes` disclose selections
+/// whose written order the Takes did not settle.
 ///
 /// Controllers are compared per channel and Controller number, as what is in
 /// force over a span rather than event by event, so a crescendo written as forty
@@ -339,6 +346,28 @@ pub fn run(args: Args) -> battuta::Result<()> {
             crate::wording::program_difference(difference),
         ]);
     }
+    for difference in &diff.program_strikes {
+        let has_rank_row = diff.rank_disagreements.iter().any(|rank| {
+            rank.pair == battuta::RankedPairKind::ProgramBeforeStrike
+                && rank.relations.iter().any(|relation| matches!(
+                    relation,
+                    battuta::rank::RankRelationChange::StatementNote { before_note, after_note, .. }
+                        if before_note == &difference.before_note && after_note == &difference.after_note
+                ))
+        });
+        let names_a_bank = [difference.before, difference.after]
+            .into_iter()
+            .flatten()
+            .any(|side| side.bank.is_some());
+        if !has_rank_row || names_a_bank {
+            rows.push(vec![
+                "program".to_string(),
+                crate::wording::at(readings, difference.at),
+                crate::wording::channel(difference.channel),
+                crate::wording::program_strike_difference(difference),
+            ]);
+        }
+    }
     // Controller data next, and above the notes for the reason the orchestration
     // is: what the expression is doing reframes every note row under it. One row
     // per stretch the two Takes disagree over, never one per event — the whole
@@ -452,6 +481,54 @@ fn unranked_state_rows(
             &item.interval,
             |value| value.to_string(),
         ));
+    }
+    for interval in &diff.unranked_program_banks {
+        let side = |bank: Option<&battuta::Bank>, names| {
+            bank.map_or_else(
+                || "Bank unstated".to_string(),
+                |bank| crate::wording::bank_reading(readings, names, bank),
+            )
+        };
+        rows.push(vec![
+            "program bank unranked".to_string(),
+            crate::wording::span(readings, interval.from, interval.until),
+            crate::wording::channel(interval.channel),
+            format!(
+                "before {}, after {}",
+                side(interval.before.as_ref(), track_names.before),
+                side(interval.after.as_ref(), track_names.after)
+            ),
+        ]);
+    }
+    for strike in &diff.unranked_program_strikes {
+        // The Rank row already names an unranked Program/strike relation here.
+        if diff.unranked_sites.iter().any(|site| {
+            site.tick == strike.at
+                && site.channel == strike.channel
+                && site.pair == battuta::RankedPairKind::ProgramBeforeStrike
+                && site.in_before == strike.in_before
+                && site.in_after == strike.in_after
+        }) {
+            continue;
+        }
+        let notes = match (strike.in_before, strike.in_after) {
+            (true, true) if strike.before_note == strike.after_note => {
+                format!("strike {} in both Takes", strike.before_note)
+            }
+            (true, true) => format!(
+                "before strike {}, after strike {}",
+                strike.before_note, strike.after_note
+            ),
+            (true, false) => format!("before strike {}", strike.before_note),
+            (false, true) => format!("after strike {}", strike.after_note),
+            (false, false) => unreachable!("an unranked strike has at least one open reading"),
+        };
+        rows.push(vec![
+            "program unranked".to_string(),
+            crate::wording::at(readings, strike.at),
+            crate::wording::channel(strike.channel),
+            notes,
+        ]);
     }
     for item in &diff.controller_candidate_differences {
         rows.push(crate::wording::controller_candidate_difference(
