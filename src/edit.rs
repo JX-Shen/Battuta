@@ -749,7 +749,7 @@ fn stay_distinct(
 /// One site the run is allowed to leave unranked: a track, channel and Tick.
 ///
 /// For a channel-state statement and a strike, name the statement (#42).
-/// For two coincident releases across tracks, name either release (#133).
+/// For two notes' coincident releases across tracks, name either release (#133).
 /// Spelled `t2:c0:s1920` — the same three letters a note's
 /// identity uses for the same three facts (ADR-0002), so that one grammar
 /// answers "which track, which channel, which Tick" wherever it is asked.

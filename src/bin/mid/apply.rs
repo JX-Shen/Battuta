@@ -183,8 +183,9 @@ use std::path::PathBuf;
 /// the Bend itself was not edited. Move the strike to another Tick, or name the
 /// Bend statement's site with `--allow-unranked`, not the note's track.
 ///
-/// An Edit Set that brings two releases of the same key and channel with
-/// different messages to one Tick on different tracks is refused.
+/// An Edit Set is refused if it brings two notes' releases to the same Tick
+/// on different tracks and they use the same key and channel but differ in
+/// their release messages.
 /// `--allow-unranked` can name either release's track, channel and release Tick.
 ///
 /// A Take that arrived that way keeps it: what the author wrote is the author's
