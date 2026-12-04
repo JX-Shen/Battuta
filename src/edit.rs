@@ -719,25 +719,21 @@ fn stay_distinct(
     let mut expected = Vec::new();
     for (addressed, mut notes) in grouped {
         notes.sort_by_key(|note| note.strike);
-        let carried_ends: BTreeSet<_> = notes
-            .iter()
-            .filter(|note| note.source == Some((addressed.pitch, note.released)))
-            .map(|note| note.released)
-            .collect();
-        // A newly keyed note or a release arriving beside a carried release
-        // can shift the messages read by several of its neighbours (#133).
-        let introduced_ends: BTreeSet<_> = notes
-            .iter()
-            .filter_map(|note| {
-                let check = match note.source {
-                    Some((pitch, tick)) if pitch == addressed.pitch => {
-                        tick != note.released && carried_ends.contains(&note.released)
-                    }
-                    _ => true,
-                };
-                check.then_some(note.released)
-            })
-            .collect();
+        // Read back the messages at a newly keyed or newly shared release
+        // address. Releases that already shared a Tick keep that history (#133).
+        let mut source_ends = BTreeMap::new();
+        let mut introduced_ends = BTreeSet::new();
+        for note in &notes {
+            let same_source = match note.source {
+                Some((pitch, tick)) if pitch == addressed.pitch => {
+                    *source_ends.entry(note.released).or_insert(tick) == tick
+                }
+                _ => false,
+            };
+            if !same_source {
+                introduced_ends.insert(note.released);
+            }
+        }
         // Struck in this order, they have to be released in it too: a reader
         // hands the first release to the earliest note still sounding, so one
         // that began first and ends last would be handed the shorter length.

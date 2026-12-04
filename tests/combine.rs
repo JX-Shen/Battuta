@@ -1420,23 +1420,37 @@ fn identical_release_messages_can_exchange_positions_to_keep_pairing() {
         "B",
         &a,
         &[
+            resize("t0:c0:p60:s0:n0", 60),
             resize("t0:c0:p60:s20:n0", -20),
             resize("t0:c0:p60:s40:n0", -80),
         ],
     );
-    let c = side(dir.path(), "C", &a, &[resize("t0:c0:p60:s0:n0", 60)]);
+    let c = side(
+        dir.path(),
+        "C",
+        &a,
+        &[
+            resize("t0:c0:p60:s20:n0", -20),
+            resize("t0:c0:p60:s0:n0", 60),
+        ],
+    );
+    let velocities_at_140 = |path: &Path| {
+        parse(path).tracks[0]
+            .iter()
+            .filter(|event| event.tick == 140)
+            .filter_map(|event| match event.midi {
+                Some((0, MidiMessage::NoteOff { vel, .. })) => Some(vel.as_int()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(velocities_at_140(&b.take), [17, 99, 17]);
+    assert_eq!(velocities_at_140(&c.take), [17, 99]);
+
     let d = dir.path().join("D.mid");
     let outcome = combine(&a, [&b, &c], &d);
     assert!(outcome.success, "{}", outcome.stderr);
-    let velocities: Vec<_> = parse(&d).tracks[0]
-        .iter()
-        .filter(|event| event.tick == 140)
-        .filter_map(|event| match event.midi {
-            Some((0, MidiMessage::NoteOff { vel, .. })) => Some(vel.as_int()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(velocities, [17, 99, 17]);
+    assert_eq!(velocities_at_140(&d), [17, 99, 17]);
 }
 
 /// Each side alone is sound — both were made by `mid apply` — and together

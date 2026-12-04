@@ -2535,3 +2535,54 @@ fn resizing_a_release_onto_a_carried_release_cannot_exchange_their_messages() {
         .stderr(predicates::str::contains("release message"));
     assert!(!output.exists());
 }
+
+#[test]
+fn releases_moved_to_a_new_shared_tick_keep_their_messages() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = common::build_note_event_take(
+        &dir.path().join("source.mid"),
+        &[vec![
+            (0, 0x90, 60, 80),
+            (5, 0x90, 60, 90),
+            (20, 0x80, 60, 17),
+            (30, 0x80, 60, 99),
+        ]],
+    );
+    let early = r#"{"kind":"resize_note","id":"t0:c0:p60:s0:n0","delta_ticks":20}"#;
+    let late = r#"{"kind":"resize_note","id":"t0:c0:p60:s5:n0","delta_ticks":10}"#;
+    let output = dir.path().join("output.mid");
+    std::fs::write(&output, b"previous Take").unwrap();
+
+    let swapping = edit_set(dir.path(), "swapping", &format!("{early},{late}"));
+    mid()
+        .arg("apply")
+        .args([&input, &swapping])
+        .arg("-o")
+        .arg(&output)
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("t0:c0:p60:s0:n0"))
+        .stderr(predicates::str::contains("t0:c0:p60:s5:n0"))
+        .stderr(predicates::str::contains("tick 40"))
+        .stderr(predicates::str::contains("release message"));
+    assert_eq!(std::fs::read(&output).unwrap(), b"previous Take");
+
+    let preserving = edit_set(dir.path(), "preserving", &format!("{late},{early}"));
+    mid()
+        .arg("apply")
+        .args([&input, &preserving])
+        .arg("-o")
+        .arg(&output)
+        .assert()
+        .success();
+    let expected = common::build_note_event_take(
+        &dir.path().join("expected.mid"),
+        &[vec![
+            (0, 0x90, 60, 80),
+            (5, 0x90, 60, 90),
+            (40, 0x80, 60, 17),
+            (40, 0x80, 60, 99),
+        ]],
+    );
+    assert_eq!(event_stream(&output), event_stream(&expected));
+}
