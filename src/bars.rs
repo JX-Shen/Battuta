@@ -6,8 +6,8 @@
 
 use crate::error::{Error, Result};
 use crate::note::Note;
-use crate::take::Take;
-use midly::{MetaMessage, TrackEventKind};
+use crate::take::{length_ticks, Take};
+use midly::{MetaMessage, Smf, TrackEventKind};
 use std::str::FromStr;
 
 const BAR_GRID_BB: u8 = 8;
@@ -115,15 +115,19 @@ impl serde::Serialize for BarRange {
     }
 }
 
-/// How many Bars a Take of this length is.
-///
-/// The Take occupies `[0, length_ticks)`, so this is how many Bars it takes to
-/// cover every Tick it reaches: a partial final Bar is a Bar. The fixture's
-/// 11516 Ticks are eight Bars of 1440, the last of which the Take stops four
-/// Ticks inside. One home for the rule, because `info` reports it and
-/// `tick_span` measures a range against it.
-pub(crate) fn bar_count(length_ticks: u32, bar_ticks: u32) -> u32 {
-    length_ticks.div_ceil(bar_ticks)
+/// Cover the written length and every strike, including a strike at the end (#136).
+pub(crate) fn bar_count(smf: &Smf<'_>, written_end: u32, bar_ticks: u32) -> u64 {
+    let strike_at_final_bar_line = written_end % bar_ticks == 0
+        && smf.tracks.iter().any(|events| {
+            let mut tick = 0;
+            events.iter().any(|event| {
+                tick += event.delta.as_int();
+                tick == written_end
+                    && matches!(event.kind, TrackEventKind::Midi { message, .. }
+                        if crate::rank::is_strike(&message))
+            })
+        });
+    u64::from(written_end.div_ceil(bar_ticks)) + u64::from(strike_at_final_bar_line)
 }
 
 impl Take {
@@ -208,14 +212,15 @@ impl Take {
     }
 
     pub(crate) fn bar_span_and_length(&self, bars: BarRange) -> Result<(BarSpan, u32)> {
-        let info = self.info()?;
-        let bar_ticks = self.bar_ticks(info.ppq)?;
-        let bar_count = bar_count(info.length_ticks, bar_ticks);
-        if bars.last > bar_count {
+        let bar_ticks = self.bar_ticks(self.ppq()?)?;
+        let smf = self.smf()?;
+        let length = length_ticks(&smf);
+        let bar_count = bar_count(&smf, length, bar_ticks);
+        if u64::from(bars.last) > bar_count {
             return Err(Error::BarRangeBeyondTake {
                 path: self.described_path(),
                 last: bars.last,
-                bars: bar_count,
+                bars: bar_count as u32,
             });
         }
         // Admission ensures the first selected Bar begins inside the Take.
@@ -224,7 +229,7 @@ impl Take {
                 start: (bars.first - 1) * bar_ticks,
                 end: u64::from(bars.last) * u64::from(bar_ticks),
             },
-            info.length_ticks,
+            length,
         ))
     }
 

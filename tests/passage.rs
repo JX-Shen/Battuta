@@ -1385,6 +1385,63 @@ const FOUR_FOUR: Event = (
 const END_OF_TRACK: TrackEventKind<'static> = TrackEventKind::Meta(MetaMessage::EndOfTrack);
 
 #[test]
+fn a_strike_at_the_written_end_makes_its_bar_selectable() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("strike-at-the-end.mid");
+    let opening = [
+        FOUR_FOUR,
+        common::strike(240, 60),
+        common::release(720, 60),
+        common::control_change(1920, 11, 80),
+    ];
+    write_source(
+        &path,
+        PPQ,
+        vec![[&opening[..], &[(1920, END_OF_TRACK)]].concat()],
+    );
+    assert_eq!(common::info_json(&path)["length_bars"], 1);
+    mid()
+        .arg("inspect")
+        .arg(&path)
+        .args(["--bars", "2:2"])
+        .assert()
+        .failure();
+
+    let last_events = [common::strike(1920, 64), common::release(1920, 64)];
+    write_source(
+        &path,
+        PPQ,
+        vec![[&opening[..], &last_events[..], &[(1920, END_OF_TRACK)]].concat()],
+    );
+    let info = common::info_json(&path);
+    assert_eq!(info["length_ticks"], 1920);
+    assert_eq!(info["length_bars"], 2);
+
+    for (bars, tick, pitch) in [("1:1", 240, 60), ("2:2", 1920, 64)] {
+        let listing =
+            common::human_output(&["inspect", path.to_str().unwrap(), "--bars", bars, "--json"]);
+        let listing: serde_json::Value = serde_json::from_str(&listing).unwrap();
+        let notes = listing["notes"].as_array().unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0]["start"], tick);
+        assert_eq!(notes[0]["pitch"], pitch);
+    }
+
+    let bytes = play_passage(&path, "2:2", dir.path());
+    let smf = midly::Smf::parse(&bytes).unwrap();
+    assert_eq!(
+        events_at_ticks(&smf.tracks[0]),
+        [
+            FOUR_FOUR,
+            common::control_change(0, 11, 80),
+            common::strike(0, 64),
+            common::release(0, 64),
+            (1920, END_OF_TRACK),
+        ]
+    );
+}
+
+#[test]
 fn the_last_tick_is_selected_inside_its_bar_and_the_handoff_keeps_the_whole_bar() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("last-tick.mid");

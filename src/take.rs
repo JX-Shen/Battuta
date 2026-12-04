@@ -105,9 +105,8 @@ pub struct Info {
     pub time_signature_changes: usize,
     /// The largest tick any track reaches, end-of-track included.
     pub length_ticks: u32,
-    /// The same length in Bars, when the Take states one time signature
-    /// governing the whole of it. Absent rather than guessed when it does not —
-    /// `mid inspect --bars` is where the reason and its remedy are.
+    /// Bars covering the written length and every strike. Absent when the Take
+    /// has no derivable Bar grid or the count exceeds `u32` (#136).
     pub length_bars: Option<u32>,
     /// Why `length_bars` is absent, absent where it is not. Not in `--json`,
     /// whose fields above already say it.
@@ -215,6 +214,9 @@ pub struct InfoReport {
     #[serde(flatten)]
     pub info: Info,
     pub time_signature_conflicts: Vec<UnrankedSpan<TimeSignature>>,
+    /// The exact Bar count when it exceeds `Info::length_bars`'s capacity (#136).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exact_length_bars: Option<u64>,
 }
 
 impl std::fmt::Display for TimeSignature {
@@ -703,7 +705,10 @@ impl Take {
             (None, None)
         } else {
             match self.bar_ticks(ppq) {
-                Ok(bar_ticks) => (Some(crate::bars::bar_count(length_ticks, bar_ticks)), None),
+                Ok(bar_ticks) => (
+                    Some(crate::bars::bar_count(&smf, length_ticks, bar_ticks)),
+                    None,
+                ),
                 Err(refused) => (
                     None,
                     Some(match refused {
@@ -728,6 +733,7 @@ impl Take {
         let time_signatures = Timeline::read(time_signatures);
         let opening_signature = time_signatures.moments.first();
 
+        let exact_length_bars = length_bars.filter(|&count| count > u64::from(u32::MAX));
         let info = Info {
             format: format_number(smf.header.format),
             independent_sequences,
@@ -747,13 +753,14 @@ impl Take {
             length_ticks,
             // A reason a Bar length cannot be derived is not a refusal here:
             // `info` describes a Take rather than diagnosing it.
-            length_bars,
+            length_bars: length_bars.and_then(|count| count.try_into().ok()),
             no_bars,
             truncated: self.truncated.clone(),
         };
         Ok(InfoReport {
             info,
             time_signature_conflicts: time_signatures.unranked(0, None),
+            exact_length_bars,
         })
     }
 

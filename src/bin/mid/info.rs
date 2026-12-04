@@ -30,6 +30,8 @@ use std::path::PathBuf;
 /// earliest statement, null when there is none; `tempo_changes` and
 /// `time_signature_changes` count the changes after it. The length's Elapsed
 /// time is not in `--json`, which carries Ticks only.
+/// `exact_length_bars` gives the Bar count when it exceeds 4294967295 and
+/// `length_bars` is null.
 /// `time_signature_conflicts` lists the conflicting readings with their
 /// source tracks and Ticks. `time_signature` is null if the opening is
 /// indeterminate.
@@ -178,7 +180,7 @@ pub fn run(args: Args) -> battuta::Result<()> {
         ],
         vec![
             "length".to_string(),
-            match info.length_bars {
+            match info.length_bars.map(u64::from).or(report.exact_length_bars) {
                 Some(bars) => format!("{} ticks ({bars} bars)", info.length_ticks),
                 None => format!(
                     "{} ticks ({}; {})",
