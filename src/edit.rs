@@ -1320,7 +1320,9 @@ fn set_program(tracks: &mut [Rewrite], new: NewProgram) -> Result<()> {
             // all, not a case that arises here.
             let replaced = track.set_program(statement, program);
             debug_assert!(replaced.is_some(), "program_at found a program change");
-            track.place_again(statement, placement);
+            if !track.program_is_read_before_reset(statement, channel) {
+                track.place_again(statement, placement);
+            }
         }
         None => {
             track.push(

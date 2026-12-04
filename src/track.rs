@@ -247,7 +247,7 @@ impl Statement {
             }
     }
 
-    /// A reset also writes the Controller it clears for placement (#110, #143).
+    /// A reset also writes the state it clears for placement (#110, #143).
     fn is_written_by(self, kind: &TrackEventKind) -> bool {
         self.is_stated_by(kind)
             || matches!(
@@ -260,8 +260,8 @@ impl Statement {
                     && rank::resets_controller(number)
             )
             || matches!(
-                (self.state, kind),
-                (ChannelState::Controller(_), TrackEventKind::SysEx(payload))
+                kind,
+                TrackEventKind::SysEx(payload)
                     if rank::gm_system_on(payload) && payload[1] == 0x7f
             )
     }
@@ -412,6 +412,18 @@ impl<'a> Rewrite<'a> {
     /// the two agree only while nothing has been re-placed. See #24.
     pub(crate) fn program_at(&self, channel: u8, tick: u32) -> Option<usize> {
         self.in_force_at(tick, Statement::program(channel))
+    }
+
+    /// Whether a strike reads the last Program before a reset overwrites it (#143).
+    pub(crate) fn program_is_read_before_reset(&self, index: usize, channel: u8) -> bool {
+        let program = &self.slots[index];
+        let statement = Statement::program(channel);
+        let reset = self
+            .sharing(index)
+            .filter(|slot| slot.rank > program.rank && statement.is_written_by(&slot.kind))
+            .map(|slot| slot.rank)
+            .min();
+        reset.is_some_and(|rank| self.has_reader_between(index, channel, program, rank))
     }
 
     /// Put a program change on another Program, reporting the one it carried.

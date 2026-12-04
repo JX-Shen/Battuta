@@ -108,6 +108,10 @@ use std::path::PathBuf;
 /// reset on its track would erase the value, the Controller goes after it.
 /// This includes an applicable Reset All Controllers on its channel and a
 /// broadcast General MIDI System On.
+/// A Program placed at T also goes after a complete broadcast General MIDI
+/// System On on its track. If a strike already reads the existing Program
+/// before the first reset that follows it, `set_program` changes the
+/// statement in place.
 ///
 /// Several placed at one such position by one Edit Set keep the order the Edit
 /// Set gave them.

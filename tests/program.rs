@@ -458,6 +458,78 @@ fn a_program_carried_in_behind_a_strike_is_re_placed_by_a_set() {
     );
 }
 
+/// The new Program reaches the strike after the reset while the earlier
+/// strike keeps the Program it already read (#143).
+#[test]
+fn a_repeated_program_crosses_gm_system_on_without_revoicing_an_earlier_strike() {
+    use common::{
+        apply_state_case, build_state_tracks, event_stream, program_change, release, strike,
+    };
+    use midly::TrackEventKind;
+
+    let dir = tempfile::tempdir().unwrap();
+    let c4 = strike(480, 60);
+    let e4 = strike(480, 64);
+    let program = program_change(480, 40);
+    let releases = [release(720, 60), release(720, 64)];
+    for payload in [
+        &[0x7e, 0x7f, 0x09, 0x01, 0xf7][..],
+        &[0x7e, 0x7f, 0x09, 0x03, 0xf7][..],
+    ] {
+        let reset = (480, TrackEventKind::SysEx(payload));
+        let take = |name, prefix: [(u32, TrackEventKind<'static>); 4]| {
+            build_state_tracks(
+                &dir.path().join(name),
+                &[prefix.into_iter().chain(releases).collect()],
+            )
+        };
+        let source = take("before.mid", [c4, program, reset, e4]);
+        let expected = take("after.mid", [c4, reset, program, e4]);
+        let output = apply_state_case(
+            &source,
+            r#"{"kind":"set_program","track":0,"channel":0,"tick":480,"program":40}"#,
+            &[],
+            true,
+        );
+        assert_eq!(
+            event_stream(&output),
+            event_stream(&expected),
+            "{payload:02x?}"
+        );
+    }
+}
+
+#[test]
+fn a_program_already_read_before_gm_system_on_changes_in_place() {
+    use common::{
+        apply_state_case, build_state_tracks, event_stream, program_change, release, strike,
+    };
+    use midly::TrackEventKind;
+
+    let dir = tempfile::tempdir().unwrap();
+    let reset = (480, TrackEventKind::SysEx(&[0x7e, 0x7f, 0x09, 0x01, 0xf7]));
+    let take = |name, program| {
+        build_state_tracks(
+            &dir.path().join(name),
+            &[vec![
+                program_change(480, program),
+                strike(480, 60),
+                reset,
+                release(720, 60),
+            ]],
+        )
+    };
+    let source = take("before.mid", 40);
+    let expected = take("after.mid", 41);
+    let output = apply_state_case(
+        &source,
+        r#"{"kind":"set_program","track":0,"channel":0,"tick":480,"program":41}"#,
+        &[],
+        true,
+    );
+    assert_eq!(event_stream(&output), event_stream(&expected));
+}
+
 /// An Edit stating a Program does not reach the statement after it.
 ///
 /// "From this Tick" is true until the Take says otherwise, and the Take may say
