@@ -183,16 +183,15 @@ use std::path::PathBuf;
 /// the Bend itself was not edited. Move the strike to another Tick, or name the
 /// Bend statement's site with `--allow-unranked`, not the note's track.
 ///
+/// A Take keeps the order it arrived with (ADR-0003). `mid inspect` reports
+/// unranked channel state and `apply` refuses new unranked sites. Where two
+/// tracks state the same value on one channel at one Tick, both orders leave
+/// the same value in force.
+///
 /// An Edit Set is refused if it brings two notes' releases to the same Tick
 /// on different tracks and they use the same key and channel but differ in
 /// their release messages.
 /// `--allow-unranked` can name either release's track, channel and release Tick.
-///
-/// A Take that arrived that way keeps it: what the author wrote is the author's
-/// (ADR-0003), `mid inspect` reports where a Take leaves an order unstated, and
-/// only what this Edit Set would write is refused. Nor is anything said where
-/// two tracks state one channel the *same* value at one Tick — both orders leave
-/// the channel where the Take says, so the order decides nothing.
 ///
 /// Cross-track admission checks apply to tracks sharing a timeline. In MIDI
 /// Format 2 each track has its own timeline and channels.
