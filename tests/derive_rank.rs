@@ -782,3 +782,34 @@ fn derive_can_replace_an_explicit_release_with_velocity_zero() {
         .success();
     assert_eq!(common::event_stream(&replay), common::event_stream(&target));
 }
+
+#[test]
+fn a_refusal_keeps_only_the_differences_left_after_a_successful_repair() {
+    use common::{build_state_tracks, control_change, release, strike};
+    use midly::{MetaMessage, TrackEventKind};
+
+    let dir = tempfile::tempdir().unwrap();
+    let first = strike(0, 74);
+    let pedal = control_change(10, 64, 122);
+    let lift = release(10, 74);
+    let second = strike(10, 69);
+    let end = release(20, 69);
+    let key_signature = (5, TrackEventKind::Meta(MetaMessage::KeySignature(1, false)));
+    let before = build_state_tracks(
+        &dir.path().join("before.mid"),
+        &[vec![first, pedal, lift, second, pedal, end]],
+    );
+    let after = build_state_tracks(
+        &dir.path().join("after.mid"),
+        &[vec![first, key_signature, lift, pedal, second, pedal, end]],
+    );
+    let edits = dir.path().join("edits.json");
+    std::fs::write(&edits, b"existing output").unwrap();
+    let result = derive(&before, &after, &edits).failure();
+    let report: Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
+    assert_eq!(
+        report["refusal"],
+        json!([{"kind": "key_signature", "track":0, "tick":5}])
+    );
+    assert_eq!(std::fs::read(&edits).unwrap(), b"existing output");
+}

@@ -340,8 +340,27 @@ impl Verification<'_, '_> {
             }
             if !repairs.is_empty() {
                 edit_set.edits.extend(repairs);
-                if let Ok(verified) = self.replay(edit_set, structural, blocked.clone(), false) {
-                    return Ok(verified);
+                match self.replay(edit_set, structural, blocked.clone(), false) {
+                    Ok(verified) => return Ok(verified),
+                    Err(error) => {
+                        if let Error::DeriveUnreachable {
+                            differences: remaining,
+                        }
+                        | Error::DeriveVerificationFailed {
+                            differences: remaining,
+                        } = &error
+                        {
+                            differences.sort_unstable();
+                            let mut original = differences.iter();
+                            if remaining.len() < differences.len()
+                                && remaining
+                                    .iter()
+                                    .all(|item| original.any(|prior| prior == item))
+                            {
+                                return Err(error);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -920,9 +939,43 @@ fn derive_channel_state(
             }
         }
 
+        let mut kept = BTreeMap::new();
+        for (&(tick, statement), values) in &addresses {
+            if let ([before], [(_, after)]) = (values.before.as_slice(), values.after.as_slice()) {
+                if before == after && !corrections.contains(&(track, tick, statement)) {
+                    kept.entry(statement).or_insert(tick);
+                }
+            }
+        }
         let mut sets = Vec::new();
         let mut removed = BTreeMap::<_, VecDeque<_>>::new();
         for ((tick, statement), ChannelValues { before, after }) in addresses {
+            if before.len() == 2 && after.is_empty() {
+                if let (ChannelState::Controller(controller), Some(&from)) =
+                    (statement.state, kept.get(&statement))
+                {
+                    // Delete the last statement, then replace the revealed
+                    // one by moving a kept statement out and back (#135).
+                    edits.push(Edit::DeleteController {
+                        track: track as i64,
+                        tick: i64::from(tick),
+                        channel: i64::from(statement.channel),
+                        controller: i64::from(controller),
+                    });
+                    let distance = i64::from(tick) - i64::from(from);
+                    edits.extend(
+                        [distance, -distance].map(|delta_ticks| Edit::MoveController {
+                            track: track as i64,
+                            tick: i64::from(from),
+                            channel: i64::from(statement.channel),
+                            controller: i64::from(controller),
+                            delta_ticks,
+                        }),
+                    );
+                    continue;
+                }
+            }
+
             let delete = match statement.state {
                 ChannelState::Controller(number) if before.len() == after.len() + 1 => Some(number),
                 _ => None,

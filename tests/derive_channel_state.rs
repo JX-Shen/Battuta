@@ -386,3 +386,52 @@ fn derive_chooses_one_of_two_same_value_rpn_sources() {
         assert_eq!(relocation["tick"], 0);
     }
 }
+
+#[test]
+fn derive_removes_two_pedal_statements_with_a_kept_controller() {
+    use common::{build_state_tracks, control_change, event_stream, release, strike};
+
+    let dir = tempfile::tempdir().unwrap();
+    let strike = strike(60, 60);
+    let pedal_a = control_change(480, 64, 110);
+    let pedal_b = control_change(480, 64, 127);
+    let reset = control_change(1200, 64, 0);
+    let edits = dir.path().join("edits.json");
+    let replay = dir.path().join("replay.mid");
+    for kept in [false, true] {
+        let mut source = vec![strike, pedal_a, pedal_b, release(960, 60)];
+        let mut target = vec![strike, release(720, 60)];
+        if kept {
+            source.push(reset);
+            target.push(reset);
+        }
+        let before = build_state_tracks(&dir.path().join("before.mid"), &[source]);
+        let after = build_state_tracks(&dir.path().join("after.mid"), &[target]);
+        let result = common::mid()
+            .args(["derive", "--json"])
+            .args([&before, &after])
+            .arg("-o")
+            .arg(&edits)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.success(), kept, "{result:?}");
+        let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        if kept {
+            assert_eq!(report["replay"]["kind"], "event_for_event");
+            common::mid()
+                .arg("apply")
+                .args([&before, &edits])
+                .arg("-o")
+                .arg(&replay)
+                .assert()
+                .success();
+            assert_eq!(event_stream(&replay), event_stream(&after));
+        } else {
+            assert_eq!(
+                report["refusal"][0],
+                serde_json::json!({"kind":"controller","track":0,"tick":480})
+            );
+            assert!(!edits.exists());
+        }
+    }
+}
