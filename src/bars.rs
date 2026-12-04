@@ -7,7 +7,27 @@
 use crate::error::{Error, Result};
 use crate::note::Note;
 use crate::take::Take;
+use midly::{MetaMessage, TrackEventKind};
 use std::str::FromStr;
+
+const BAR_GRID_BB: u8 = 8;
+
+/// A Time Signature whose count of notated thirty-seconds differs from the Bar grid (#140).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct StatedBb {
+    pub track: usize,
+    pub tick: u32,
+    pub bb: u8,
+}
+
+/// The Bar grid's count of notated thirty-seconds per MIDI quarter and the
+/// Time Signatures that state a different one (#140).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[non_exhaustive]
+pub struct BarGridAssumption {
+    pub assumed_bb: u8,
+    pub statements: Vec<StatedBb>,
+}
 
 /// A range of Bars: 1-indexed, and inclusive at both ends, so `5:8` is Bars
 /// five through eight — the four Bars a musician would point at.
@@ -107,6 +127,28 @@ pub(crate) fn bar_count(length_ticks: u32, bar_ticks: u32) -> u32 {
 }
 
 impl Take {
+    /// Report the grid assumption when any Time Signature states another count.
+    pub fn bar_grid_assumption(&self) -> Result<Option<BarGridAssumption>> {
+        let smf = self.smf()?;
+        let mut statements = Vec::new();
+        for (track, events) in smf.tracks.iter().enumerate() {
+            let mut tick = 0;
+            for event in events {
+                tick += event.delta.as_int();
+                if let TrackEventKind::Meta(MetaMessage::TimeSignature(_, _, _, bb)) = event.kind {
+                    if bb != BAR_GRID_BB {
+                        statements.push(StatedBb { track, tick, bb });
+                    }
+                }
+            }
+        }
+        statements.sort_by_key(|statement| statement.tick);
+        Ok((!statements.is_empty()).then_some(BarGridAssumption {
+            assumed_bb: BAR_GRID_BB,
+            statements,
+        }))
+    }
+
     /// The notes of the Take, restricted to a Bar range when one is given.
     ///
     /// A note belongs to the Bar it *starts* in. One that sustains across a Bar
@@ -212,7 +254,8 @@ impl Take {
                 denominator: stated.denominator,
             });
         }
-        let quarters_worth = u32::from(stated.numerator) * u32::from(ppq) * 4;
+        let quarters_per_whole = 32 / u32::from(BAR_GRID_BB);
+        let quarters_worth = u32::from(stated.numerator) * u32::from(ppq) * quarters_per_whole;
         let denominator = u32::from(stated.denominator);
         if quarters_worth % denominator != 0 {
             return Err(Error::BarNotWholeTicks {

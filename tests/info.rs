@@ -21,6 +21,74 @@ fn reports_what_the_take_is() {
     assert_eq!(info["length_ticks"], 11516);
 }
 
+#[test]
+fn info_and_inspect_disclose_the_bar_grid_assumption() {
+    use midly::{Format, Header, MetaMessage, Smf, Timing, TrackEvent, TrackEventKind};
+    use serde_json::{json, Value};
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    for bb in [8, 12] {
+        let take = dir.path().join(format!("six-eight-{bb}.mid"));
+        let mut smf = Smf::new(Header::new(
+            Format::SingleTrack,
+            Timing::Metrical(480.into()),
+        ));
+        smf.tracks.push(vec![
+            TrackEvent {
+                delta: 0.into(),
+                kind: TrackEventKind::Meta(MetaMessage::TimeSignature(6, 3, 24, bb)),
+            },
+            TrackEvent {
+                delta: 960.into(),
+                kind: common::strike(960, 60).1,
+            },
+            TrackEvent {
+                delta: 240.into(),
+                kind: common::release(1200, 60).1,
+            },
+            TrackEvent {
+                delta: 0.into(),
+                kind: TrackEventKind::Meta(MetaMessage::EndOfTrack),
+            },
+        ]);
+        smf.save(&take).expect("scratch Take is writable");
+        let input = take.to_str().expect("UTF-8 Take path");
+
+        for command in ["info", "inspect"] {
+            let human = common::human_output(&[command, input]);
+            assert_eq!(
+                human.contains("Bar positions assume bb = 8"),
+                bb != 8,
+                "{human}"
+            );
+            let report: Value =
+                serde_json::from_str(&common::human_output(&[command, input, "--json"])).unwrap();
+            if bb == 8 {
+                assert!(report.get("bar_grid_assumption").is_none());
+            } else {
+                assert_eq!(
+                    report["bar_grid_assumption"],
+                    json!({
+                        "assumed_bb": 8,
+                        "statements": [{ "track": 0, "tick": 0, "bb": 12 }]
+                    }),
+                );
+            }
+            match command {
+                "info" => assert_eq!(report["length_bars"], 1),
+                "inspect" => assert!(human.contains("bar 1 beat 5"), "{human}"),
+                _ => unreachable!(),
+            }
+        }
+        let selected = mid()
+            .args(["inspect", input, "--bars", "2:2"])
+            .assert()
+            .failure();
+        let diagnostics = String::from_utf8_lossy(&selected.get_output().stderr);
+        assert_eq!(diagnostics.contains("Bar positions assume bb = 8"), bb != 8);
+    }
+}
+
 /// The fixture's conductor track carries the tempo and the metre and holds no
 /// notes, so reading them at all is the assertion: a `mid` that looked for them
 /// beside the notes would find neither.

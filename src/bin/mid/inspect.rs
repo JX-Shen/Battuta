@@ -5,6 +5,8 @@ use std::path::PathBuf;
 /// An identity is derived from the note's content — track, channel, pitch, start
 /// Tick, and an occurrence index for notes that collide on all four. It is what
 /// an Edit Set refers to, and it survives an Edit that does not touch the note.
+/// `bar_grid_assumption` in JSON gives the assumed Time Signature `bb` and
+/// any written statements with a different value.
 ///
 /// `--bars 5:8` narrows it to a passage: Bars are 1-indexed and the range
 /// includes both ends, so that is four Bars. A note belongs to the Bar it
@@ -186,6 +188,8 @@ struct Listing<'a> {
     sequences: Option<&'a [battuta::take::IndependentSequence]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     state_readings_omitted: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bar_grid_assumption: Option<&'a battuta::bars::BarGridAssumption>,
 }
 
 #[derive(serde::Serialize)]
@@ -197,11 +201,12 @@ struct ListedNote<'a> {
 
 pub fn run(args: Args) -> battuta::Result<()> {
     let take = battuta::Take::read(&args.take)?;
-    let start = args
-        .bars
-        .map(|bars| take.tick_span(bars))
-        .transpose()?
-        .map_or(0, |span| span.start);
+    let bar_grid_assumption = take.bar_grid_assumption()?;
+    let span = args.bars.map(|bars| take.tick_span(bars)).transpose();
+    if let (Err(_), Some(assumption)) = (&span, &bar_grid_assumption) {
+        eprintln!("{}", crate::wording::bar_grid_assumption(assumption));
+    }
+    let start = span?.map_or(0, |span| span.start);
     let first_tick_events = take.channel_events_report_at(start)?;
     let notes = take.notes_in(args.bars)?;
     let held = take.held_voices(args.bars)?;
@@ -252,6 +257,7 @@ pub fn run(args: Args) -> battuta::Result<()> {
                 first_tick_events,
                 sequences: sequences.as_deref(),
                 state_readings_omitted: (!shared_timeline).then_some(true),
+                bar_grid_assumption: bar_grid_assumption.as_ref(),
             })
         );
         return Ok(());
@@ -259,6 +265,9 @@ pub fn run(args: Args) -> battuta::Result<()> {
 
     if let Some(truncated) = take.truncated() {
         println!("{}", crate::wording::incomplete_take(truncated));
+    }
+    if let Some(assumption) = &bar_grid_assumption {
+        println!("{}", crate::wording::bar_grid_assumption(assumption));
     }
 
     // The position and Elapsed time exist only on a shared timeline (#138).

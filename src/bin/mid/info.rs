@@ -33,6 +33,8 @@ use std::path::PathBuf;
 /// `time_signature_conflicts` lists the conflicting readings with their
 /// source tracks and Ticks. `time_signature` is null if the opening is
 /// indeterminate.
+/// `bar_grid_assumption` gives the assumed Time Signature `bb` and the
+/// written statements that differ from it.
 ///
 /// `--at <TICK>` also reads the tempo in force at one Tick (0–4294967295).
 /// The last statement at or before that Tick is in force, including a
@@ -71,6 +73,8 @@ struct InfoJson<'a> {
     timeline: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     sequences: Option<&'a [battuta::take::IndependentSequence]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bar_grid_assumption: Option<&'a battuta::bars::BarGridAssumption>,
 }
 
 pub fn run(args: Args) -> battuta::Result<()> {
@@ -80,6 +84,7 @@ pub fn run(args: Args) -> battuta::Result<()> {
     let track_name_bytes = take.track_name_bytes()?;
     let track_names = crate::wording::TrackNames::in_take(&track_name_bytes);
     let sequences = take.independent_sequences()?;
+    let bar_grid_assumption = take.bar_grid_assumption()?;
     let tempo_at = match (info.independent_sequences, args.at) {
         (false, Some(tick)) => Some(take.tempo_at(tick)?),
         _ => None,
@@ -95,6 +100,7 @@ pub fn run(args: Args) -> battuta::Result<()> {
                     .independent_sequences
                     .then_some("independent_sequences"),
                 sequences: sequences.as_deref(),
+                bar_grid_assumption: bar_grid_assumption.as_ref(),
             })
         );
         return Ok(());
@@ -102,6 +108,9 @@ pub fn run(args: Args) -> battuta::Result<()> {
 
     if let Some(truncated) = &info.truncated {
         println!("{}", crate::wording::incomplete_take(truncated));
+    }
+    if let Some(assumption) = &bar_grid_assumption {
+        println!("{}", crate::wording::bar_grid_assumption(assumption));
     }
 
     if let Some(sequences) = sequences {

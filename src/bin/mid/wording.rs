@@ -92,6 +92,13 @@ fn bytes_for_track(names: &TrackNameBytes, track: usize) -> &[battuta::TrackName
     names.get(track).map_or(&[], Vec::as_slice)
 }
 
+pub fn bar_grid_assumption(assumption: &battuta::bars::BarGridAssumption) -> String {
+    format!(
+        "Bar positions assume bb = {} (notated thirty-second notes per MIDI quarter).",
+        assumption.assumed_bb
+    )
+}
+
 /// What a Take's Ticks are read against: its Bar lines where it derives them,
 /// and its Elapsed time where it states the tempos for one — #73.
 pub struct Readings<'a> {
