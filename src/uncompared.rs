@@ -540,13 +540,8 @@ fn track_end_disclosures(
         }
         let [before_tick, after_tick] =
             endings.map(|ending| ending.and_then(TrackEnding::final_tick));
-        // Compare valid ends by absolute Tick (#134). An absent track has no end.
-        if trailing.contains(&true)
-            && before_tick != after_tick
-            && endings
-                .iter()
-                .all(|ending| ending.is_none_or(|end| end.final_tick().is_some()))
-        {
+        // Compare valid ends by absolute Tick (#134), including a missing end.
+        if trailing.contains(&true) && before_tick != after_tick {
             let [before_track_names, after_track_names] = names_at(track);
             moved_ends.push(NotComparedLocation::EndOfTrack {
                 track,

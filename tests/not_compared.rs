@@ -416,6 +416,39 @@ fn a_valid_track_end_is_compared_at_its_absolute_tick() {
 }
 
 #[test]
+fn a_trailing_end_differs_from_a_missing_end_on_the_same_track() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut notes = vec![common::strike(10, 60), common::release(20, 60)];
+    let take = |name, events| {
+        save_take(
+            dir.path().join(name),
+            midly::Header::new(midly::Format::Parallel, midly::Timing::Metrical(480.into())),
+            vec![events, vec![track_end(160)]],
+        )
+    };
+    let missing = take("missing.mid", notes.clone());
+    notes.push(track_end(80));
+    let trailing = take("trailing.mid", notes);
+
+    for (before, after, before_tick, after_tick) in [
+        (&trailing, &missing, Some(80), None),
+        (&missing, &trailing, None, Some(80)),
+    ] {
+        let diff = diff_json(before.to_str().unwrap(), after);
+        assert!(diff["length_ticks"].is_null(), "{diff}");
+        assert_eq!(
+            diff["not_compared"],
+            json!([{
+                "kind": "end_of_track", "before": 1 + usize::from(before_tick.is_some()),
+                "after": 1 + usize::from(after_tick.is_some()),
+                "locations": [{"track": 0, "before_track_names": [], "after_track_names": [],
+                    "before_tick": before_tick, "after_tick": after_tick}]
+            }])
+        );
+    }
+}
+
+#[test]
 fn a_premature_track_end_is_reported_on_each_side_that_writes_it() {
     let dir = tempfile::tempdir().unwrap();
     let original = Path::new(common::FIXTURE);
