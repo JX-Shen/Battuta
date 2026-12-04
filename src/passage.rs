@@ -11,9 +11,9 @@ use crate::error::{Error, Result, SysExOrderAgainst};
 use crate::rank;
 use crate::take::Take;
 use crate::track::with_delta_times;
-use crate::unranked::State;
-use midly::{MetaMessage, MidiMessage, TrackEvent, TrackEventKind};
+use midly::{MetaMessage, MidiMessage, Smf, TrackEvent, TrackEventKind};
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashSet};
 
 pub(crate) mod pedal_tail;
@@ -33,11 +33,11 @@ impl Take {
     pub fn passage(&self, bars: BarRange) -> Result<Take> {
         self.require_complete()?;
         let (span, take_end) = self.tick_span_and_length(bars)?;
-        let mut smf = self.smf()?;
+        let source = self.smf()?;
 
         // Both events of a paired note travel or neither does. An omitted
         // note's release must not look like an unpaired release.
-        let mut notes = vec![NoteSelection::default(); smf.tracks.len()];
+        let mut notes = vec![NoteSelection::default(); source.tracks.len()];
         let mut kept = Vec::new();
         let all_notes = self.notes()?;
         for note in &all_notes {
@@ -54,7 +54,7 @@ impl Take {
             // Keep non-note events on the Take's closing Bar line as well (#113).
             (Some(take_end), false)
         } else {
-            pedal_tail::sounding_end(&smf.tracks, &kept, &notes, span, take_end)
+            pedal_tail::sounding_end(&source.tracks, &kept, &notes, span, take_end)
         };
         let window = PassageWindow {
             span,
@@ -66,18 +66,27 @@ impl Take {
         // of them, because the question it answers is a cross-track one.
         let mut landings = Vec::new();
         let mut sysex_landings = Vec::new();
-        for (index, track) in smf.tracks.iter_mut().enumerate() {
-            *track = restricted(
-                track,
-                window,
-                &notes[index],
-                index,
-                &mut landings,
-                &mut sysex_landings,
-            )?;
-        }
+        let tracks = source
+            .tracks
+            .iter()
+            .enumerate()
+            .map(|(index, track)| {
+                restricted(
+                    track,
+                    window,
+                    &notes[index],
+                    index,
+                    &mut landings,
+                    &mut sysex_landings,
+                )
+            })
+            .collect::<Result<_>>()?;
+        let smf = Smf {
+            header: source.header,
+            tracks,
+        };
         keeps_the_sysex_orders(&sysex_landings, &landings)?;
-        keeps_the_orders_the_take_stated(&landings)?;
+        keeps_the_orders_the_take_stated(&landings, &source, &smf)?;
         Take::from_smf(&smf)
     }
 }
@@ -89,11 +98,8 @@ struct NoteSelection {
 }
 
 impl NoteSelection {
-    fn keeps_unpaired_release(&self, index: usize, tick: u32, span: TickSpan) -> bool {
-        span.start <= tick
-            && tick < span.end
-            && !self.kept.contains(&index)
-            && !self.omitted_releases.contains(&index)
+    fn is_unpaired_release(&self, index: usize) -> bool {
+        !self.kept.contains(&index) && !self.omitted_releases.contains(&index)
     }
 }
 
@@ -105,11 +111,33 @@ struct Landing {
     track: usize,
     channel: Option<u8>,
     message: Option<MidiMessage>,
-    /// State kind, Controller number where applicable, and value in its own units.
-    state: Option<(State, Option<u8>, i32)>,
+    state: Option<(LandingState, i32)>,
     /// The Tick this event held in the Take the passage was cut from.
     from: u32,
+    source_order: usize,
+    passage_order: usize,
     reset: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum LandingState {
+    Program,
+    Controller(u8),
+    Bend,
+    Pressure,
+    Tempo,
+}
+
+impl LandingState {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Program => "program change",
+            Self::Controller(_) => "controller",
+            Self::Bend => "bend",
+            Self::Pressure => "channel pressure",
+            Self::Tempo => "tempo",
+        }
+    }
 }
 
 struct SysExLanding<'a> {
@@ -152,30 +180,6 @@ fn keeps_the_sysex_orders(sysex: &[SysExLanding<'_>], landings: &[Landing]) -> R
     Ok(())
 }
 
-fn final_programs(landings: &[Landing]) -> BTreeMap<(Option<u8>, usize), usize> {
-    let mut observed = HashSet::new();
-    let mut final_programs = BTreeMap::new();
-    for (index, landing) in landings.iter().enumerate() {
-        let Some(message) = landing.message else {
-            continue;
-        };
-        match message {
-            MidiMessage::ProgramChange { .. } => {
-                final_programs.insert((landing.channel, landing.track), index);
-            }
-            MidiMessage::Controller { controller, .. } if matches!(controller.as_int(), 0 | 32) => {
-                observed.insert(landing.channel);
-            }
-            _ if rank::is_strike(&message) => {
-                observed.insert(landing.channel);
-            }
-            _ => {}
-        }
-    }
-    final_programs.retain(|(channel, _), _| !observed.contains(channel));
-    final_programs
-}
-
 /// Refuse a passage that would state no order where the Take stated one.
 ///
 /// Inheriting is a collapse: everything the Take had already set arrives at the
@@ -194,30 +198,44 @@ fn final_programs(landings: &[Landing]) -> BTreeMap<(Option<u8>, usize), usize> 
 /// was closed, while preparing an audition nobody asked to be approximate — and
 /// `CHARTER.md` refuses rather than answering plausibly.
 ///
-/// A pair that shared a Tick in the Take already is left alone: it arrived
-/// unranked and the passage has taken nothing away.
-fn keeps_the_orders_the_take_stated(landings: &[Landing]) -> Result<()> {
-    // The earlier Programs are still carried. Only the final statements compete
-    // when there is no Bank Select or strike at the landing on that channel (#113).
-    let final_programs = final_programs(landings);
-    let compared = landings
+/// A pair that already shared a Tick keeps its written relation unless cutting
+/// earlier notes changes what the key history determines there (#136).
+fn keeps_the_orders_the_take_stated(
+    landings: &[Landing],
+    source: &Smf<'_>,
+    passage: &Smf<'_>,
+) -> Result<()> {
+    let source_keys = OnceCell::new();
+    let passage_keys = OnceCell::new();
+    let program_readers: HashSet<_> = landings
         .iter()
-        .enumerate()
-        .filter(|(_, landing)| {
-            landing.state.is_some()
-                || landing.reset
-                || landing.message.as_ref().is_some_and(rank::participates)
+        .filter(|landing| {
+            landing.message.is_some_and(|message| {
+                rank::is_strike(&message)
+                    || matches!(message, MidiMessage::Controller { controller, .. }
+                        if matches!(controller.as_int(), 0 | 32))
+            })
         })
-        .filter_map(|(index, landing)| match landing.message {
-            Some(MidiMessage::ProgramChange { .. })
-                if final_programs
-                    .get(&(landing.channel, landing.track))
-                    .is_some_and(|last| *last != index) =>
-            {
-                None
-            }
-            _ => Some(landing),
-        });
+        .map(|landing| landing.channel)
+        .collect();
+    // All statements still travel. Only the last at each address on each track
+    // can leave a value in force, except Programs with a Bank Select or strike (#113, #136).
+    let final_statements = crate::reading::last_statements(landings.iter().filter_map(|landing| {
+        let (state, _) = landing.state?;
+        Some(((landing.channel, state), landing.track, landing))
+    }));
+    let can_leave_value = |landing: &Landing, state| {
+        (state == LandingState::Program && program_readers.contains(&landing.channel))
+            || std::ptr::eq(
+                final_statements[&(landing.channel, state)][&landing.track],
+                landing,
+            )
+    };
+    let compared = landings.iter().filter(|landing| {
+        landing.state.is_some()
+            || landing.reset
+            || landing.message.as_ref().is_some_and(rank::participates)
+    });
     let mut by_channel: BTreeMap<Option<u8>, BTreeMap<usize, Vec<&Landing>>> = BTreeMap::new();
     for landing in compared.clone() {
         by_channel
@@ -234,6 +252,40 @@ fn keeps_the_orders_the_take_stated(landings: &[Landing]) -> Result<()> {
             .flat_map(|(_, events)| events);
         for other in others {
             if state.from == other.from {
+                if let Some((release, strike)) = state.message.zip(other.message) {
+                    if let Some(pitch) = rank::release_strike_key(release, strike)
+                        .filter(|_| rank::is_strike(&strike))
+                    {
+                        let channel = state
+                            .channel
+                            .expect("a release and strike from one channel");
+                        let previously = source_keys
+                            .get_or_init(|| rank::KeyHistory::read(source))
+                            .rank_at(
+                                state.from,
+                                channel,
+                                (state.track, state.source_order, release),
+                                (other.track, other.source_order, strike),
+                            );
+                        let after_cut = passage_keys
+                            .get_or_init(|| rank::KeyHistory::read(passage))
+                            .rank_at(
+                                0,
+                                channel,
+                                (state.track, state.passage_order, release),
+                                (other.track, other.passage_order, strike),
+                            );
+                        if previously.is_none() && after_cut.is_some() {
+                            return Err(Error::PassageWouldUnrankReleaseAndStrike {
+                                release_track: state.track,
+                                strike_track: other.track,
+                                tick: state.from,
+                                channel,
+                                pitch,
+                            });
+                        }
+                    }
+                }
                 continue;
             }
             if let Some(pair) = state
@@ -251,7 +303,7 @@ fn keeps_the_orders_the_take_stated(landings: &[Landing]) -> Result<()> {
                     against: pair.governed_named(),
                 });
             }
-            if let Some((State::Controller, Some(controller), _)) = state.state {
+            if let Some((LandingState::Controller(controller), _)) = state.state {
                 if other.reset && rank::resets_controller(controller) {
                     return Err(Error::PassageWouldLoseControllerResetOrder {
                         controller,
@@ -263,20 +315,18 @@ fn keeps_the_orders_the_take_stated(landings: &[Landing]) -> Result<()> {
                     });
                 }
             }
-            let Some((kind, controller, value)) = state.state else {
+            let Some((kind, value)) = state.state else {
                 continue;
             };
-            let name = match kind {
-                State::Program => "program change",
-                State::Controller => "controller",
-                State::Bend => "bend",
-                State::Tempo => "tempo",
-                State::Release => unreachable!("release is not continuing state"),
-            };
-            if let Some((other_kind, other_controller, other_value)) = other.state {
-                if kind == other_kind && controller == other_controller && value != other_value {
+            let name = kind.name();
+            if let Some((other_kind, other_value)) = other.state {
+                if kind == other_kind
+                    && value != other_value
+                    && can_leave_value(state, kind)
+                    && can_leave_value(other, kind)
+                {
                     let mut address = name.to_string();
-                    if let Some(controller) = controller {
+                    if let LandingState::Controller(controller) = kind {
                         address.push_str(&format!(" CC{controller}"));
                     }
                     if let Some(channel) = state.channel {
@@ -316,6 +366,13 @@ struct PassageWindow {
     take_end: Option<u32>,
 }
 
+impl PassageWindow {
+    fn carries(self, tick: u32) -> bool {
+        self.span.start <= tick
+            && (tick < self.span.end || self.closing.is_some_and(|closing| tick <= closing))
+    }
+}
+
 struct PendingSysEx {
     from: u32,
     at: Option<u32>,
@@ -339,14 +396,12 @@ fn restricted<'a>(
     landings: &mut Vec<Landing>,
     sysex_landings: &mut Vec<SysExLanding<'a>>,
 ) -> Result<Vec<TrackEvent<'a>>> {
-    let PassageWindow {
-        span,
-        closing,
-        take_end,
-    } = window;
+    let PassageWindow { span, take_end, .. } = window;
     let mut events: Vec<(u32, TrackEventKind<'a>)> = Vec::new();
     let mut tick = 0u32;
     let mut sysex: Option<PendingSysEx> = None;
+    let mut source_prefix = None;
+    let mut carried_prefix = None;
     let mut sysex_lands = |from, payload| {
         sysex_landings.push(SysExLanding {
             track: index_of_track,
@@ -361,7 +416,7 @@ fn restricted<'a>(
 
     // Everything the passage puts at its own first Tick, whether it was carried
     // there by inheritance or was already at the Tick the passage begins on.
-    let mut lands = |at: u32, kind: &TrackEventKind<'a>, from: u32| {
+    let mut lands = |at: u32, kind: &TrackEventKind<'a>, from: u32, source_order, passage_order| {
         if at != 0 {
             return;
         }
@@ -369,22 +424,24 @@ fn restricted<'a>(
             TrackEventKind::Meta(MetaMessage::Tempo(value)) => (
                 None,
                 None,
-                Some((State::Tempo, None, value.as_int() as i32)),
+                Some((LandingState::Tempo, value.as_int() as i32)),
             ),
             TrackEventKind::Midi { channel, message } => {
                 let state = match message {
                     MidiMessage::ProgramChange { program } => {
-                        Some((State::Program, None, i32::from(program.as_int())))
+                        Some((LandingState::Program, i32::from(program.as_int())))
                     }
                     MidiMessage::Controller { controller, value } if controller.as_int() < 120 => {
                         Some((
-                            State::Controller,
-                            Some(controller.as_int()),
+                            LandingState::Controller(controller.as_int()),
                             i32::from(value.as_int()),
                         ))
                     }
                     MidiMessage::PitchBend { bend } => {
-                        Some((State::Bend, None, i32::from(bend.as_int())))
+                        Some((LandingState::Bend, i32::from(bend.as_int())))
+                    }
+                    MidiMessage::ChannelAftertouch { vel } => {
+                        Some((LandingState::Pressure, i32::from(vel.as_int())))
                     }
                     _ => None,
                 };
@@ -401,12 +458,21 @@ fn restricted<'a>(
             message,
             state,
             from,
+            source_order,
+            passage_order,
             reset,
         });
     };
 
     for (index, event) in track.iter().enumerate() {
         tick += event.delta.as_int();
+        match event.kind {
+            TrackEventKind::Midi { .. } => source_prefix = None,
+            TrackEventKind::Meta(MetaMessage::MidiChannel(channel)) => {
+                source_prefix = Some((channel.as_int(), tick));
+            }
+            _ => {}
+        }
         if let TrackEventKind::Midi {
             message: message @ (MidiMessage::NoteOn { .. } | MidiMessage::NoteOff { .. }),
             ..
@@ -418,12 +484,14 @@ fn restricted<'a>(
             // shortening it here would make `play` disagree with the duration
             // `inspect` reports for the same note.
             // An unpaired release is a message in its own right (#113).
-            let unpaired_release =
-                !rank::is_strike(&message) && notes.keeps_unpaired_release(index, tick, span);
+            let unpaired_release = !rank::is_strike(&message)
+                && notes.is_unpaired_release(index)
+                && window.carries(tick);
             if notes.kept.contains(&index) || unpaired_release {
                 let at = tick.saturating_sub(span.start);
-                lands(at, &event.kind, tick);
+                lands(at, &event.kind, tick, index, events.len());
                 events.push((at, event.kind));
+                carried_prefix = None;
             }
             continue;
         }
@@ -434,8 +502,7 @@ fn restricted<'a>(
         let mut at = if tick < span.start {
             outlives_its_moment(&event.kind).then_some(0)
         } else {
-            (tick < span.end || closing.is_some_and(|closing| tick <= closing))
-                .then_some(tick - span.start)
+            window.carries(tick).then_some(tick - span.start)
         };
 
         // A continuation belongs to the preceding F0 on this track, up to the
@@ -487,7 +554,22 @@ fn restricted<'a>(
         }
 
         if let Some(at) = at {
-            lands(at, &event.kind, tick);
+            match event.kind {
+                TrackEventKind::Midi { .. } => carried_prefix = None,
+                TrackEventKind::Meta(MetaMessage::MidiChannel(_)) => carried_prefix = source_prefix,
+                TrackEventKind::Meta(MetaMessage::InstrumentName(_)) if source_prefix.is_none() => {
+                    if let Some((channel, prefix_tick)) = carried_prefix {
+                        return Err(Error::PassageWouldReactivateChannelPrefix {
+                            track: index_of_track,
+                            tick,
+                            prefix_tick,
+                            channel,
+                        });
+                    }
+                }
+                _ => {}
+            }
+            lands(at, &event.kind, tick, index, events.len());
             events.push((at, event.kind));
         }
     }
@@ -534,10 +616,13 @@ fn restricted<'a>(
 /// that message (#113).
 fn outlives_its_moment(kind: &TrackEventKind) -> bool {
     match kind {
+        TrackEventKind::Midi {
+            message: MidiMessage::Controller { controller, .. },
+            ..
+        } => !matches!(controller.as_int(), 120 | 123),
         TrackEventKind::Midi { message, .. } => matches!(
             message,
             MidiMessage::ProgramChange { .. }
-                | MidiMessage::Controller { .. }
                 | MidiMessage::PitchBend { .. }
                 | MidiMessage::ChannelAftertouch { .. }
         ),

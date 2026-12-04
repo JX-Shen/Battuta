@@ -468,6 +468,30 @@ pub enum Error {
     PassageCannotCarrySysEx { track: usize, tick: u32 },
 
     #[error(
+        "the passage would reactivate the Channel Prefix for channel {channel} at tick {prefix_tick} on track {track}, \
+         changing the scope of the Instrument Name at tick {tick}. Play the whole Take or include the event that ends the prefix."
+    )]
+    PassageWouldReactivateChannelPrefix {
+        track: usize,
+        tick: u32,
+        prefix_tick: u32,
+        channel: u8,
+    },
+
+    #[error(
+        "the passage would omit an earlier strike and leave the release on track {release_track} \
+         and the strike on track {strike_track} at tick {tick}, channel {channel}, pitch {pitch}, \
+         with no Rank between them. Include the earlier strike or choose a different passage."
+    )]
+    PassageWouldUnrankReleaseAndStrike {
+        release_track: usize,
+        strike_track: usize,
+        tick: u32,
+        channel: u8,
+        pitch: u8,
+    },
+
+    #[error(
         "a passage would lose the order between SysEx at tick {sysex_tick} on track {sysex_track} \
          and {against:?} at tick {other_tick} on track {other_track}"
     )]

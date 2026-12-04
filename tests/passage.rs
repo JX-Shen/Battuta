@@ -341,6 +341,9 @@ fn state(tick: u32, channel: u8, which: &str, value: u32) -> Event {
         "bend" => MidiMessage::PitchBend {
             bend: midly::PitchBend::from_int(value as i16),
         },
+        "pressure" => MidiMessage::ChannelAftertouch {
+            vel: (value as u8).into(),
+        },
         "tempo" => return common::tempo(tick, value),
         _ => panic!("unknown test state"),
     };
@@ -813,6 +816,218 @@ fn an_unpaired_release_keeps_its_written_track_order_and_encoding() {
         ]
     );
     assert_eq!(events_at_ticks(&handed.tracks[2])[1].0, 160);
+}
+
+#[test]
+fn an_unpaired_release_travels_in_the_tail_and_can_end_a_kept_voice() {
+    let dir = tempfile::tempdir().unwrap();
+    let voice = vec![
+        common::control_change(1600, 64, 127),
+        common::strike(1680, 60),
+        common::control_change(2250, 64, 0),
+        common::control_change(2300, 64, 127),
+        common::release(2400, 60),
+        common::tempo(2480, 1_000_000),
+    ];
+    let independent = (
+        2100,
+        TrackEventKind::Midi {
+            channel: 0.into(),
+            message: MidiMessage::NoteOff {
+                key: 60.into(),
+                vel: 17.into(),
+            },
+        },
+    );
+    let take = passage_case(
+        &dir.path().join("tail-release.mid"),
+        &[voice, vec![independent]],
+    );
+    let handed = play_passage(&take, "2:2", dir.path());
+    let smf = midly::Smf::parse(&handed).unwrap();
+    assert_eq!(events_at_ticks(&smf.tracks[2])[0], (1140, independent.1));
+    assert_eq!(events_at_ticks(&smf.tracks[1]).last().unwrap().0, 1440);
+    assert!(!events_at_ticks(&smf.tracks[1]).contains(&common::tempo(1520, 1_000_000)));
+}
+
+#[test]
+fn overwritten_tempo_and_controller_statements_keep_their_order_without_competing() {
+    for (kind, old, settled) in [("tempo", 500_000, 750_000), ("controller", 20, 80)] {
+        let dir = tempfile::tempdir().unwrap();
+        let first = vec![state(120, 0, kind, old), state(480, 0, kind, settled)];
+        let second = vec![state(720, 0, kind, settled)];
+        let voice = vec![common::strike(1080, 60), common::release(1440, 60)];
+        let path = dir.path().join(format!("settled-{kind}.mid"));
+        let take = passage_case(&path, &[first.clone(), second.clone(), voice.clone()]);
+        let handed = play_passage(&take, "2:2", dir.path());
+        let smf = midly::Smf::parse(&handed).unwrap();
+        assert_eq!(
+            &events_at_ticks(&smf.tracks[1])[..2],
+            &[(0, first[0].1), (0, first[1].1)]
+        );
+        assert_eq!(events_at_ticks(&smf.tracks[2])[0], (0, second[0].1));
+
+        passage_case(&path, &[first, vec![state(720, 0, kind, old)], voice]);
+        assert!(matches!(
+            battuta::Take::read(&path).unwrap().passage("2:2".parse().unwrap()),
+            Err(battuta::Error::PassageWouldLoseStateOrder {
+                first_tick: 480, second_tick: 720, first_value, second_value, ..
+            }) if first_value == settled as i32 && second_value == old as i32
+        ));
+    }
+}
+
+#[test]
+fn a_passage_refuses_conflicting_inherited_channel_pressure_per_channel() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pressure.mid");
+    let first = state(240, 0, "pressure", 20);
+    let second = state(480, 0, "pressure", 100);
+    let voice = vec![common::strike(1080, 60), common::release(1440, 60)];
+    passage_case(&path, &[vec![first], vec![second], voice.clone()]);
+    assert!(matches!(
+        battuta::Take::read(&path).unwrap().passage("2:2".parse().unwrap()),
+        Err(battuta::Error::PassageWouldLoseStateOrder {
+            state, first_track: 1, first_tick: 240, first_value: 20,
+            second_track: 2, second_tick: 480, second_value: 100,
+        }) if state == "channel pressure on channel 0"
+    ));
+    for (tracks, pressure) in [
+        (
+            vec![vec![first, second], voice.clone()],
+            vec![(0, first.1), (0, second.1)],
+        ),
+        (vec![vec![second], voice.clone()], vec![(0, second.1)]),
+        (
+            vec![vec![first], vec![state(480, 1, "pressure", 100)], voice],
+            vec![(0, first.1)],
+        ),
+    ] {
+        passage_case(&path, &tracks);
+        let handed = play_passage(&path, "2:2", dir.path());
+        let smf = midly::Smf::parse(&handed).unwrap();
+        assert_eq!(&events_at_ticks(&smf.tracks[1])[..pressure.len()], pressure);
+    }
+}
+
+#[test]
+fn earlier_voice_cuts_stay_behind_but_cuts_in_the_passage_and_tail_travel() {
+    for mode in [120, 123] {
+        let dir = tempfile::tempdir().unwrap();
+        let take = passage_case(
+            &dir.path().join("cut.mid"),
+            &[
+                vec![
+                    common::control_change(480, mode, 0),
+                    common::control_change(1440, mode, 0),
+                    common::control_change(2040, mode, 0),
+                ],
+                vec![common::strike(960, 60), common::release(2160, 60)],
+            ],
+        );
+        let handed = play_passage(&take, "2:2", dir.path());
+        let smf = midly::Smf::parse(&handed).unwrap();
+        assert_eq!(
+            &events_at_ticks(&smf.tracks[1])[..2],
+            &[
+                common::control_change(480, mode, 0),
+                common::control_change(1080, mode, 0),
+            ]
+        );
+    }
+}
+
+#[test]
+fn omitting_an_earlier_strike_can_create_an_unranked_release_and_strike() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("key-history.mid");
+    let held = vec![common::strike(720, 60), common::release(1080, 60)];
+    let kept = vec![common::strike(960, 60), common::release(1440, 60)];
+    let independent = vec![common::release(960, 60)];
+    passage_case(&path, &[held.clone(), kept.clone(), independent.clone()]);
+    let fake = fake_fluidsynth(dir.path());
+    let run = || {
+        mid()
+            .arg("play")
+            .arg(&path)
+            .args(["--bars", "2:2", "--rig"])
+            .arg(common::fake_soundfont(&dir.path().join("rig.sf2")))
+            .env("PATH", &fake.dir)
+            .output()
+            .unwrap()
+    };
+    let output = run();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    for phrase in [
+        "release",
+        "strike",
+        "track 2",
+        "track 3",
+        "tick 960",
+        "channel 0",
+    ] {
+        assert!(stderr.contains(phrase), "{stderr}");
+    }
+    assert!(!fake.handed.exists());
+
+    for tracks in [
+        vec![vec![], kept.clone(), independent],
+        vec![held.clone(), kept.clone(), vec![common::release(960, 59)]],
+        vec![held, [vec![common::release(960, 60)], kept].concat()],
+    ] {
+        passage_case(&path, &tracks);
+        let output = run();
+        assert!(output.status.success(), "{output:?}");
+    }
+}
+
+#[test]
+fn a_passage_does_not_reactivate_an_expired_channel_prefix_for_an_instrument_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("expired-prefix.mid");
+    let prefix = TrackEventKind::Meta(MetaMessage::MidiChannel(1.into()));
+    let viola = TrackEventKind::Meta(MetaMessage::InstrumentName(b"Viola"));
+    let flute = TrackEventKind::Meta(MetaMessage::InstrumentName(b"Flute"));
+    let voice = vec![
+        (0, prefix),
+        (0, viola),
+        common::strike(120, 60),
+        common::release(360, 60),
+        (960, flute),
+        common::strike(1080, 67),
+        common::release(1200, 67),
+    ];
+    passage_case(&path, &[voice.clone()]);
+    let take = battuta::Take::read(&path).unwrap();
+    let error = take
+        .passage("2:2".parse().unwrap())
+        .unwrap_err()
+        .to_string();
+    for phrase in [
+        "Channel Prefix",
+        "Instrument Name",
+        "track 1",
+        "tick 0",
+        "tick 960",
+    ] {
+        assert!(error.contains(phrase), "{error}");
+    }
+    let whole = play_passage(&path, "1:2", dir.path());
+    let smf = midly::Smf::parse(&whole).unwrap();
+    assert_eq!(&events_at_ticks(&smf.tracks[1])[..voice.len()], voice);
+
+    let continuous: Vec<_> = voice
+        .into_iter()
+        .filter(|(tick, _)| !matches!(tick, 120 | 360))
+        .collect();
+    passage_case(&path, &[continuous]);
+    let bytes = play_passage(&path, "2:2", dir.path());
+    let smf = midly::Smf::parse(&bytes).unwrap();
+    assert_eq!(
+        &events_at_ticks(&smf.tracks[1])[..3],
+        &[(0, prefix), (0, viola), (0, flute)]
+    );
 }
 
 #[test]

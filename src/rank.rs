@@ -1054,7 +1054,7 @@ impl KeyHistory {
     }
 }
 
-fn release_strike_key(first: MidiMessage, second: MidiMessage) -> Option<u8> {
+pub(crate) fn release_strike_key(first: MidiMessage, second: MidiMessage) -> Option<u8> {
     let (strike, release) = if is_strike(&first) {
         (first, second)
     } else {

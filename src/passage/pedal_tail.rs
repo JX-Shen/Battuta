@@ -38,7 +38,8 @@ pub(super) fn sounding_end(
         tracks,
         notes.iter().map(|note| note.channel),
         None,
-        |track, index, tick| selection[track].keeps_unpaired_release(index, tick, span),
+        // An independent release can determine the end of the tail that carries it (#136).
+        |track, index, tick| tick >= span.start && selection[track].is_unpaired_release(index),
     );
     let mut closing = None;
     for note in notes {
