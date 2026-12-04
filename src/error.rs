@@ -59,6 +59,15 @@ pub enum Error {
         source: midly::Error,
     },
 
+    #[error("{path}: track {track}, byte {byte}{at_tick}: malformed MIDI event",
+        at_tick = .tick.map_or_else(String::new, |tick| format!(", tick {tick}")))]
+    MalformedTrack {
+        path: PathBuf,
+        track: usize,
+        byte: usize,
+        tick: Option<u32>,
+    },
+
     #[error(
         "{path} uses SMPTE timecode division; battuta reads metrical (ticks-per-quarter) files only"
     )]

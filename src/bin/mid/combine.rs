@@ -186,9 +186,10 @@ fn refusal(error: &battuta::Error) -> Value {
 
     let at_path = |kind: &str, path: &Path, detail: String| json!({ "kind": kind, "path": path.display().to_string(), "detail": detail });
     match error {
-        Error::Read { path, .. } | Error::Malformed { path, .. } | Error::TakeTooLong { path } => {
-            at_path("input_read_failed", path, error.to_string())
-        }
+        Error::Read { path, .. }
+        | Error::Malformed { path, .. }
+        | Error::MalformedTrack { path, .. }
+        | Error::TakeTooLong { path } => at_path("input_read_failed", path, error.to_string()),
         Error::TruncatedTake { path, truncated } => at_path(
             "input_read_failed",
             path,

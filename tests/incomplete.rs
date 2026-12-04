@@ -145,6 +145,39 @@ fn refuses(output: std::process::Output, path: &Path, reason: &str) {
 }
 
 #[test]
+fn a_complete_track_with_an_unreadable_event_is_refused_where_it_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    // Track 0 contains a marker at Tick 600 after the release at Tick 480.
+    let mut complete = TWO_TRACKS.to_vec();
+    complete[21] += 5;
+    complete.splice(31..31, [0x78, 0xff, 0x06, 1, b'M']);
+    let healthy = take(dir.path(), "marker.mid", &complete);
+
+    // The same one-byte payload cannot carry a Key Signature.
+    complete[33] = 0x59;
+    let broken = take(dir.path(), "short-key-signature.mid", &complete);
+    for name in ["info", "inspect", "diff"] {
+        let mut command = mid();
+        command.args([name, "--json"]).arg(&healthy);
+        if name == "diff" {
+            command.arg(&healthy);
+        }
+        command.assert().success();
+
+        let mut command = mid();
+        command.args([name, "--json"]).arg(&broken);
+        if name == "diff" {
+            command.arg(&healthy);
+        }
+        refuses(
+            command.output().unwrap(),
+            &broken,
+            "track 0, byte 31, tick 600",
+        );
+    }
+}
+
+#[test]
 fn diff_refuses_truncation_in_either_input() {
     let dir = tempfile::tempdir().unwrap();
     let cases = cases(dir.path());

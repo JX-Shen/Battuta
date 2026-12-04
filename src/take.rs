@@ -1,7 +1,7 @@
 use crate::error::{Error, Result};
 use crate::note::{Note, NoteId};
 use crate::reading::{Candidate, Reading, Timeline, UnrankedSpan};
-use midly::{Format, MetaMessage, MidiMessage, Smf, Timing, TrackEvent, TrackEventKind};
+use midly::{EventIter, Format, MetaMessage, MidiMessage, Smf, Timing, TrackEvent, TrackEventKind};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -204,6 +204,18 @@ impl std::fmt::Display for TimeSignature {
     }
 }
 
+/// The Tick of a malformed event, when its delta is still readable.
+fn event_tick(previous: u32, unread: &[u8]) -> Option<u32> {
+    let mut delta = 0;
+    for &byte in unread.iter().take(4) {
+        delta = (delta << 7) | u32::from(byte & 0x7f);
+        if byte < 0x80 {
+            return previous.checked_add(delta);
+        }
+    }
+    None
+}
+
 /// The names a track states: the text of every track name meta event in it, in
 /// written order — none, one, or several — as the file has them. Bytes that are
 /// not UTF-8 arrive as U+FFFD. See #61.
@@ -260,12 +272,7 @@ impl Take {
             bytes,
             truncated: None,
         };
-        // Parsed here so an unreadable Take fails at `read`, naming the file,
-        // rather than at whatever later call happened to touch it first. The
-        // same pass settles the Tick range.
-        let smf = take.smf()?;
-        take.within_tick_range(&smf)?;
-        take.truncated = take.read_truncation(&smf)?;
+        take.truncated = take.check_file()?;
         Ok(take)
     }
 
@@ -311,11 +318,17 @@ impl Take {
         Ok(())
     }
 
-    fn read_truncation(&self, smf: &Smf<'_>) -> Result<Option<Truncated>> {
-        let (_, tracks) = midly::parse(&self.bytes).map_err(|source| Error::Malformed {
-            path: self.described_path(),
-            source,
-        })?;
+    fn chunks(&self) -> Result<midly::TrackIter<'_>> {
+        midly::parse(&self.bytes)
+            .map(|(_, tracks)| tracks)
+            .map_err(|source| Error::Malformed {
+                path: self.described_path(),
+                source,
+            })
+    }
+
+    fn check_file(&self) -> Result<Option<Truncated>> {
+        let tracks = self.chunks()?;
         // Before iteration, midly's hint is the count stated in MThd.
         let declared = tracks.size_hint().0;
         let mut chunks = tracks.unread();
@@ -325,10 +338,11 @@ impl Take {
             let len = u32::from_be_bytes(header[4..].try_into().expect("four length bytes"));
             let len = len as usize;
             if &header[..4] == b"MTrk" {
-                if len > data.len() {
-                    // A real chunk is still a slice of the original SMF or RMID bytes.
-                    let end =
-                        chunks.as_ptr() as usize - self.bytes.as_ptr() as usize + chunks.len();
+                let body = &data[..len.min(data.len())];
+                let complete = body.len() == len;
+                self.check_track_events(found, body, complete)?;
+                if !complete {
+                    let end = self.offset_of(body) + body.len();
                     truncated_track = Some(TruncatedTrack {
                         track: found,
                         byte: end,
@@ -351,7 +365,7 @@ impl Take {
         }
         let mut unreleased = Vec::new();
         if let Some(cut) = truncated_track {
-            if let Some(events) = smf.tracks.get(cut.track) {
+            if let Some(events) = self.smf()?.tracks.get(cut.track) {
                 for ((channel, pitch), strikes) in pair_track(cut.track, events, |_| {}) {
                     unreleased.extend(strikes.into_iter().map(|strike| {
                         (
@@ -373,6 +387,40 @@ impl Take {
             truncated_track,
             unreleased_strikes: unreleased.into_iter().map(|(_, strike)| strike).collect(),
         }))
+    }
+
+    /// A chunk from an SMF or RMID is a slice of the original file.
+    fn offset_of(&self, bytes: &[u8]) -> usize {
+        bytes.as_ptr() as usize - self.bytes.as_ptr() as usize
+    }
+
+    fn check_track_events(&self, track: usize, body: &[u8], complete: bool) -> Result<()> {
+        let mut events = EventIter::new(body);
+        let mut tick = 0;
+        while !events.unread().is_empty() {
+            let unread = events.unread();
+            match events.next() {
+                Some(Ok(event)) => tick = self.advance_tick(tick, event.delta.as_int())?,
+                // A physically cut chunk still reports its readable prefix (#97).
+                _ if !complete => break,
+                // midly's lenient iterator also returns None when an event fails (#132).
+                _ => {
+                    return Err(Error::MalformedTrack {
+                        path: self.described_path(),
+                        track,
+                        byte: self.offset_of(unread),
+                        tick: event_tick(tick, unread),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn advance_tick(&self, tick: u32, delta: u32) -> Result<u32> {
+        tick.checked_add(delta).ok_or_else(|| Error::TakeTooLong {
+            path: self.described_path(),
+        })
     }
 
     /// Refuse a Take whose events accumulate past the largest absolute Tick this
@@ -397,11 +445,7 @@ impl Take {
         for track in &smf.tracks {
             let mut tick = 0u32;
             for event in track {
-                tick =
-                    tick.checked_add(event.delta.as_int())
-                        .ok_or_else(|| Error::TakeTooLong {
-                            path: self.described_path(),
-                        })?;
+                tick = self.advance_tick(tick, event.delta.as_int())?;
             }
         }
         Ok(())
