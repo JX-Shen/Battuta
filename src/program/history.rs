@@ -2,16 +2,24 @@
 
 use super::{Bank, BankByte, ProgramSelection, StatedProgram};
 use crate::note::Note;
-use crate::reading::Candidate;
+use crate::reading::{Candidate, Reading, Timeline};
 use midly::{Format, MidiMessage, Smf, TrackEventKind};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 #[derive(Clone, Copy)]
 enum Event {
-    Bank { byte: usize, value: u8 },
-    Program { program: u8, statement: usize },
+    Bank {
+        byte: usize,
+        value: u8,
+    },
+    Program {
+        program: u8,
+        statement: usize,
+        source: usize,
+    },
     Strike(usize),
+    SystemOn,
 }
 
 // The outer Option is absent wherever the Take settles no selection (#42).
@@ -63,8 +71,15 @@ impl Active {
 
 pub(crate) struct ProgramHistory {
     pub(crate) stated: Vec<StatedProgram>,
-    continuing: [Vec<(u32, Active)>; 16],
+    continuing: [Vec<Moment>; 16],
+    programme_reads: BTreeMap<(usize, usize), ProgramSelection>,
     strikes: BTreeMap<(usize, usize), Selected>,
+}
+
+struct Moment {
+    tick: u32,
+    active: Active,
+    candidates: Vec<Candidate<u8>>,
 }
 
 impl ProgramHistory {
@@ -78,10 +93,24 @@ impl ProgramHistory {
         let mut stated = Vec::new();
         let mut ticks = BTreeMap::<_, BTreeMap<_, Vec<_>>>::new();
         for (track, events) in smf.tracks.iter().enumerate() {
-            let mut tick = 0;
-            for (index, event) in events.iter().enumerate() {
-                tick += event.delta.as_int();
-                let TrackEventKind::Midi { channel, message } = event.kind else {
+            let events = events.iter().scan(0, |tick, event| {
+                *tick += event.delta.as_int();
+                Some((*tick, event.kind))
+            });
+            let mut broadcasts =
+                crate::uncompared::broadcast_gm_system_on(events.clone()).peekable();
+            for (index, (tick, event)) in events.enumerate() {
+                if shared && broadcasts.next_if_eq(&index).is_some() {
+                    for channel in 0..16 {
+                        ticks
+                            .entry((tick, channel))
+                            .or_default()
+                            .entry(track)
+                            .or_default()
+                            .push(Event::SystemOn);
+                    }
+                }
+                let TrackEventKind::Midi { channel, message } = event else {
                     continue;
                 };
                 let channel = channel.as_int();
@@ -97,7 +126,11 @@ impl ProgramHistory {
                             program,
                             bank: None,
                         });
-                        Event::Program { program, statement }
+                        Event::Program {
+                            program,
+                            statement,
+                            source: index,
+                        }
                     }
                     MidiMessage::Controller { controller, value } => {
                         let Some(byte) = bank_byte(controller.as_int()) else {
@@ -124,12 +157,9 @@ impl ProgramHistory {
             }
         }
 
-        let empty_bank = Bank {
-            msb: BankByte::Unstated,
-            lsb: BankByte::Unstated,
-        };
-        let mut pending = std::array::from_fn::<_, 16, _>(|_| empty_bank.clone());
-        let mut continuing = std::array::from_fn::<_, 16, _>(|_| Vec::<(u32, Active)>::new());
+        let mut pending = std::array::from_fn::<_, 16, _>(|_| Bank::UNSTATED);
+        let mut continuing = std::array::from_fn::<_, 16, _>(|_| Vec::<Moment>::new());
+        let mut programme_reads = BTreeMap::new();
         let mut strikes = BTreeMap::new();
         for ((tick, channel), tracks) in ticks {
             let pending = &mut pending[usize::from(channel)];
@@ -141,16 +171,30 @@ impl ProgramHistory {
             };
             if tracks
                 .values()
-                .any(|events| programs(events).next().is_some())
+                .any(|events| selections(events).next().is_some())
             {
                 let moments = &mut continuing[usize::from(channel)];
-                let earlier = moments.last().map_or(&Active::Unstated, |(_, value)| value);
+                let earlier = moments
+                    .last()
+                    .map_or(&Active::Unstated, |moment| &moment.active);
                 for (&track, events) in &tracks {
                     for (index, &event) in events.iter().enumerate() {
                         let position = Position { track, index };
                         match event {
-                            Event::Program { statement, .. } => {
+                            Event::Program {
+                                statement,
+                                program,
+                                source,
+                            } => {
                                 let bank = site.bank_before(position, ProgramUse::Statement);
+                                if read_strikes {
+                                    if let Some(bank) = bank.value() {
+                                        programme_reads.insert(
+                                            (track, source),
+                                            ProgramSelection { program, bank },
+                                        );
+                                    }
+                                }
                                 if !bank.is_unstated() {
                                     stated[statement].bank = Some(bank);
                                 }
@@ -159,16 +203,26 @@ impl ProgramHistory {
                                 let reading = site.active(ProgramUse::Strike(position), earlier);
                                 strikes.insert((track, index), reading.selection());
                             }
-                            Event::Bank { .. } => {}
+                            Event::Bank { .. } | Event::SystemOn => {}
                         }
                     }
                 }
-                moments.push((tick, site.active(ProgramUse::Continuing, earlier)));
+                let active = site.active(ProgramUse::Continuing, earlier);
+                let candidates = if matches!(active, Active::Unranked) {
+                    site.continuing_program_candidates()
+                } else {
+                    Vec::new()
+                };
+                moments.push(Moment {
+                    tick,
+                    active,
+                    candidates,
+                });
             }
             if tracks
                 .values()
                 .flatten()
-                .any(|event| matches!(event, Event::Bank { .. }))
+                .any(|event| matches!(event, Event::Bank { .. } | Event::SystemOn))
             {
                 *pending = site.bank(|_, events| (events.len(), events.len()));
             }
@@ -178,16 +232,38 @@ impl ProgramHistory {
         Self {
             stated,
             continuing,
+            programme_reads,
             strikes,
         }
     }
 
     fn active_at(&self, channel: u8, tick: u32) -> &Active {
         let moments = &self.continuing[usize::from(channel)];
-        let index = moments.partition_point(|(at, _)| *at <= tick);
+        let index = moments.partition_point(|moment| moment.tick <= tick);
         index
             .checked_sub(1)
-            .map_or(&Active::Unstated, |index| &moments[index].1)
+            .map_or(&Active::Unstated, |index| &moments[index].active)
+    }
+
+    pub(crate) fn timeline(&self, channel: u8) -> Timeline<u8> {
+        let moments = self.continuing[usize::from(channel)]
+            .iter()
+            .map(|moment| {
+                let reading = match moment.active {
+                    Active::Unstated => Reading::Unstated,
+                    Active::Stated { program, .. } => Reading::Determinate { value: program },
+                    Active::Unranked => Reading::Indeterminate {
+                        candidates: moment.candidates.clone(),
+                    },
+                };
+                (moment.tick, reading)
+            })
+            .collect();
+        Timeline { moments }
+    }
+
+    pub(crate) fn at_program(&self, track: usize, event: usize) -> Option<ProgramSelection> {
+        self.programme_reads.get(&(track, event)).copied()
     }
 
     pub(crate) fn at(&self, channel: u8, tick: u32) -> Selected {
@@ -202,10 +278,20 @@ impl ProgramHistory {
     }
 
     pub(crate) fn at_strike(&self, note: &Note) -> Selected {
+        self.read_strike(note.track, note.on_event, note.channel, note.start)
+    }
+
+    pub(crate) fn read_strike(
+        &self,
+        track: usize,
+        event: usize,
+        channel: u8,
+        tick: u32,
+    ) -> Selected {
         self.strikes
-            .get(&(note.track, note.on_event))
+            .get(&(track, event))
             .copied()
-            .unwrap_or_else(|| self.at(note.channel, note.start))
+            .unwrap_or_else(|| self.at(channel, tick))
     }
 
     pub(crate) fn unranked_bank_sources(&self, sites: &mut BTreeSet<(usize, u32, u8, u8)>) {
@@ -258,7 +344,7 @@ impl ChannelTick<'_> {
     fn active(&self, use_at: ProgramUse, earlier: &Active) -> Active {
         let mut possible = match use_at {
             ProgramUse::Strike(strike)
-                if last_program(&self.tracks[&strike.track][..strike.index]).is_none() =>
+                if last_selection(&self.tracks[&strike.track][..strike.index]).is_none() =>
             {
                 Some(earlier.clone())
             }
@@ -267,13 +353,18 @@ impl ChannelTick<'_> {
         for (&track, events) in self.tracks {
             let mut statements = match use_at {
                 ProgramUse::Strike(strike) if track == strike.track => {
-                    programs(&events[..strike.index])
+                    selections(&events[..strike.index])
                 }
-                _ => programs(events),
+                _ => selections(events),
             };
             let mut add = |(index, program)| {
-                let bank = self.bank_before(Position { track, index }, use_at);
-                let value = Active::Stated { program, bank };
+                let value = match program {
+                    Some(program) => Active::Stated {
+                        program,
+                        bank: self.bank_before(Position { track, index }, use_at),
+                    },
+                    None => Active::Unstated,
+                };
                 possible = Some(match possible.take() {
                     Some(reading) => reading.agree(value),
                     None => value,
@@ -287,6 +378,21 @@ impl ChannelTick<'_> {
         possible.unwrap_or_else(|| earlier.clone())
     }
 
+    fn continuing_program_candidates(&self) -> Vec<Candidate<u8>> {
+        self.tracks
+            .iter()
+            .filter_map(|(&track, events)| {
+                let (_, programme) = last_selection(events)?;
+                Some(Candidate {
+                    track,
+                    track_names: self.names[track].clone(),
+                    tick: self.tick,
+                    value: programme?,
+                })
+            })
+            .collect()
+    }
+
     /// The prefix of each track that could precede this Program. For a strike
     /// or the continuing state, any other Program already required at that
     /// observation must precede the candidate Program selected there (#42).
@@ -296,9 +402,9 @@ impl ChannelTick<'_> {
                 return (position.index, position.index);
             }
             match use_at {
-                ProgramUse::Continuing => (after_last_program(events), events.len()),
+                ProgramUse::Continuing => (after_last_selection(events), events.len()),
                 ProgramUse::Strike(strike) if strike.track == track => {
-                    (after_last_program(&events[..strike.index]), strike.index)
+                    (after_last_selection(&events[..strike.index]), strike.index)
                 }
                 _ => (0, events.len()),
             }
@@ -308,6 +414,7 @@ impl ChannelTick<'_> {
     fn bank(&self, prefix: impl Fn(usize, &[Event]) -> (usize, usize)) -> Bank {
         let [msb, lsb] = std::array::from_fn(|byte| {
             let mut carry_earlier = true;
+            let mut may_be_unstated = false;
             let mut sources = Vec::new();
             for (&track, events) in self.tracks {
                 let (minimum, maximum) = prefix(track, events);
@@ -316,13 +423,15 @@ impl ChannelTick<'_> {
                     .rposition(|event| written_byte(*event, byte).is_some());
                 carry_earlier &= required.is_none();
                 for &event in &events[required.unwrap_or(minimum)..maximum] {
-                    if let Some(value) = written_byte(event, byte) {
-                        sources.push(Candidate {
+                    match written_byte(event, byte) {
+                        Some(Some(value)) => sources.push(Candidate {
                             track,
                             track_names: self.names[track].clone(),
                             tick: self.tick,
                             value,
-                        });
+                        }),
+                        Some(None) => may_be_unstated = true,
+                        None => {}
                     }
                 }
             }
@@ -331,52 +440,41 @@ impl ChannelTick<'_> {
             } else {
                 &self.pending.lsb
             };
-            let may_be_unstated = if carry_earlier {
-                let (candidates, unstated) = possibilities(earlier);
+            if carry_earlier {
+                let (candidates, unstated) = earlier.possibilities();
                 sources.extend_from_slice(candidates);
-                unstated
-            } else {
-                false
-            };
+                may_be_unstated |= unstated;
+            }
             bank_byte_reading(sources, may_be_unstated)
         });
         Bank { msb, lsb }
     }
 }
 
-fn programs(events: &[Event]) -> impl DoubleEndedIterator<Item = (usize, u8)> + '_ {
+fn selections(events: &[Event]) -> impl DoubleEndedIterator<Item = (usize, Option<u8>)> + '_ {
     events
         .iter()
         .enumerate()
         .filter_map(|(index, event)| match *event {
-            Event::Program { program, .. } => Some((index, program)),
+            Event::Program { program, .. } => Some((index, Some(program))),
+            Event::SystemOn => Some((index, None)),
             _ => None,
         })
 }
 
-fn last_program(events: &[Event]) -> Option<(usize, u8)> {
-    programs(events).next_back()
+fn last_selection(events: &[Event]) -> Option<(usize, Option<u8>)> {
+    selections(events).next_back()
 }
 
-fn after_last_program(events: &[Event]) -> usize {
-    last_program(events).map_or(0, |(index, _)| index + 1)
+fn after_last_selection(events: &[Event]) -> usize {
+    last_selection(events).map_or(0, |(index, _)| index + 1)
 }
 
-fn written_byte(event: Event, byte: usize) -> Option<u8> {
+fn written_byte(event: Event, byte: usize) -> Option<Option<u8>> {
     match event {
-        Event::Bank { byte: which, value } if which == byte => Some(value),
+        Event::Bank { byte: which, value } if which == byte => Some(Some(value)),
+        Event::SystemOn => Some(None),
         _ => None,
-    }
-}
-
-fn possibilities(reading: &BankByte) -> (&[Candidate<u8>], bool) {
-    match reading {
-        BankByte::Unstated => (&[], true),
-        BankByte::Determinate { sources, .. } => (sources, false),
-        BankByte::Indeterminate {
-            candidates,
-            may_be_unstated,
-        } => (candidates, *may_be_unstated),
     }
 }
 
@@ -400,8 +498,8 @@ fn bank_byte_reading(mut sources: Vec<Candidate<u8>>, may_be_unstated: bool) -> 
 }
 
 fn merge_bytes(first: BankByte, second: BankByte) -> BankByte {
-    let (before, before_unstated) = possibilities(&first);
-    let (after, after_unstated) = possibilities(&second);
+    let (before, before_unstated) = first.possibilities();
+    let (after, after_unstated) = second.possibilities();
     bank_byte_reading(
         before.iter().chain(after).cloned().collect(),
         before_unstated || after_unstated,

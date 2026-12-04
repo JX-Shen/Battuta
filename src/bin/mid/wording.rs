@@ -1078,13 +1078,7 @@ fn parameter_data(written: String, target: Option<battuta::ParameterTarget>) -> 
     }
 }
 
-fn parameter_value(
-    parameter: battuta::Parameter,
-    value: Option<battuta::ParameterValue>,
-) -> String {
-    let Some(value) = value else {
-        return "unstated".to_string();
-    };
+fn parameter_value(parameter: battuta::Parameter, value: battuta::ParameterValue) -> String {
     if let Some(semitones) = parameter.coarse_tuning_semitones(value) {
         return if semitones == 0 {
             "0 semitones".to_string()
@@ -1103,24 +1097,29 @@ fn parameter_value(
     format!("MSB {}, LSB {}", byte(value.msb), byte(value.lsb))
 }
 
-pub fn parameter_at(readings: &Readings, opening: &battuta::ParameterAt) -> Vec<String> {
+fn parameter_reading(parameter: battuta::Parameter, reading: battuta::ParameterReading) -> String {
     use battuta::ParameterReading::*;
-    let value = match opening.reading {
-        Determinate { value } => parameter_value(opening.parameter, Some(value)),
+    match reading {
+        Determinate { value } => parameter_value(parameter, value),
         Undeterminable { known } if known.msb.is_some() || known.lsb.is_some() => {
-            format!(
-                "undeterminable (known {})",
-                parameter_value(opening.parameter, Some(known))
-            )
+            let bytes = [("MSB", known.msb), ("LSB", known.lsb)]
+                .into_iter()
+                .filter_map(|(name, value)| Some(format!("{name} {}", value?)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("undeterminable (known {bytes})")
         }
         Undeterminable { .. } => "undeterminable".to_string(),
         _ => "unstated".to_string(),
-    };
+    }
+}
+
+pub fn parameter_at(readings: &Readings, opening: &battuta::ParameterAt) -> Vec<String> {
     vec![
         at(readings, opening.tick),
         channel(opening.channel),
         parameter_address(opening.parameter),
-        value,
+        parameter_reading(opening.parameter, opening.reading),
     ]
 }
 
@@ -1135,8 +1134,8 @@ pub fn parameter_difference(
         parameter_address(change.parameter),
         format!(
             "{} -> {}",
-            parameter_value(change.parameter, change.before),
-            parameter_value(change.parameter, change.after)
+            parameter_reading(change.parameter, change.before),
+            parameter_reading(change.parameter, change.after)
         ),
         change
             .until

@@ -158,6 +158,8 @@ pub struct UnrankedProgramBank {
     pub until: Option<u32>,
     pub before: Option<Bank>,
     pub after: Option<Bank>,
+    /// Whether the readings have a byte with no shared possible value.
+    pub definite: bool,
 }
 
 /// Controller intervals excluded from value comparison — #42. A candidate of
@@ -506,6 +508,7 @@ impl Diff {
             && self.changed.is_empty()
             && self.programs.is_empty()
             && self.program_strikes.is_empty()
+            && !self.unranked_program_banks.iter().any(|bank| bank.definite)
             && self.controllers.is_empty()
             && self.parameters.is_empty()
             && !self
@@ -615,23 +618,15 @@ pub fn diff(before: &Take, after: &Take, tolerance: Option<u32>) -> Result<Diff>
     let after_smf = after.smf()?;
     let sequences = crate::uncompared::independent_sequences(&before_smf, &after_smf);
     let shared_timeline = sequences.is_none();
-    let parameter_readings = shared_timeline
-        .then(|| [&before_smf, &after_smf].map(|smf| crate::parameter::Analysis::read(smf, None)));
-    let parameters = parameter_readings
+    let contextual_readings =
+        shared_timeline.then(|| [&before_smf, &after_smf].map(crate::rank::ContextReadings::read));
+    let parameters = contextual_readings
         .as_ref()
         .map_or_else(Vec::new, |[before, after]| {
-            crate::parameter::differences(before, after)
+            crate::parameter::differences(&before.parameters, &after.parameters)
         });
-    let program_histories = shared_timeline.then(|| {
-        [
-            ProgramHistory::read(&before_smf, true),
-            ProgramHistory::read(&after_smf, true),
-        ]
-    });
     let (rank, bend, program, strikes, controller, tempo, unranked_state_sites) =
-        if let (Some([mine, theirs]), Some([before_parameters, after_parameters])) =
-            (&program_histories, &parameter_readings)
-        {
+        if let Some([mine, theirs]) = &contextual_readings {
             (
                 crate::rank::rank_differences(
                     before,
@@ -640,14 +635,25 @@ pub fn diff(before: &Take, after: &Take, tolerance: Option<u32>) -> Result<Diff>
                     &after_notes,
                     &matched_to,
                     [mine, theirs],
-                    [before_parameters, after_parameters],
                 )?,
                 bend_differences(before, after)?,
-                program_differences(mine, theirs),
-                program_strike_differences(mine, theirs, &before_notes, &after_notes, &matched_to),
+                program_differences(&mine.programs, &theirs.programs),
+                program_strike_differences(
+                    &mine.programs,
+                    &theirs.programs,
+                    &before_notes,
+                    &after_notes,
+                    &matched_to,
+                ),
                 controller_differences(before, after)?,
                 tempo_differences(before, after)?,
-                state_sites(before, after, &before_notes, &after_notes, [mine, theirs])?,
+                state_sites(
+                    before,
+                    after,
+                    &before_notes,
+                    &after_notes,
+                    [&mine.programs, &theirs.programs],
+                )?,
             )
         } else {
             Default::default()
@@ -678,9 +684,11 @@ pub fn diff(before: &Take, after: &Take, tolerance: Option<u32>) -> Result<Diff>
         candidate_differences: tempo_candidate_differences,
     } = tempo;
     let mut unranked_bank_sources = BTreeSet::new();
-    if let Some(programs) = &program_histories {
-        for history in programs {
-            history.unranked_bank_sources(&mut unranked_bank_sources);
+    if let Some(readings) = &contextual_readings {
+        for reading in readings {
+            reading
+                .programs
+                .unranked_bank_sources(&mut unranked_bank_sources);
         }
     }
     let mut not_compared = crate::uncompared::not_compared(
@@ -689,9 +697,9 @@ pub fn diff(before: &Take, after: &Take, tolerance: Option<u32>) -> Result<Diff>
         &after_notes,
         &matched_to,
         held_key_orders,
-        parameter_readings
+        contextual_readings
             .as_ref()
-            .map(|[before, after]| [before, after]),
+            .map(|[before, after]| [&before.parameters, &after.parameters]),
         |track, tick, channel, controller| {
             shared_timeline
                 && crate::program::bank_byte(controller).is_some()
@@ -1305,8 +1313,8 @@ fn program_differences(
     channels.dedup();
     let mut found = ProgramDifferences::default();
     for channel in channels {
-        let mine = crate::program::timeline(before_stated, channel);
-        let theirs = crate::program::timeline(after_stated, channel);
+        let mine = before_history.timeline(channel);
+        let theirs = after_history.timeline(channel);
         let comparison = compare(&mine, &theirs);
         for (index, &at) in comparison.moments.iter().enumerate() {
             let (Some(before), Some(after)) =
@@ -1334,6 +1342,9 @@ fn program_differences(
                         until,
                         before: before_reading.cloned(),
                         after: after_reading.cloned(),
+                        definite: before_reading
+                            .unwrap_or(&Bank::UNSTATED)
+                            .definitely_differs(after_reading.unwrap_or(&Bank::UNSTATED)),
                     });
                 }
             }

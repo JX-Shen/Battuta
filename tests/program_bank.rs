@@ -355,6 +355,158 @@ fn a_bank_with_no_cross_track_order_stays_unranked_until_the_next_read() {
 }
 
 #[test]
+fn a_bank_byte_can_differ_while_the_other_is_unranked() {
+    use common::{build_state_tracks, control_change, program_change};
+
+    let dir = tempfile::tempdir().unwrap();
+    let take = |name, bank| {
+        build_state_tracks(
+            &dir.path().join(name),
+            &[
+                vec![control_change(0, 0, bank), program_change(20, 5)],
+                vec![control_change(10, 32, 1)],
+                vec![control_change(10, 32, 2)],
+            ],
+        )
+    };
+    let before = take("before.mid", 0);
+    let after = take("after.mid", 8);
+
+    let report = difference(&before, &after);
+    let span = &report["unranked_program_banks"][0];
+    assert_eq!(span["definite"], true);
+    assert_eq!(span["from"], 20);
+    assert_eq!(span["before"]["msb"]["value"], 0);
+    assert_eq!(span["after"]["msb"]["value"], 8);
+    let fine = &span["before"]["lsb"];
+    assert_eq!(fine["kind"], "indeterminate");
+    assert_eq!(fine, &span["after"]["lsb"]);
+    assert_eq!(
+        difference(&after, &after)["unranked_program_banks"][0]["definite"],
+        false
+    );
+
+    let human = common::human_output(&["diff", before.to_str().unwrap(), after.to_str().unwrap()]);
+    assert!(human.contains("program bank differs"), "{human}");
+    assert!(!human.contains("no determinate differences"), "{human}");
+}
+
+#[test]
+fn broadcast_gm_ends_the_written_program_and_its_pending_bank_at_completion() {
+    use common::{control_change, program_change, release, strike};
+    use midly::{Format, Header, MetaMessage, Timing};
+
+    let dir = tempfile::tempdir().unwrap();
+    let take = |name, bank, packets: &[(u32, TrackEventKind<'static>)]| {
+        let path = dir.path().join(name);
+        let mut events = vec![
+            (
+                0,
+                TrackEventKind::Meta(MetaMessage::TimeSignature(4, 2, 24, 8)),
+            ),
+            control_change(0, 0, bank),
+            control_change(0, 32, 0),
+            program_change(0, 5),
+        ];
+        events.extend_from_slice(packets);
+        events.extend([
+            strike(1920, 60),
+            release(2000, 60),
+            program_change(2100, 5),
+            control_change(2200, 32, 3),
+            program_change(2200, 5),
+            (2400, TrackEventKind::Meta(MetaMessage::EndOfTrack)),
+        ]);
+        Smf {
+            header: Header::new(Format::SingleTrack, Timing::Metrical(480.into())),
+            tracks: vec![events_at_ticks(events)],
+        }
+        .save(&path)
+        .unwrap();
+        path
+    };
+    let complete = [(1800, TrackEventKind::SysEx(&[0x7e, 0x7f, 0x09, 0x01, 0xf7]))];
+    let split = [
+        (1400, TrackEventKind::SysEx(&[0x7e, 0x7f, 0x09])),
+        (1800, TrackEventKind::Escape(&[0x03, 0xf7])),
+    ];
+    for packets in [&complete[..], &split] {
+        let before = take("before.mid", 0, packets);
+        let after = take("after.mid", 8, packets);
+        let report = difference(&before, &after);
+        assert_eq!(
+            report["programs"],
+            json!([{
+                "at": 0, "until": 1800, "channel": 0, "before": 5, "after": 5,
+                "before_bank": {"msb": 0, "lsb": 0}, "after_bank": {"msb": 8, "lsb": 0},
+            }])
+        );
+
+        let args = [
+            "inspect",
+            after.to_str().unwrap(),
+            "--bars",
+            "2:2",
+            "--json",
+        ];
+        let opening: Value = serde_json::from_str(&common::json_output(&args)).unwrap();
+        assert_eq!(
+            opening["programs"][0]["program"],
+            json!({"kind": "unstated"})
+        );
+        assert!(opening["programs"][0].get("bank").is_none());
+        let stated = &opening["stated_programs"];
+        assert!(stated[0].get("bank").is_none());
+        assert_eq!(stated[1]["bank"]["msb"], json!({"kind": "unstated"}));
+        assert_eq!(stated[1]["bank"]["lsb"]["value"], 3);
+        assert_eq!(stated[1]["bank"]["lsb"]["sources"][0]["tick"], 2200);
+    }
+
+    let addressed = [(1800, TrackEventKind::SysEx(&[0x7e, 1, 0x09, 0x01, 0xf7]))];
+    let unfinished = [(1800, TrackEventKind::SysEx(&[0x7e, 0x7f, 0x09, 0x01]))];
+    for packets in [&addressed[..], &unfinished] {
+        let before = take("before.mid", 0, packets);
+        let after = take("after.mid", 8, packets);
+        let report = difference(&before, &after);
+        assert_eq!(report["programs"][0]["until"], 2200);
+        assert_eq!(
+            report["programs"][1]["after_bank"],
+            json!({"msb": 8, "lsb": 3})
+        );
+    }
+}
+
+#[test]
+fn a_program_at_the_tick_of_a_broadcast_on_another_track_is_unranked() {
+    use common::{build_state_tracks, control_change, program_change};
+
+    let dir = tempfile::tempdir().unwrap();
+    let take = build_state_tracks(
+        &dir.path().join("unranked-reset.mid"),
+        &[
+            vec![
+                control_change(0, 0, 8),
+                program_change(0, 5),
+                program_change(100, 7),
+                program_change(200, 9),
+            ],
+            vec![(100, TrackEventKind::SysEx(&[0x7e, 0x7f, 0x09, 0x01, 0xf7]))],
+        ],
+    );
+    let args = ["inspect", take.to_str().unwrap(), "--json"];
+    let report: Value = serde_json::from_str(&common::json_output(&args)).unwrap();
+    let programs = &report["stated_programs"];
+    assert_eq!(programs[1]["bank"]["msb"]["kind"], "indeterminate");
+    assert_eq!(programs[1]["bank"]["msb"]["may_be_unstated"], true);
+    assert_eq!(programs[1]["bank"]["msb"]["candidates"][0]["value"], 8);
+    assert!(programs[2].get("bank").is_none());
+
+    let report = difference(&take, &take);
+    assert_eq!(report["unranked_programs"][0]["from"], 100);
+    assert_eq!(report["unranked_programs"][0]["until"], 200);
+}
+
+#[test]
 fn a_strike_can_read_an_unranked_bank_even_when_its_tick_ends_determinate() {
     use common::{build_state_tracks, control_change, program_change, release, strike};
 

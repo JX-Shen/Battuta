@@ -610,8 +610,8 @@ fn message_context(
                 .flatten()
                 .any(|site| site.unranked);
             let writes_differ = before.zip(after).is_some_and(|(before, after)| {
-                before.messages.iter().any(|(position, message)| {
-                    after.messages.get(position).is_some_and(|other| {
+                before.residual.messages.iter().any(|(position, message)| {
+                    after.residual.messages.get(position).is_some_and(|other| {
                         message.channel == other.channel
                             && message.controller == other.controller
                             && message != other
@@ -643,8 +643,12 @@ fn message_context(
     if locations.is_empty() {
         return None;
     }
-    let [before, after] =
-        [before, after].map(|sites| sites.values().map(|site| site.messages.len()).sum());
+    let [before, after] = [before, after].map(|sites| {
+        sites
+            .values()
+            .map(|site| site.residual.messages.len())
+            .sum()
+    });
     Some(NotCompared {
         kind: Uncompared::MessageContext,
         count: Counted::Events { before, after },
@@ -652,13 +656,29 @@ fn message_context(
     })
 }
 
+#[derive(Default)]
 struct ContextAt<'data> {
-    events: Vec<TrackEventKind<'data>>,
-    messages: BTreeMap<usize, ContextMessage>,
+    residual: ContextOrder<'data>,
+    parameter_orders: BTreeMap<u8, ContextOrder<'data>>,
     unranked: bool,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Default)]
+struct ContextOrder<'data> {
+    events: Vec<TrackEventKind<'data>>,
+    messages: BTreeMap<usize, ContextMessage>,
+}
+
+impl<'data> ContextOrder<'data> {
+    fn push(&mut self, event: TrackEventKind<'data>, message: Option<ContextMessage>) {
+        if let Some(message) = message {
+            self.messages.insert(self.events.len(), message);
+        }
+        self.events.push(event);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct ContextMessage {
     channel: u8,
     controller: u8,
@@ -677,42 +697,37 @@ fn message_context_sites<'data>(
         let mut index = 0;
         for at_tick in events.chunk_by(|_, next| next.delta.as_int() == 0) {
             tick += at_tick[0].delta.as_int();
-            // Parameter readings address the original events. Context positions
-            // count the events that remain after removing covered Bank Select.
-            let events = at_tick.iter().enumerate().filter_map(|(offset, event)| {
-                let message = context_message(&event.kind, parameters.is_some());
+            let mut site = ContextAt::default();
+            for (offset, event) in at_tick.iter().enumerate() {
+                let mut message = context_message(&event.kind, parameters.is_some());
                 if message.as_ref().is_some_and(|message| {
                     bank_compared(track, tick, message.channel, message.controller)
                 }) {
-                    return None;
+                    continue;
                 }
-                Some((index + offset, event.kind, message))
-            });
-            let mut unranked = false;
-            let messages = events
-                .clone()
-                .enumerate()
-                .filter_map(|(position, (source_index, _, message))| {
-                    let mut message = message?;
-                    if let Some(read) = parameters {
-                        if read.covered(track, source_index) {
-                            return None;
-                        }
-                        message.parameter_target = read.target(track, source_index);
-                        unranked |= read.unranked().contains(&(track, source_index));
+                let mut covered = false;
+                if let (Some(read), Some(message)) = (parameters, &mut message) {
+                    let source_index = index + offset;
+                    covered = read.covered(track, source_index);
+                    message.parameter_target = read.target(track, source_index);
+                    site.unranked |= read.unranked().contains(&(track, source_index));
+                    // An unresolved parameter message still sees the written
+                    // order of that channel's parameter messages (#148).
+                    if crate::parameter::is_parameter_controller(message.controller) {
+                        site.parameter_orders
+                            .entry(message.channel)
+                            .or_default()
+                            .push(event.kind, (!covered).then_some(*message));
                     }
-                    Some((position, message))
-                })
-                .collect::<BTreeMap<_, _>>();
-            if !messages.is_empty() {
-                sites.insert(
-                    (track, tick),
-                    ContextAt {
-                        events: events.map(|(_, kind, _)| kind).collect(),
-                        messages,
-                        unranked,
-                    },
-                );
+                }
+                if !covered {
+                    site.residual.push(event.kind, message);
+                }
+            }
+            if !site.residual.messages.is_empty() {
+                site.parameter_orders
+                    .retain(|_, order| !order.messages.is_empty());
+                sites.insert((track, tick), site);
             }
             index += at_tick.len();
         }
@@ -727,6 +742,16 @@ fn message_placement_differs(
     let (Some(before), Some(after)) = (before, after) else {
         return before.is_some() || after.is_some();
     };
+    context_order_differs(&before.residual, &after.residual)
+        || before.parameter_orders.iter().any(|(channel, order)| {
+            after
+                .parameter_orders
+                .get(channel)
+                .is_some_and(|other| context_order_differs(order, other))
+        })
+}
+
+fn context_order_differs(before: &ContextOrder<'_>, after: &ContextOrder<'_>) -> bool {
     if before.messages != after.messages {
         return true;
     }
@@ -1149,19 +1174,36 @@ pub(crate) fn complete_sysex<'a, Place: Copy>(
 pub(crate) fn gm_system_on_completions<'a>(
     events: impl IntoIterator<Item = (u32, TrackEventKind<'a>)>,
 ) -> Vec<(usize, Cow<'a, [u8]>)> {
+    complete_gm_system_on(events)
+        .filter_map(|((start, first), (end, index), payload)| {
+            (start == end && (first == index || payload[1] == 0x7f)).then_some((index, payload))
+        })
+        .collect()
+}
+
+/// Broadcast GM System On ends channel settings at the completing event (#147, #148).
+pub(crate) fn broadcast_gm_system_on<'a, Events>(
+    events: Events,
+) -> impl Iterator<Item = usize> + use<'a, Events>
+where
+    Events: IntoIterator<Item = (u32, TrackEventKind<'a>)>,
+{
+    complete_gm_system_on(events)
+        .filter_map(|(_, (_, index), payload)| (payload[1] == 0x7f).then_some(index))
+}
+
+type TimedEvent = (u32, usize);
+
+fn complete_gm_system_on<'a>(
+    events: impl IntoIterator<Item = (u32, TrackEventKind<'a>)>,
+) -> impl Iterator<Item = (TimedEvent, TimedEvent, Cow<'a, [u8]>)> {
     let positioned = events
         .into_iter()
         .enumerate()
         .map(|(index, (tick, event))| ((tick, index), event));
     complete_sysex(positioned)
         .into_iter()
-        .filter_map(|((start, first), (end, index), payload)| {
-            (start == end
-                && crate::rank::gm_system_on(&payload)
-                && (first == index || payload[1] == 0x7f))
-                .then_some((index, payload))
-        })
-        .collect()
+        .filter(|(_, _, payload)| crate::rank::gm_system_on(payload))
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]

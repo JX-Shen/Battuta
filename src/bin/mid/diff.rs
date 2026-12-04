@@ -490,7 +490,12 @@ fn unranked_state_rows(
             )
         };
         rows.push(vec![
-            "program bank unranked".to_string(),
+            if interval.definite {
+                "program bank differs (partly unranked)"
+            } else {
+                "program bank unranked"
+            }
+            .to_string(),
             crate::wording::span(readings, interval.from, interval.until),
             crate::wording::channel(interval.channel),
             format!(

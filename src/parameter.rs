@@ -2,7 +2,7 @@
 
 use crate::controller::RESET_ALL_CONTROLLERS;
 use midly::{Format, MidiMessage, Smf, TrackEventKind};
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The family and two numbers selected by an RPN or NRPN message.
@@ -60,7 +60,7 @@ pub enum ParameterReading {
     Undeterminable { known: ParameterValue },
 }
 
-/// A span during which the two Takes hold these different parameter values.
+/// A span with a known change in at least one byte of a parameter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[non_exhaustive] // #146
 pub struct ParameterDifference {
@@ -68,8 +68,21 @@ pub struct ParameterDifference {
     pub parameter: Parameter,
     pub from: u32,
     pub until: Option<u32>,
-    pub before: Option<ParameterValue>,
-    pub after: Option<ParameterValue>,
+    #[serde(serialize_with = "serialize_difference_side")]
+    pub before: ParameterReading,
+    #[serde(serialize_with = "serialize_difference_side")]
+    pub after: ParameterReading,
+}
+
+fn serialize_difference_side<S: Serializer>(
+    reading: &ParameterReading,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match reading {
+        ParameterReading::Unstated => serializer.serialize_none(),
+        ParameterReading::Determinate { value } => value.serialize(serializer),
+        ParameterReading::Undeterminable { .. } => reading.serialize(serializer),
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -93,6 +106,12 @@ impl Byte {
 struct Value([Byte; 2]);
 
 impl Value {
+    fn definitely_differs(self, other: Self) -> bool {
+        self.0.into_iter().zip(other.0).any(|(before, after)| {
+            before != after && before != Byte::Undeterminable && after != Byte::Undeterminable
+        })
+    }
+
     fn known(self) -> ParameterValue {
         let [msb, lsb] = self.0.map(Byte::known);
         ParameterValue { msb, lsb }
@@ -175,6 +194,7 @@ pub(crate) fn is_parameter_controller(controller: u8) -> bool {
 enum Active {
     #[default]
     Unspecified,
+    Unranked,
     Disabled,
     Family(ParameterKind),
 }
@@ -182,7 +202,7 @@ enum Active {
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Selection {
     current: Active,
-    numbers: [[Option<u8>; 2]; 2],
+    numbers: [[Byte; 2]; 2],
 }
 
 impl Selection {
@@ -190,21 +210,21 @@ impl Selection {
     pub(crate) fn with_numbers([msb, lsb]: [u8; 2], kind: ParameterKind) -> Self {
         Self {
             current: Active::Family(kind),
-            numbers: [[Some(msb), Some(lsb)]; 2],
+            numbers: [[Byte::Known(msb), Byte::Known(lsb)]; 2],
         }
     }
 
-    fn numbers(self, kind: ParameterKind) -> [Option<u8>; 2] {
+    fn numbers(self, kind: ParameterKind) -> [Byte; 2] {
         self.numbers[kind as usize]
     }
 
     pub(crate) fn select(&mut self, kind: ParameterKind, part: usize, value: u8) {
-        self.numbers[kind as usize][part] = Some(value);
+        self.numbers[kind as usize][part] = Byte::Known(value);
         self.current = self.family(kind);
     }
 
     fn family(self, kind: ParameterKind) -> Active {
-        if self.numbers(kind) == [Some(127); 2] {
+        if self.numbers(kind) == [Byte::Known(127); 2] {
             Active::Disabled
         } else {
             Active::Family(kind)
@@ -213,30 +233,39 @@ impl Selection {
 
     pub(crate) fn reset(&mut self) {
         // RP-015 nulls both selectors and leaves parameter values in force.
-        self.numbers = [[Some(127); 2]; 2];
+        self.numbers = [[Byte::Known(127); 2]; 2];
         self.current = Active::Disabled;
     }
 
     pub(crate) fn target(self) -> ParameterTarget {
         match self.current {
             Active::Disabled => ParameterTarget::Disabled,
-            Active::Family(kind) => match self.numbers(kind) {
+            Active::Family(kind) => match self.numbers(kind).map(Byte::known) {
                 [Some(msb), Some(lsb)] => ParameterTarget::Selected {
                     parameter: Parameter { kind, msb, lsb },
                 },
                 _ => ParameterTarget::Undeterminable,
             },
-            Active::Unspecified => ParameterTarget::Undeterminable,
+            Active::Unspecified | Active::Unranked => ParameterTarget::Undeterminable,
+        }
+    }
+
+    fn target_is_unranked(self) -> bool {
+        match self.current {
+            Active::Unranked => true,
+            Active::Family(kind) => self.numbers(kind).contains(&Byte::Undeterminable),
+            Active::Unspecified | Active::Disabled => false,
         }
     }
 
     fn could_select(self, parameter: Parameter) -> bool {
-        (self.current == Active::Unspecified || self.current == Active::Family(parameter.kind))
+        (matches!(self.current, Active::Unspecified | Active::Unranked)
+            || self.current == Active::Family(parameter.kind))
             && self
                 .numbers(parameter.kind)
                 .into_iter()
                 .zip([parameter.msb, parameter.lsb])
-                .all(|(known, number)| known.is_none_or(|known| known == number))
+                .all(|(byte, number)| byte.known().is_none_or(|known| known == number))
     }
 }
 
@@ -304,27 +333,45 @@ struct Channel {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Effect {
+    Disabled,
+    Entry(Parameter),
+    Adjusted(Parameter, ParameterValue),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Outcome {
     target: ParameterTarget,
     covered: bool,
-    restates: bool,
+    unranked: bool,
+    effect: Option<Effect>,
 }
 
 impl Outcome {
-    fn unresolved(target: ParameterTarget) -> Self {
+    fn unresolved(target: ParameterTarget, unranked: bool) -> Self {
         Self {
             target,
             covered: false,
-            restates: false,
+            unranked,
+            effect: None,
         }
     }
 }
 
-fn agree<T: Copy + Eq>(before: Option<T>, after: Option<T>) -> Option<T> {
-    before.filter(|&before| Some(before) == after)
-}
-
 impl Channel {
+    /// Absolute entries with a common target and agreeing writes to each byte (#148).
+    fn independent_entries(&self, events: &[Event]) -> bool {
+        let ParameterTarget::Selected { parameter } = self.selection.target() else {
+            return false;
+        };
+        let mut bytes = [None; 2];
+        events.iter().all(|event| match event.operation {
+            Operation::Entry { part: 1, .. } if parameter.msb_only() => true,
+            Operation::Entry { part, value } => *bytes[part].get_or_insert(value) == value,
+            _ => false,
+        })
+    }
+
     fn receive(&mut self, operation: Operation) -> Option<Outcome> {
         match operation {
             Operation::Select { kind, part, value } => {
@@ -343,23 +390,30 @@ impl Channel {
             _ => {}
         }
         let target = self.selection.target();
-        let mut restates = false;
-        let covered = match target {
+        let (covered, effect) = match target {
             ParameterTarget::Selected { parameter } => {
                 let current = self.values.entry(parameter).or_default();
                 match operation {
                     Operation::Entry { part, value } => {
                         if part == 0 || !parameter.msb_only() {
-                            restates = current.0[part] == Byte::Known(value);
                             current.0[part] = Byte::Known(value);
                         }
-                        true
+                        (true, Some(Effect::Entry(parameter)))
                     }
-                    Operation::Adjust { step } => adjust(parameter, current, step),
+                    Operation::Adjust { step } => {
+                        let covered = adjust(parameter, current, step);
+                        let effect = match current.reading() {
+                            ParameterReading::Determinate { value } if covered => {
+                                Some(Effect::Adjusted(parameter, value))
+                            }
+                            _ => None,
+                        };
+                        (covered, effect)
+                    }
                     _ => unreachable!("only data reaches the selected parameter"),
                 }
             }
-            ParameterTarget::Disabled => true,
+            ParameterTarget::Disabled => (true, Some(Effect::Disabled)),
             ParameterTarget::Undeterminable => {
                 for (&parameter, value) in &mut self.values {
                     if self.selection.could_select(parameter) {
@@ -372,13 +426,14 @@ impl Channel {
                         }
                     }
                 }
-                false
+                (false, None)
             }
         };
         Some(Outcome {
             target,
             covered,
-            restates,
+            unranked: self.selection.target_is_unranked(),
+            effect,
         })
     }
 
@@ -402,7 +457,11 @@ impl Channel {
                 });
                 if let Some(first) = last_writes.next() {
                     self.selection.numbers[family as usize][index] =
-                        last_writes.all(|value| value == first).then_some(first);
+                        if last_writes.all(|value| value == first) {
+                            Byte::Known(first)
+                        } else {
+                            Byte::Undeterminable
+                        };
                 }
             }
         }
@@ -417,7 +476,7 @@ impl Channel {
         self.selection.current = if active.all(|family| family == first) {
             first
         } else {
-            Active::Unspecified
+            Active::Unranked
         };
         if events
             .iter()
@@ -429,7 +488,7 @@ impl Channel {
 
     fn meet(&mut self, other: &Self, conflicts: &mut BTreeSet<Parameter>) {
         if self.selection.current != other.selection.current {
-            self.selection.current = Active::Unspecified;
+            self.selection.current = Active::Unranked;
         }
         for (ours, theirs) in self
             .selection
@@ -438,7 +497,9 @@ impl Channel {
             .zip(other.selection.numbers)
         {
             for (our, their) in ours.iter_mut().zip(theirs) {
-                *our = agree(*our, their);
+                if *our != their {
+                    *our = Byte::Undeterminable;
+                }
             }
         }
         let keys: BTreeSet<_> = self
@@ -473,7 +534,6 @@ struct Event {
 struct Orders {
     end: Option<Channel>,
     outcomes: BTreeMap<Source, Outcome>,
-    unranked: BTreeSet<Source>,
     conflicts: BTreeSet<Parameter>,
 }
 
@@ -523,11 +583,13 @@ impl Orders {
                 if prior.target != outcome.target {
                     prior.target = ParameterTarget::Undeterminable;
                     prior.covered = false;
-                    prior.restates = false;
-                    self.unranked.insert(event.source);
+                    prior.unranked = true;
                 }
                 prior.covered &= outcome.covered;
-                prior.restates &= outcome.restates;
+                prior.unranked |= outcome.unranked;
+                if prior.effect != outcome.effect {
+                    prior.effect = None;
+                }
             }
             let previous = std::mem::replace(&mut tracks[track], tail);
             self.visit(&next, tracks, remaining)?;
@@ -557,10 +619,8 @@ impl Analysis {
                     Some((*tick, event.kind))
                 })
                 .take_while(|&(tick, _)| through.is_none_or(|end| tick <= end));
-            let mut broadcasts = crate::uncompared::gm_system_on_completions(events.clone())
-                .into_iter()
-                .filter_map(|(index, payload)| (payload[1] == 0x7f).then_some(index))
-                .peekable();
+            let mut broadcasts =
+                crate::uncompared::broadcast_gm_system_on(events.clone()).peekable();
             for (index, (tick, event)) in events.enumerate() {
                 let source = (track, index);
                 if broadcasts.next_if_eq(&index).is_some()
@@ -587,7 +647,7 @@ impl Analysis {
                     if operation.is_data() {
                         analysis.record_outcome(
                             source,
-                            Outcome::unresolved(ParameterTarget::Undeterminable),
+                            Outcome::unresolved(ParameterTarget::Undeterminable, false),
                         );
                     }
                 } else {
@@ -627,42 +687,38 @@ impl Analysis {
             .is_some_and(|(a, b)| a.source.0 == b.source.0);
         if !one_track && events.iter().all(|event| !event.operation.is_data()) {
             state.read_selectors(events);
-        } else if !one_track
-            && !events
+        } else if one_track
+            || events
                 .iter()
                 .all(|event| event.operation == events[0].operation)
+            || state.independent_entries(events)
         {
-            if let Some(orders) = Orders::read(state, events) {
-                *state = orders.end.expect("there is a written order on each track");
-                self.unranked.extend(orders.unranked);
-                for (source, outcome) in orders.outcomes {
-                    if let ParameterTarget::Selected { parameter } = outcome.target {
-                        if orders.conflicts.contains(&parameter) {
-                            self.unranked.insert(source);
-                        }
-                    }
+            for &Event { source, operation } in events {
+                if let Some(outcome) = state.receive(operation) {
                     self.record_outcome(source, outcome);
                 }
-            } else {
-                self.unresolved_tick(state, events);
-                return;
+            }
+        } else if let Some(orders) = Orders::read(state, events) {
+            *state = orders.end.expect("there is a written order on each track");
+            for (source, mut outcome) in orders.outcomes {
+                if let ParameterTarget::Selected { parameter } = outcome.target {
+                    outcome.unranked |= orders.conflicts.contains(&parameter);
+                }
+                self.record_outcome(source, outcome);
             }
         } else {
-            let mut all_restate = true;
-            for &Event { source, operation } in events {
-                if let Some(mut outcome) = state.receive(operation) {
-                    if !one_track {
-                        // Any track could have been first among these identical writes.
-                        all_restate &= outcome.restates;
-                        outcome.restates = all_restate;
-                    }
-                    self.record_outcome(source, outcome);
-                }
-            }
+            self.unresolved_tick(state, events);
+            return;
         }
         for event in events {
             if let Operation::Select { kind, .. } = event.operation {
-                if state.selection.numbers(kind).iter().all(Option::is_some) {
+                if state
+                    .selection
+                    .numbers(kind)
+                    .map(Byte::known)
+                    .iter()
+                    .all(Option::is_some)
+                {
                     self.covered.insert(event.source);
                 }
             }
@@ -671,14 +727,19 @@ impl Analysis {
 
     fn record_outcome(&mut self, source: Source, outcome: Outcome) {
         self.outcomes.insert(source, outcome);
-        if outcome.covered && !self.unranked.contains(&source) {
+        if outcome.unranked {
+            self.unranked.insert(source);
+        } else if outcome.covered {
             self.covered.insert(source);
         }
     }
 
     fn unresolved_tick(&mut self, state: &mut Channel, events: &[Event]) {
         if events.iter().any(|event| !event.operation.is_data()) {
-            state.selection = Selection::default();
+            state.selection = Selection {
+                current: Active::Unranked,
+                numbers: [[Byte::Undeterminable; 2]; 2],
+            };
         }
         let system_on = events
             .iter()
@@ -693,8 +754,10 @@ impl Analysis {
             state.end_written_values();
         }
         for event in events.iter().filter(|event| event.operation.is_data()) {
-            self.unranked.insert(event.source);
-            self.record_outcome(event.source, Outcome::unresolved(state.selection.target()));
+            self.record_outcome(
+                event.source,
+                Outcome::unresolved(state.selection.target(), true),
+            );
         }
     }
 
@@ -704,15 +767,11 @@ impl Analysis {
             .map(|outcome| outcome.target)
     }
 
-    pub(crate) fn restated_parameter(&self, track: usize, event: usize) -> Option<Parameter> {
-        match self.outcomes.get(&(track, event))? {
-            Outcome {
-                target: ParameterTarget::Selected { parameter },
-                restates: true,
-                ..
-            } => Some(*parameter),
-            _ => None,
-        }
+    pub(crate) fn effect(&self, track: usize, event: usize) -> Option<Effect> {
+        self.outcomes
+            .get(&(track, event))
+            .filter(|_| self.covered(track, event))?
+            .effect
     }
 
     pub(crate) fn covered(&self, track: usize, event: usize) -> bool {
@@ -754,17 +813,11 @@ pub(crate) fn differences(before: &Analysis, after: &Analysis) -> Vec<ParameterD
         let mut ticks = ticks.into_iter().peekable();
         while let Some(from) = ticks.next() {
             let until = ticks.peek().copied();
-            let value = |timeline: &[(u32, Value)]| match at(timeline, from).reading() {
-                ParameterReading::Determinate { value } => Some(Some(value)),
-                ParameterReading::Unstated => Some(None),
-                ParameterReading::Undeterminable { .. } => None,
-            };
-            let (Some(before), Some(after)) = (value(mine), value(theirs)) else {
-                continue;
-            };
-            if before == after {
+            let (before, after) = (at(mine, from), at(theirs, from));
+            if !before.definitely_differs(after) {
                 continue;
             }
+            let [before, after] = [before, after].map(Value::reading);
             if let Some(last) = differences.last_mut().filter(|last| {
                 last.parameter == parameter
                     && last.channel == channel

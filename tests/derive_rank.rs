@@ -37,6 +37,73 @@ fn read_edits(path: &Path) -> Value {
     serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
 }
 
+#[test]
+fn contextual_readers_with_the_same_effect_derive_an_empty_rank_equivalent_set() {
+    use common::{build_state_tracks, control_change, program_change, release, strike};
+
+    let tuning = vec![
+        control_change(0, 101, 0),
+        control_change(0, 100, 2),
+        control_change(0, 6, 64),
+    ];
+    let cases = [
+        (
+            vec![
+                control_change(0, 0, 0),
+                control_change(0, 32, 0),
+                program_change(0, 5),
+            ],
+            program_change(10, 5),
+            strike(10, 60),
+            vec![release(20, 60)],
+        ),
+        (
+            vec![control_change(0, 0, 0), control_change(0, 32, 0)],
+            control_change(10, 0, 0),
+            program_change(10, 5),
+            vec![strike(20, 60), release(30, 60)],
+        ),
+        (
+            tuning.clone(),
+            control_change(10, 100, 2),
+            control_change(10, 6, 76),
+            vec![strike(20, 60), release(30, 60)],
+        ),
+        (
+            tuning,
+            control_change(10, 100, 2),
+            control_change(10, 96, 0),
+            vec![strike(20, 60), release(30, 60)],
+        ),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    for (head, first, second, tail) in cases {
+        let take = |name, pair: [_; 2]| {
+            let events = head
+                .iter()
+                .copied()
+                .chain(pair)
+                .chain(tail.iter().copied())
+                .collect();
+            build_state_tracks(&dir.path().join(name), &[events])
+        };
+        let before = take("before.mid", [first, second]);
+        let after = take("after.mid", [second, first]);
+        for (a, b) in [(&before, &after), (&after, &before)] {
+            let edits = dir.path().join("edits.json");
+            let result = derive(a, b, &edits).success();
+            let report: Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
+            assert_eq!(read_edits(&edits), json!({"edits": []}));
+            assert_eq!(
+                report["replay"],
+                json!({
+                    "kind": "rank_equivalent", "first_difference": {"track": 0, "tick": 10}
+                })
+            );
+        }
+    }
+}
+
 fn derive_and_replay_exactly(before: &Path, target: &Path, dir: &Path) -> Value {
     let edits = dir.join("edits.json");
     let replay = dir.join("replay.mid");

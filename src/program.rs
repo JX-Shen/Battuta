@@ -16,7 +16,7 @@
 
 use crate::bars::BarRange;
 use crate::error::Result;
-use crate::reading::{Candidate, Reading, Timeline, UnrankedSpan};
+use crate::reading::{Candidate, Reading, UnrankedSpan};
 use crate::take::Take;
 use serde::Serialize;
 use std::sync::Arc;
@@ -58,6 +58,11 @@ pub enum BankByte {
 }
 
 impl Bank {
+    pub(crate) const UNSTATED: Self = Self {
+        msb: BankByte::Unstated,
+        lsb: BankByte::Unstated,
+    };
+
     pub(crate) fn is_unstated(&self) -> bool {
         matches!(
             (&self.msb, &self.lsb),
@@ -73,6 +78,10 @@ impl Bank {
         };
         Some((value.msb.is_some() || value.lsb.is_some()).then_some(value))
     }
+
+    pub(crate) fn definitely_differs(&self, other: &Self) -> bool {
+        !self.msb.overlaps(&other.msb) || !self.lsb.overlaps(&other.lsb)
+    }
 }
 
 impl BankByte {
@@ -82,6 +91,26 @@ impl BankByte {
             Self::Determinate { value, .. } => Some(Some(*value)),
             Self::Indeterminate { .. } => None,
         }
+    }
+
+    fn possibilities(&self) -> (&[Candidate<u8>], bool) {
+        match self {
+            Self::Unstated => (&[], true),
+            Self::Determinate { sources, .. } => (sources, false),
+            Self::Indeterminate {
+                candidates,
+                may_be_unstated,
+            } => (candidates, *may_be_unstated),
+        }
+    }
+
+    fn overlaps(&self, other: &Self) -> bool {
+        let (mine, mine_unstated) = self.possibilities();
+        let (theirs, theirs_unstated) = other.possibilities();
+        (mine_unstated && theirs_unstated)
+            || mine
+                .iter()
+                .any(|first| theirs.iter().any(|second| first.value == second.value))
     }
 }
 
@@ -140,20 +169,6 @@ pub struct Programs {
     pub stated: Vec<StatedProgram>,
 }
 
-pub(crate) fn timeline(stated: &[StatedProgram], channel: u8) -> Timeline<u8> {
-    Timeline::read(
-        stated
-            .iter()
-            .filter(|statement| statement.channel == channel)
-            .map(|statement| Candidate {
-                track: statement.track,
-                track_names: statement.track_names.clone(),
-                tick: statement.tick,
-                value: statement.program,
-            }),
-    )
-}
-
 impl Take {
     /// Every place the Take states a Program, earliest Tick first, ties broken
     /// by track order.
@@ -200,7 +215,7 @@ impl Take {
         let programs = channels
             .into_iter()
             .map(|channel| {
-                let reading = timeline(all, channel);
+                let reading = history.timeline(channel);
                 Program {
                     channel,
                     program: reading.at(start),

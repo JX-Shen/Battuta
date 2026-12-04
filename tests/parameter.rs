@@ -227,7 +227,7 @@ fn beethoven_restatement_compares_the_parameter_that_receives_it() {
 }
 
 #[test]
-fn same_tick_restatement_of_the_selected_coarse_value_adds_no_difference() {
+fn a_same_tick_selector_can_swap_with_data_that_writes_to_the_same_parameter() {
     use common::{build_state_tracks, control_change, release, strike};
 
     let dir = tempfile::tempdir().unwrap();
@@ -242,16 +242,20 @@ fn same_tick_restatement_of_the_selected_coarse_value_adds_no_difference() {
         build_state_tracks(&dir.path().join(name), &[events])
     };
     let select = control_change(10, 100, 2);
-    let data = control_change(10, 6, 64);
-    let before = take("before.mid", [select, data]);
-    let after = take("after.mid", [data, select]);
-    let comparison = diff(&before, &after);
-    assert_eq!(comparison["parameters"], json!([]));
-    assert_eq!(comparison["rank_disagreements"], json!([]));
-    assert_eq!(
-        common::human_output(&["diff", before.to_str().unwrap(), after.to_str().unwrap()]).trim(),
-        "no differences"
-    );
+    for (controller, value) in [(6, 64), (6, 76), (96, 0)] {
+        let data = control_change(10, controller, value);
+        let before = take("before.mid", [select, data]);
+        let after = take("after.mid", [data, select]);
+        for (a, b) in [(&before, &after), (&after, &before)] {
+            let comparison = diff(a, b);
+            assert_eq!(comparison["parameters"], json!([]));
+            assert_eq!(comparison["rank_disagreements"], json!([]));
+            assert_eq!(
+                common::human_output(&["diff", a.to_str().unwrap(), b.to_str().unwrap()]).trim(),
+                "no differences"
+            );
+        }
+    }
 }
 
 #[test]
@@ -441,6 +445,37 @@ fn parallel_data_keeps_a_shared_selection_and_compares_independent_value_bytes()
 }
 
 #[test]
+fn many_tracks_can_write_the_same_data_byte_alongside_its_other_byte() {
+    use common::{build_state_tracks, control_change};
+
+    let dir = tempfile::tempdir().unwrap();
+    let take = |name, semitones| {
+        let mut tracks = vec![vec![
+            control_change(0, 101, 0),
+            control_change(0, 100, 0),
+            control_change(0, 6, 1),
+            control_change(0, 38, 0),
+        ]];
+        tracks.extend(vec![vec![control_change(10, 6, semitones)]; 6]);
+        tracks.push(vec![control_change(10, 38, 30)]);
+        build_state_tracks(&dir.path().join(name), &tracks)
+    };
+    let before = take("two-semitones.mid", 2);
+    let after = take("twelve-semitones.mid", 12);
+
+    let comparison = diff(&before, &after);
+    assert_eq!(
+        comparison["parameters"],
+        json!([{
+            "channel": 0, "parameter": {"kind": "rpn", "msb": 0, "lsb": 0},
+            "from": 10, "until": null,
+            "before": {"msb": 2, "lsb": 30}, "after": {"msb": 12, "lsb": 30},
+        }])
+    );
+    assert_eq!(comparison["not_compared"], json!([]));
+}
+
+#[test]
 fn parallel_conflicting_writes_keep_the_target_and_disclose_the_unranked_value() {
     use common::{build_state_tracks, control_change};
     let dir = tempfile::tempdir().unwrap();
@@ -482,6 +517,123 @@ fn parallel_conflicting_writes_keep_the_target_and_disclose_the_unranked_value()
             ]
         }])
     );
+}
+
+#[test]
+fn a_known_parameter_byte_can_differ_while_the_other_is_unranked() {
+    use common::{build_state_tracks, control_change};
+
+    let dir = tempfile::tempdir().unwrap();
+    let take = |name, semitones| {
+        build_state_tracks(
+            &dir.path().join(name),
+            &[
+                vec![
+                    control_change(0, 101, 0),
+                    control_change(0, 100, 0),
+                    control_change(10, 6, semitones),
+                ],
+                vec![control_change(10, 38, 20)],
+                vec![control_change(10, 38, 30)],
+            ],
+        )
+    };
+    let before = take("two-semitones.mid", 2);
+    let after = take("twelve-semitones.mid", 12);
+    let report = diff(&before, &after);
+    assert_eq!(
+        report["parameters"],
+        json!([{
+            "channel": 0, "parameter": {"kind": "rpn", "msb": 0, "lsb": 0},
+            "from": 10, "until": null,
+            "before": {"kind": "undeterminable", "known": {"msb": 2, "lsb": null}},
+            "after": {"kind": "undeterminable", "known": {"msb": 12, "lsb": null}},
+        }])
+    );
+    assert_eq!(
+        report["not_compared"][0]["locations"][0]["unranked_parameter_data"],
+        true
+    );
+    assert_eq!(diff(&after, &after)["parameters"], json!([]));
+
+    let human = common::human_output(&["diff", before.to_str().unwrap(), after.to_str().unwrap()]);
+    assert!(
+        human.contains("undeterminable (known MSB 2) -> undeterminable (known MSB 12)"),
+        "{human}"
+    );
+    assert!(!human.contains("cents unstated"), "{human}");
+}
+
+#[test]
+fn data_after_conflicting_selectors_is_unranked_until_the_selection_recovers() {
+    use common::{build_state_tracks, control_change};
+
+    let dir = tempfile::tempdir().unwrap();
+    let take = build_state_tracks(
+        &dir.path().join("selection-conflict.mid"),
+        &[
+            vec![
+                control_change(1, 6, 64),
+                control_change(3, 101, 0),
+                control_change(3, 100, 2),
+                control_change(3, 6, 64),
+                control_change(9, 100, 1),
+                control_change(16, 6, 76),
+                control_change(19, 100, 2),
+                control_change(20, 6, 77),
+            ],
+            vec![control_change(9, 100, 2)],
+        ],
+    );
+
+    let comparison = diff(&take, &take);
+    assert_eq!(comparison["not_compared"][0]["kind"], "message_context");
+    assert_eq!(
+        comparison["not_compared"][0]["locations"],
+        json!([{
+            "track": 0, "tick": 16, "before_track_names": [], "after_track_names": [],
+            "unranked_parameter_data": true,
+        }])
+    );
+}
+
+#[test]
+fn restated_parameter_data_does_not_move_other_context_messages() {
+    use common::{build_state_tracks, control_change, release, strike};
+
+    let dir = tempfile::tempdir().unwrap();
+    for controller in [84, 88, 123] {
+        let take = |name, restate, reverse| {
+            let mut events = vec![
+                control_change(0, 101, 0),
+                control_change(0, 100, 2),
+                control_change(0, 6, 64),
+            ];
+            if restate {
+                events.push(control_change(10, 6, 64));
+            }
+            let mut at_tick = [control_change(10, controller, 0), strike(10, 60)];
+            if reverse {
+                at_tick.reverse();
+            }
+            events.extend(at_tick);
+            events.push(release(20, 60));
+            build_state_tracks(&dir.path().join(name), &[events])
+        };
+        let before = take("before.mid", false, false);
+        let restated = take("restated.mid", true, false);
+        let reversed = take("reversed.mid", true, true);
+
+        assert_eq!(diff(&before, &restated)["not_compared"], json!([]));
+        assert_eq!(
+            diff(&before, &reversed)["not_compared"],
+            json!([{
+                "kind": "message_context", "before": 1, "after": 1, "locations": [{
+                    "track": 0, "tick": 10, "before_track_names": [], "after_track_names": [],
+                }]
+            }])
+        );
+    }
 }
 
 #[test]
@@ -579,6 +731,31 @@ fn an_opaque_relative_step_that_changes_recipient_still_discloses_that_context()
 }
 
 #[test]
+fn reversing_an_opaque_relative_step_against_an_absolute_entry_is_disclosed() {
+    use common::{build_state_tracks, control_change};
+
+    let dir = tempfile::tempdir().unwrap();
+    let take = |name, at_tick: [_; 2]| {
+        let mut events = vec![control_change(0, 99, 1), control_change(0, 98, 2)];
+        events.extend(at_tick);
+        build_state_tracks(&dir.path().join(name), &[events])
+    };
+    let entry = control_change(10, 6, 16);
+    let step = control_change(10, 96, 0);
+    let before = take("entry-first.mid", [entry, step]);
+    let after = take("step-first.mid", [step, entry]);
+
+    assert_eq!(
+        diff(&before, &after)["not_compared"],
+        json!([{
+            "kind": "message_context", "before": 1, "after": 1, "locations": [{
+                "track": 0, "tick": 10, "before_track_names": [], "after_track_names": [],
+            }]
+        }])
+    );
+}
+
+#[test]
 fn format_two_uses_no_shared_selection() {
     use common::{build_state_tracks, control_change};
     let dir = tempfile::tempdir().unwrap();
@@ -620,7 +797,7 @@ fn broadcast_system_on_ends_the_previous_selection_and_parameter_value() {
     let dir = tempfile::tempdir().unwrap();
     let complete = [(240, TrackEventKind::SysEx(&[0x7e, 0x7f, 0x09, 0x01, 0xf7]))];
     let split = [
-        (240, TrackEventKind::SysEx(&[0x7e, 0x7f, 0x09])),
+        (120, TrackEventKind::SysEx(&[0x7e, 0x7f, 0x09])),
         (240, TrackEventKind::Escape(&[0x01, 0xf7])),
     ];
     for packets in [&complete[..], &split] {

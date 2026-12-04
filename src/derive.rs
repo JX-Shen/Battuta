@@ -9,7 +9,9 @@ use crate::controller::{FIRST_CHANNEL_MODE, RESET_ALL_CONTROLLERS};
 use crate::edit::{apply_checked, same_file, Edit, EditSet, Origins};
 use crate::error::{Error, Result};
 use crate::note::{match_notes, strike_address, Note, StackedNoteMatch};
-use crate::rank::{departures, Departure, RankedPairKind};
+use crate::rank::{
+    departures, ContextReadings, ContextualReader, Departure, RankedEvent, RankedPairKind,
+};
 use crate::take::{write_atomically, Take};
 use crate::track::{invalid_track_ends, stated_by, valued, ChannelState, Rewrite, Statement};
 use crate::uncompared::{
@@ -17,6 +19,7 @@ use crate::uncompared::{
 };
 use midly::{MetaMessage, MidiMessage, Smf, TrackEvent, TrackEventKind};
 use serde::Serialize;
+use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::Path;
 
@@ -1436,9 +1439,10 @@ fn rank_changes(
 ) -> (BTreeMap<ChannelAddress, ChannelCorrection>, Vec<NewOrder>) {
     let mut corrections = BTreeMap::new();
     let mut refusals = Vec::new();
+    let readings = LazyCell::new(|| [before, after].map(ContextReadings::read));
     for (track, (source, target)) in before.tracks.iter().zip(&after.tracks).enumerate() {
-        for (tick, (old_events, new_events)) in event_sites(source, target, |_, _, _, _| true) {
-            let (old_events, new_events) = (old_events.as_slice(), new_events.as_slice());
+        for (tick, [mine, theirs]) in event_sites(source, target, |_, _, _, _| true) {
+            let (old_events, new_events) = (mine.events.as_slice(), theirs.events.as_slice());
             if old_events == new_events {
                 continue;
             }
@@ -1456,17 +1460,42 @@ fn rank_changes(
                     .difference(&reset_after)
                     .map(|&statement| ((track, tick, statement), ChannelCorrection::Restate)),
             );
-            let (_, old) = departures(old_events);
+            let (source_positions, old) = departures(old_events);
             let (target_positions, new) = departures(new_events);
+            let same_payloads = LazyCell::new(|| {
+                old_events.len() == new_events.len()
+                    && event_counts(old_events, new_events)
+                        .values()
+                        .all(|(old, new)| old == new)
+            });
+            let equivalent = |departure: &Departure| {
+                departure.0.has_contextual_reader()
+                    && *same_payloads
+                    && departure_positions(departure, [&source_positions, &target_positions])
+                        .is_some_and(|positions| {
+                            equivalent_departure(
+                                departure.0,
+                                (track, tick),
+                                [&mine, &theirs],
+                                positions,
+                                || [&readings[0], &readings[1]],
+                            )
+                        })
+            };
             let pairs: Vec<_> = new
                 .difference(&old)
-                .filter(|(pair, _, _)| pair.has_placement_convention())
+                .filter(|departure| {
+                    departure.0.has_placement_convention() && !equivalent(departure)
+                })
                 .copied()
                 .collect();
             if !pairs.is_empty() {
                 refusals.push(NewOrder { track, tick, pairs });
             }
-            for &(pair, governing, governed) in old.difference(&new) {
+            for &(pair, governing, governed) in old
+                .difference(&new)
+                .filter(|departure| !equivalent(departure))
+            {
                 let move_damper = pair == RankedPairKind::DamperAfterRelease;
                 let can_correct = pair.is_preparation()
                     || pair == RankedPairKind::ProgramBeforeStrike
@@ -1731,7 +1760,7 @@ fn releases_to_front<'a>(
             .collect();
         if candidate == wanted
             || (note_messages_at(&candidate) == wanted_notes
-                && differences_at(&candidate, wanted, |_| {}).is_empty()
+                && differences_at(&candidate, wanted, |_| {}, |_, _| false).is_empty()
                 && has_same_rank(&candidate))
         {
             return Some(placed);
@@ -1851,7 +1880,42 @@ fn note_order_differences(
     Ok(())
 }
 
-type EventSites<'a> = BTreeMap<u32, (Vec<TrackEventKind<'a>>, Vec<TrackEventKind<'a>>)>;
+type EventSites<'a> = BTreeMap<u32, [EventsAt<'a>; 2]>;
+
+#[derive(Default)]
+struct EventsAt<'a> {
+    events: Vec<TrackEventKind<'a>>,
+    sources: Vec<usize>,
+}
+
+fn departure_positions(
+    &(_, first, second): &Departure,
+    [before, after]: [&HashMap<RankedEvent, usize>; 2],
+) -> Option<[[usize; 2]; 2]> {
+    Some([
+        [*before.get(&first)?, *before.get(&second)?],
+        [*after.get(&first)?, *after.get(&second)?],
+    ])
+}
+
+fn equivalent_departure<'a>(
+    pair: RankedPairKind,
+    site: (usize, u32),
+    events: [&EventsAt<'_>; 2],
+    positions: [[usize; 2]; 2],
+    readings: impl FnOnce() -> [&'a ContextReadings; 2],
+) -> bool {
+    let readers = [0, 1].map(|side| {
+        let [first, second] = positions[side];
+        ContextualReader::at(
+            pair,
+            site,
+            [events[side].events[first], events[side].events[second]],
+            events[side].sources[second],
+        )
+    });
+    crate::rank::equivalent_contextual_read(readers, readings)
+}
 
 fn event_sites<'a>(
     before: &[TrackEvent<'a>],
@@ -1859,14 +1923,13 @@ fn event_sites<'a>(
     include: impl Fn(bool, usize, u32, TrackEventKind<'_>) -> bool,
 ) -> EventSites<'a> {
     let mut sites = EventSites::new();
-    for (index, (tick, event)) in events_at_ticks(before).enumerate() {
-        if include(true, index, tick, event) {
-            sites.entry(tick).or_default().0.push(event);
-        }
-    }
-    for (index, (tick, event)) in events_at_ticks(after).enumerate() {
-        if include(false, index, tick, event) {
-            sites.entry(tick).or_default().1.push(event);
+    for (side, track) in [before, after].into_iter().enumerate() {
+        for (index, (tick, event)) in events_at_ticks(track).enumerate() {
+            if include(side == 0, index, tick, event) {
+                let site = &mut sites.entry(tick).or_default()[side];
+                site.events.push(event);
+                site.sources.push(index);
+            }
         }
     }
     sites
@@ -1881,16 +1944,26 @@ fn event_differences(
     mut controller_out_of_order: impl FnMut(usize, u32, Statement),
 ) -> Vec<UnreachableDifference> {
     let mut differences = Vec::new();
-    for (track, (before, after)) in before.tracks.iter().zip(&after.tracks).enumerate() {
-        for (tick, (before, after)) in event_sites(before, after, |source, index, tick, event| {
+    let readings = LazyCell::new(|| [before, after].map(ContextReadings::read));
+    for (track, (source, target)) in before.tracks.iter().zip(&after.tracks).enumerate() {
+        for (tick, [mine, theirs]) in event_sites(source, target, |source, index, tick, event| {
             include(source, track, index, tick, event)
         }) {
-            if before == after {
+            if mine.events == theirs.events {
                 continue;
             }
-            for kind in differences_at(&before, &after, |statement| {
-                controller_out_of_order(track, tick, statement);
-            }) {
+            for kind in differences_at(
+                &mine.events,
+                &theirs.events,
+                |statement| {
+                    controller_out_of_order(track, tick, statement);
+                },
+                |pair, positions| {
+                    equivalent_departure(pair.0, (track, tick), [&mine, &theirs], positions, || {
+                        [&readings[0], &readings[1]]
+                    })
+                },
+            ) {
                 differences.push(UnreachableDifference::at(kind, track, tick));
             }
         }
@@ -1955,15 +2028,10 @@ fn differences_at<'a>(
     before: &[TrackEventKind<'a>],
     after: &[TrackEventKind<'a>],
     mut controller_out_of_order: impl FnMut(Statement),
+    equivalent: impl Fn(&Departure, [[usize; 2]; 2]) -> bool,
 ) -> Vec<UnreachableKind> {
     // Cancel equal events first, including duplicate statements at a site.
-    let mut counts = HashMap::<_, (usize, usize)>::new();
-    for event in before {
-        counts.entry(*event).or_default().0 += 1;
-    }
-    for event in after {
-        counts.entry(*event).or_default().1 += 1;
-    }
+    let counts = event_counts(before, after);
 
     let mut addressed = BTreeMap::<_, (usize, usize)>::new();
     for (&event, &(before, after)) in &counts {
@@ -1973,6 +2041,7 @@ fn differences_at<'a>(
             totals.1 += after.saturating_sub(before);
         }
     }
+    let same_payloads = addressed.is_empty();
     let mut differences = Vec::new();
     for ((kind, _, _), (removed, added)) in addressed {
         differences.extend(std::iter::repeat_n(kind, removed.max(added)));
@@ -1994,13 +2063,17 @@ fn differences_at<'a>(
         let channel_differences = channel_order_differences(&before, &after);
         let controller_order_reported = channel_differences.contains(&UnreachableKind::Controller);
         differences.extend(channel_differences);
-        let (_, before_orders) = departures(&before);
-        let (_, after_orders) = departures(&after);
+        let (before_positions, before_orders) = departures(&before);
+        let (after_positions, after_orders) = departures(&after);
         let mut changed = before_orders
             .symmetric_difference(&after_orders)
-            .filter(|(pair, ..)| {
+            .filter(|departure| {
                 // The Controller refusal already reports this value difference.
-                *pair != RankedPairKind::ControllerResetOrder || !controller_order_reported
+                (departure.0 != RankedPairKind::ControllerResetOrder || !controller_order_reported)
+                    && !(same_payloads
+                        && departure.0.has_contextual_reader()
+                        && departure_positions(departure, [&before_positions, &after_positions])
+                            .is_some_and(|positions| equivalent(departure, positions)))
             })
             .peekable();
         if changed.peek().is_some() {
@@ -2018,6 +2091,20 @@ fn differences_at<'a>(
         }
     }
     differences
+}
+
+fn event_counts<'a>(
+    before: &[TrackEventKind<'a>],
+    after: &[TrackEventKind<'a>],
+) -> HashMap<TrackEventKind<'a>, (usize, usize)> {
+    let mut counts = HashMap::<_, (usize, usize)>::new();
+    for event in before {
+        counts.entry(*event).or_default().0 += 1;
+    }
+    for event in after {
+        counts.entry(*event).or_default().1 += 1;
+    }
+    counts
 }
 
 /// Reordering repeated statements can change their meaning without changing

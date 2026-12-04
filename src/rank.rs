@@ -16,8 +16,10 @@
 use crate::error::Result;
 use crate::note::{Note, NoteId};
 use crate::parameter::{
-    Analysis as ParameterAnalysis, Operation as ParameterOperation, Selection as ParameterSelection,
+    Analysis as ParameterAnalysis, Effect as ParameterEffect, Operation as ParameterOperation,
+    Selection as ParameterSelection,
 };
+use crate::program::{ProgramHistory, ProgramSelection};
 use crate::take::Take;
 use crate::{Parameter, ParameterKind, ParameterTarget};
 use midly::{num::u7, MidiMessage, TrackEventKind};
@@ -1397,6 +1399,125 @@ pub(crate) fn participant_address(message: MidiMessage) -> MidiMessage {
 
 pub(crate) type Departure = (RankedPairKind, RankedEvent, RankedEvent);
 
+pub(crate) struct ContextReadings {
+    pub(crate) programs: ProgramHistory,
+    pub(crate) parameters: ParameterAnalysis,
+}
+
+impl ContextReadings {
+    pub(crate) fn read(smf: &midly::Smf<'_>) -> Self {
+        Self {
+            programs: ProgramHistory::read(smf, true),
+            parameters: ParameterAnalysis::read(smf, None),
+        }
+    }
+
+    fn meaning(&self, reader: ContextualReader) -> Option<ReaderMeaning> {
+        let ContextualReader {
+            pair,
+            track,
+            tick,
+            channel,
+            index,
+            ..
+        } = reader;
+        match pair {
+            RankedPairKind::BankSelectBeforeProgram => self
+                .programs
+                .at_program(track, index)
+                .map(ReaderMeaning::Program),
+            RankedPairKind::ProgramBeforeStrike => self
+                .programs
+                .read_strike(track, index, channel, tick)
+                .flatten()
+                .map(ReaderMeaning::Program),
+            RankedPairKind::ParameterSelectBeforeData => self
+                .parameters
+                .effect(track, index)
+                .map(ReaderMeaning::Parameter),
+            _ => None,
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum ReaderMeaning {
+    Program(ProgramSelection),
+    Parameter(ParameterEffect),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ContextualReader {
+    pair: RankedPairKind,
+    track: usize,
+    tick: u32,
+    channel: u8,
+    index: usize,
+    messages: [MidiMessage; 2],
+}
+
+impl ContextualReader {
+    pub(crate) fn at(
+        pair: RankedPairKind,
+        (track, tick): (usize, u32),
+        [first, second]: [TrackEventKind<'_>; 2],
+        index: usize,
+    ) -> Option<Self> {
+        if !pair.has_contextual_reader() {
+            return None;
+        }
+        let [TrackEventKind::Midi {
+            channel,
+            message: first,
+        }, TrackEventKind::Midi {
+            channel: other,
+            message: second,
+        }] = [first, second]
+        else {
+            return None;
+        };
+        (channel == other).then_some(Self {
+            pair,
+            track,
+            tick,
+            channel: channel.as_int(),
+            index,
+            messages: [first, second],
+        })
+    }
+}
+
+impl RankedPairKind {
+    pub(crate) fn has_contextual_reader(self) -> bool {
+        matches!(
+            self,
+            Self::BankSelectBeforeProgram
+                | Self::ProgramBeforeStrike
+                | Self::ParameterSelectBeforeData
+        )
+    }
+}
+
+/// The same participants can swap places when the reader has the same proven
+/// effect in both written contexts (#142).
+pub(crate) fn equivalent_contextual_read<'a>(
+    readers: [Option<ContextualReader>; 2],
+    readings: impl FnOnce() -> [&'a ContextReadings; 2],
+) -> bool {
+    let [Some(before), Some(after)] = readers else {
+        return false;
+    };
+    if before.messages != after.messages
+        || before.pair != after.pair
+        || before.channel != after.channel
+    {
+        return false;
+    }
+    let [mine, theirs] = readings();
+    mine.meaning(before)
+        .is_some_and(|reading| theirs.meaning(after) == Some(reading))
+}
+
 /// Counter-rule relations. Pairs with no placement convention use the written
 /// direction for checking replay, without making that direction a convention.
 pub(crate) fn departures(
@@ -1460,8 +1581,8 @@ pub(crate) fn history_order_changes(
     if before.tracks == after.tracks {
         return BTreeSet::new();
     }
-    let mine = claims(before, &[], true, None);
-    let theirs = claims(after, &[], true, None);
+    let mine = claims(before, &[], true);
+    let theirs = claims(after, &[], true);
     let mut changes = BTreeSet::new();
     for (site, claim) in mine {
         let Some(other) = theirs.get(&site) else {
@@ -1504,7 +1625,7 @@ struct Claim {
 struct Relation {
     first: bool,
     causal: bool,
-    restated_parameter: Option<Parameter>,
+    reader: Option<ContextualReader>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -1513,12 +1634,7 @@ enum Participant {
     Note(usize),
 }
 
-fn claims(
-    smf: &midly::Smf<'_>,
-    notes: &[Note],
-    history_only: bool,
-    parameters: Option<&ParameterAnalysis>,
-) -> Claims {
+fn claims(smf: &midly::Smf<'_>, notes: &[Note], history_only: bool) -> Claims {
     let keys = KeyHistory::read(smf);
     let note_events: BTreeMap<_, _> = notes
         .iter()
@@ -1673,17 +1789,19 @@ fn claims(
                 }
                 let first = at < other_at;
                 claim.follows_convention &= pair.placement_order() == Some(first);
-                let restated_parameter = if pair == RankedPairKind::ParameterSelectBeforeData {
-                    parameters.and_then(|read| read.restated_parameter(track, other_at))
-                } else {
-                    None
-                };
+                let written = &smf.tracks[track];
+                let reader = ContextualReader::at(
+                    pair,
+                    (track, tick),
+                    [written[at].kind, written[other_at].kind],
+                    other_at,
+                );
                 claim.relations.insert(
                     (state, note),
                     Relation {
                         first,
                         causal,
-                        restated_parameter,
+                        reader,
                     },
                 );
             },
@@ -1711,19 +1829,13 @@ pub(crate) fn rank_differences(
     before_notes: &[Note],
     after_notes: &[Note],
     matched_to: &[Option<usize>],
-    programs: [&crate::program::ProgramHistory; 2],
-    parameters: [&ParameterAnalysis; 2],
+    readings: [&ContextReadings; 2],
 ) -> Result<RankDifferences> {
-    let before_claims = claims(&before.smf()?, before_notes, false, Some(parameters[0]));
-    let after_claims = claims(&after.smf()?, after_notes, false, Some(parameters[1]));
+    let before_claims = claims(&before.smf()?, before_notes, false);
+    let after_claims = claims(&after.smf()?, after_notes, false);
     let matched = |participant| match participant {
         Participant::Note(index) => matched_to[index].map(Participant::Note),
         Participant::Statement(_) => Some(participant),
-    };
-    let same_strike_program = |note: usize, after_note: usize| {
-        let before = programs[0].at_strike(&before_notes[note]);
-        let after = programs[1].at_strike(&after_notes[after_note]);
-        before.is_some() && before == after
     };
     let describe = |statement: Statement, show_controller: bool| -> Result<RankedStatement> {
         let before_names = before.names_of(statement.track)?;
@@ -1767,23 +1879,6 @@ pub(crate) fn rank_differences(
         let (Some(mine), Some(theirs)) = (mine, theirs) else {
             continue;
         };
-        if pair == RankedPairKind::BankSelectBeforeProgram {
-            let before = programs[0].at(channel, tick);
-            let after = programs[1].at(channel, tick);
-            if before.is_some()
-                && before == after
-                && matched_to.iter().enumerate().all(|(note, &after)| {
-                    let same_site =
-                        before_notes[note].channel == channel && before_notes[note].start == tick;
-                    !same_site
-                        || after.is_none_or(|after| {
-                            after_notes[after].start != tick || same_strike_program(note, after)
-                        })
-                })
-            {
-                continue;
-            }
-        }
         let mut relations = Vec::new();
         for (&(first, second), &before) in &mine.relations {
             let Some((after_first, after_second)) = matched(first).zip(matched(second)) else {
@@ -1795,20 +1890,7 @@ pub(crate) fn rank_differences(
             if before.first == after.first {
                 continue;
             }
-            if let (
-                RankedPairKind::ProgramBeforeStrike,
-                Participant::Note(note),
-                Participant::Note(after_note),
-            ) = (pair, second, after_second)
-            {
-                if same_strike_program(note, after_note) {
-                    continue;
-                }
-            }
-            // The matched Data Entry only restates the same parameter in both Takes (#148).
-            if before.restated_parameter.is_some()
-                && before.restated_parameter == after.restated_parameter
-            {
+            if equivalent_contextual_read([before.reader, after.reader], || readings) {
                 continue;
             }
             if !before.causal && !after.causal {
