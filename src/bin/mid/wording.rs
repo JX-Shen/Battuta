@@ -1378,7 +1378,7 @@ pub fn stated_program(readings: &Readings, stated: &StatedProgram) -> Vec<String
 }
 
 /// The first Tick's sequence, where the continuing readings alone omit an
-/// ordering or a change of value.
+/// ordering or a change of value, and the form of any written releases.
 pub fn first_tick_events(
     readings: &Readings,
     tracks: &[battuta::TrackChannelEvents],
@@ -1412,18 +1412,16 @@ pub fn first_tick_events(
                             controller: 96 | 97,
                             ..
                         }
-                        | Release { .. }
                 )
             });
             if !found.orders_with_note
                 && !has_other_messages
                 && events.iter().filter(|event| !event.event.is_note()).count() < 2
             {
-                return None;
+                events.retain(|event| matches!(event.event, Release { .. }));
             }
-            let same_channel = events
-                .iter()
-                .all(|event| event.channel == events[0].channel);
+            let first = events.first()?;
+            let same_channel = events.iter().all(|event| event.channel == first.channel);
             let said = events
                 .iter()
                 .filter_map(|event| {
@@ -1458,7 +1456,7 @@ pub fn first_tick_events(
                 track(found.track, &found.track_names, &found.track_name_bytes),
             ];
             if same_channel {
-                row.push(channel(events[0].channel));
+                row.push(channel(first.channel));
             }
             row.push(said);
             Some(row)

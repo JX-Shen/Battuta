@@ -1444,5 +1444,8 @@ fn the_opening_marks_the_rank_of_an_unheld_keys_release_and_strike() {
             pitch == 60,
             "{human}"
         );
+        if pitch == 61 {
+            assert!(human.contains("C#4 release velocity 0"), "{human}");
+        }
     }
 }

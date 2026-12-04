@@ -181,8 +181,8 @@ channel 0  bend  0
 
 channel 0  pressure 0, stated at tick 3000
 
-bar 4 beat 1  track 1  channel 0  C5 release velocity 0 → D5 strike
-bar 4 beat 1  track 3  channel 2  G2 release velocity 0 → G2 strike
+bar 4 beat 1  track 1  channel 0  C5 release velocity 0
+bar 4 beat 1  track 3  channel 2  G2 release velocity 0
 
 bar 4 beat 1  track 1  D5  velocity 70  duration 1440  t1:c0:p74:s4320:n0
 bar 4 beat 1  track 2  F4  velocity 60  duration 480   t2:c1:p65:s4320:n0
