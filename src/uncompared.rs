@@ -633,11 +633,31 @@ fn message_placement_differs(before: &[TrackEvent<'_>], after: &[TrackEvent<'_>]
     if message_placements(before).ne(message_placements(after)) {
         return true;
     }
-    // A message can stay at the same ordinal while the events around it trade places.
     let [before, after] =
         [before, after].map(|events| events.iter().map(|event| event.kind).collect::<Vec<_>>());
-    order_reversed(&before, &after, |first, second| {
+    if order_reversed(&before, &after, |first, second| {
         context_message_address(first).is_some() || context_message_address(second).is_some()
+    }) {
+        return true;
+    }
+
+    // A message can keep its ordinal and change its value while events move across it.
+    // Match its address here, after checking the order of unchanged payloads.
+    #[derive(PartialEq, Eq, Hash)]
+    enum Event<'a> {
+        Context((u8, u8)),
+        Other(TrackEventKind<'a>),
+    }
+    let [before, after] = [before, after].map(|events| {
+        events
+            .into_iter()
+            .map(|event| {
+                context_message_address(&event).map_or(Event::Other(event), Event::Context)
+            })
+            .collect::<Vec<_>>()
+    });
+    order_reversed(&before, &after, |first, second| {
+        matches!(first, Event::Context(_)) || matches!(second, Event::Context(_))
     })
 }
 

@@ -388,7 +388,8 @@ fn diff_reports_a_reset_as_a_controller_difference() {
         "controller  bar 3 beat 1+120 onwards  channel 0  CC11 (expression controller)  \
          100 -> reset at bar 3 beat 1+120 (Reset All Controllers)\n\
          bend        bar 3 beat 1+120 onwards  channel 0  unstated -> 0\n\
-         not compared: channel mode message (before 1, after 2)\n"
+         not compared: channel mode message (before 1, after 2), MIDI messages in context (before 1, after 2)\n  \
+         message placement differs on track 1 at Tick 3000\n"
     );
 
     let payload = json(&["diff", common::EXPRESSIVE, path, "--json"]);
@@ -442,7 +443,8 @@ controller  bar 1 beat 1 onwards  channel 0  CC11 (expression controller)
   before    90
   after     100, reset at bar 2 beat 1 (Reset All Controllers), ends at 100
 bend        bar 2 beat 1 onwards  channel 0  unstated -> 0
-not compared: channel mode message (before 0, after 1)
+not compared: channel mode message (before 0, after 1), MIDI messages in context (before 0, after 1)
+  message placement differs on track 1 at Tick 1920
 "
     );
 }
@@ -492,7 +494,8 @@ controller  bar 1 beat 1+300 onwards  channel 0  CC11 (expression controller)
   before    20
   after     10, reset at bar 1 beat 2+120 (Reset All Controllers), lowest 5 at bar 1 beat 2+420, ends at 5
 bend        bar 1 beat 2+120 onwards  channel 0  unstated -> 0
-not compared: channel mode message (before 0, after 1)
+not compared: channel mode message (before 0, after 1), MIDI messages in context (before 0, after 1)
+  message placement differs on track 1 at Tick 600
 "
     );
 
@@ -521,7 +524,8 @@ controller  bar 1 beat 1+300 onwards  channel 0  CC11 (expression controller)
   before    20
   after     10, down to 5 at bar 1 beat 1+450, reset at bar 1 beat 2+120 (Reset All Controllers), peak 50 at bar 1 beat 2+420, ends at 50
 bend        bar 1 beat 2+120 onwards  channel 0  unstated -> 0
-not compared: channel mode message (before 0, after 1)
+not compared: channel mode message (before 0, after 1), MIDI messages in context (before 0, after 1)
+  message placement differs on track 1 at Tick 600
 "
     );
 }

@@ -525,22 +525,27 @@ fn portamento_control_takes(dir: &Path) -> [PathBuf; 3] {
         ("first.mid", [portamento, c, e]),
         ("reversed.mid", [e, portamento, c]),
     ]
-    .map(|(name, order)| {
-        let mut events: Vec<_> = order.into();
-        events.extend([
-            common::release(20, 60),
-            common::release(20, 64),
-            track_end(20),
-        ]);
-        save_take(
-            dir.join(name),
-            midly::Header::new(
-                midly::Format::SingleTrack,
-                midly::Timing::Metrical(480.into()),
-            ),
-            vec![events],
-        )
-    })
+    .map(|(name, order)| portamento_control_take(dir, name, order.into()))
+}
+
+fn portamento_control_take(
+    dir: &Path,
+    name: &str,
+    mut events: Vec<(u32, TrackEventKind<'static>)>,
+) -> PathBuf {
+    events.extend([
+        common::release(20, 60),
+        common::release(20, 64),
+        track_end(20),
+    ]);
+    save_take(
+        dir.join(name),
+        midly::Header::new(
+            midly::Format::SingleTrack,
+            midly::Timing::Metrical(480.into()),
+        ),
+        vec![events],
+    )
 }
 
 #[test]
@@ -587,6 +592,40 @@ fn message_context(report: &Value) -> Option<&Value> {
         .unwrap()
         .iter()
         .find(|entry| entry["kind"] == "message_context")
+}
+
+#[test]
+fn a_cc84_value_change_can_keep_or_reverse_its_written_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = common::strike(10, 60);
+    let e = common::strike(10, 64);
+    let original = common::control_change(10, 84, 48);
+    let changed = common::control_change(10, 84, 50);
+    let take = |name, events| portamento_control_take(dir.path(), name, events);
+    let before = take("before.mid", vec![c, original, e]);
+    let value_only = take("value-only.mid", vec![c, changed, e]);
+    let reversed = take("reversed.mid", vec![e, changed, c]);
+    let adjacent = take("adjacent.mid", vec![c, original, changed, e]);
+    let adjacent_reversed = take("adjacent-reversed.mid", vec![c, changed, original, e]);
+
+    for (before, after, count) in [(&before, &reversed, 1), (&adjacent, &adjacent_reversed, 2)] {
+        for (before, after) in [(before, after), (after, before)] {
+            let diff = diff_json(before.to_str().unwrap(), after);
+            assert_eq!(
+                message_context(&diff),
+                Some(&json!({
+                    "kind": "message_context", "before": count, "after": count,
+                    "locations": [{"track": 0, "before_track_names": [],
+                        "after_track_names": [], "tick": 10}]
+                })),
+                "{diff}"
+            );
+        }
+    }
+    for (before, after) in [(&before, &value_only), (&value_only, &before)] {
+        let diff = diff_json(before.to_str().unwrap(), after);
+        assert!(message_context(&diff).is_none(), "{diff}");
+    }
 }
 
 #[test]
