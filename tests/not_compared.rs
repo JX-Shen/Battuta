@@ -1807,6 +1807,76 @@ fn gm_system_on_and_program_are_compared_in_written_order() {
 const GM_SYSTEM_ON: &[u8] = &[0x7e, 0x7f, 0x09, 0x01, 0xf7];
 const GM2_SYSTEM_ON: &[u8] = &[0x7e, 0x7f, 0x09, 0x03, 0xf7];
 
+#[test]
+fn diff_discloses_a_changed_program_crossing_the_reset_with_the_last_program_unchanged() {
+    use common::{build_state_tracks, program_change, release, strike};
+    let dir = tempfile::tempdir().unwrap();
+    let reset = (480, TrackEventKind::SysEx(GM_SYSTEM_ON));
+    let on = strike(480, 60);
+    let off = release(960, 60);
+    let last_program = program_change(480, 41);
+    let a = build_state_tracks(
+        &dir.path().join("a.mid"),
+        &[vec![program_change(480, 40), reset, on, last_program, off]],
+    );
+    let b = build_state_tracks(
+        &dir.path().join("b.mid"),
+        &[vec![reset, program_change(480, 42), on, last_program, off]],
+    );
+    for (before, after) in [(&a, &b), (&b, &a)] {
+        let diff = diff_json(before.to_str().unwrap(), after);
+        for field in DETERMINATE {
+            assert_eq!(diff[field], json!([]), "{field}");
+        }
+        assert_eq!(
+            diff["not_compared"],
+            json!([{"kind":"sysex", "before":1, "after":1, "locations":[{
+                "track":0, "tick":480, "before_track_names":[], "after_track_names":[]
+            }]}])
+        );
+        mid()
+            .arg("diff")
+            .args([before, after])
+            .assert()
+            .success()
+            .stdout(predicates::str::contains(
+                "SysEx order on track 0 at Tick 480",
+            ));
+    }
+}
+
+#[test]
+fn diff_discloses_a_changed_controller_crossing_the_reset_alongside_its_value_change() {
+    use common::{build_state_tracks, control_change};
+    let dir = tempfile::tempdir().unwrap();
+    let reset = (480, TrackEventKind::SysEx(GM_SYSTEM_ON));
+    let a = build_state_tracks(
+        &dir.path().join("a.mid"),
+        &[vec![control_change(480, 11, 80), reset]],
+    );
+    let b = build_state_tracks(
+        &dir.path().join("b.mid"),
+        &[vec![reset, control_change(480, 11, 90)]],
+    );
+    for (before, after, old_value, new_value) in [(&a, &b, 80, 90), (&b, &a, 90, 80)] {
+        let diff = diff_json(before.to_str().unwrap(), after);
+        let change = &diff["controllers"][0];
+        assert_eq!(change["controller"], 11);
+        assert_eq!(change["before"]["at_start"], old_value);
+        assert_eq!(change["after"]["at_start"], new_value);
+        assert_eq!(
+            diff["not_compared"],
+            json!([{"kind":"sysex", "before":1, "after":1, "locations":[{
+                "track":0, "tick":480, "before_track_names":[], "after_track_names":[]
+            }]}])
+        );
+    }
+    assert_eq!(
+        diff_json(a.to_str().unwrap(), &a)["not_compared"],
+        json!([])
+    );
+}
+
 fn gm_statement_takes(
     dir: &Path,
     reset: &[(u32, TrackEventKind<'static>)],

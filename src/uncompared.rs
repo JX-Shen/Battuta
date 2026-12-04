@@ -1066,12 +1066,6 @@ pub(crate) fn system_order_changes(
     after: &midly::Smf<'_>,
 ) -> Vec<(usize, u32, SystemOrder)> {
     let mut changes = Vec::new();
-    let resets = |reset: &SystemEvent<'_>, statement: &SystemEvent<'_>| match (reset, statement) {
-        (SystemEvent::Reset(payload), SystemEvent::Midi(_, message)) => {
-            crate::rank::gm_system_on_resets(payload, *message)
-        }
-        _ => false,
-    };
     for (track, (before, after)) in before.tracks.iter().zip(&after.tracks).enumerate() {
         if before == after {
             continue;
@@ -1081,7 +1075,7 @@ pub(crate) fn system_order_changes(
             let Some(after) = after.get(&tick) else {
                 continue;
             };
-            if order_reversed(&before, after, |a, b| resets(a, b) || resets(b, a)) {
+            if reset_order_reversed(&before, after) {
                 changes.push((track, tick, SystemOrder::ResetAndStatement));
             }
             if order_reversed(&before, after, |a, b| {
@@ -1103,6 +1097,47 @@ enum SystemEvent<'a> {
     Reset(Cow<'a, [u8]>),
     Escape(&'a [u8]),
     Midi(u4, MidiMessage),
+}
+
+fn reset_order_reversed(before: &[SystemEvent<'_>], after: &[SystemEvent<'_>]) -> bool {
+    if before == after {
+        return false;
+    }
+    let mut positions = exact_order_matches(before, after);
+    let mut matched_after = vec![false; after.len()];
+    let mut remaining = HashMap::<_, [Vec<_>; 2]>::new();
+    let mut record = |side: usize, index, event: &SystemEvent<'_>| {
+        if let SystemEvent::Midi(channel, message) = *event {
+            let address = (channel, crate::rank::participant_address(message));
+            remaining.entry(address).or_default()[side].push(index);
+        }
+    };
+    for (index, position) in positions.iter().enumerate() {
+        match position {
+            Some(position) => matched_after[*position] = true,
+            None => record(0, index, &before[index]),
+        }
+    }
+    for (index, (event, matched)) in after.iter().zip(matched_after).enumerate() {
+        if !matched {
+            record(1, index, event);
+        }
+    }
+
+    // A single changed statement can be paired at each address after identical
+    // occurrences have been matched (#134).
+    for [before, after] in remaining.values() {
+        if let ([before], [after]) = (before.as_slice(), after.as_slice()) {
+            positions[*before] = Some(*after);
+        }
+    }
+    matched_order_reversed(before, positions, |first, second| match (first, second) {
+        (SystemEvent::Reset(payload), SystemEvent::Midi(_, message))
+        | (SystemEvent::Midi(_, message), SystemEvent::Reset(payload)) => {
+            crate::rank::gm_system_on_resets(payload, *message)
+        }
+        _ => false,
+    })
 }
 
 fn system_sequences<'a>(events: &[midly::TrackEvent<'a>]) -> BTreeMap<u32, Vec<SystemEvent<'a>>> {
@@ -1154,19 +1189,29 @@ fn sysex_order_changed(before: &[Cow<'_, [u8]>], after: &[Cow<'_, [u8]>]) -> boo
 }
 
 fn order_reversed<T: Eq + Hash>(before: &[T], after: &[T], pair: impl Fn(&T, &T) -> bool) -> bool {
-    if before == after {
-        return false;
-    }
+    before != after && matched_order_reversed(before, exact_order_matches(before, after), pair)
+}
+
+fn exact_order_matches<T: Eq + Hash>(before: &[T], after: &[T]) -> Vec<Option<usize>> {
     let mut after_positions = HashMap::<_, VecDeque<_>>::new();
     for (index, event) in after.iter().enumerate() {
         after_positions.entry(event).or_default().push_back(index);
     }
-    let matched: Vec<_> = before
+    before
         .iter()
-        .filter_map(|event| {
-            let index = after_positions.get_mut(event)?.pop_front()?;
-            Some((index, event))
-        })
+        .map(|event| after_positions.get_mut(event)?.pop_front())
+        .collect()
+}
+
+fn matched_order_reversed<T>(
+    before: &[T],
+    positions: Vec<Option<usize>>,
+    pair: impl Fn(&T, &T) -> bool,
+) -> bool {
+    let matched: Vec<_> = positions
+        .into_iter()
+        .zip(before)
+        .filter_map(|(position, event)| Some((position?, event)))
         .collect();
     matched
         .iter()
