@@ -204,7 +204,7 @@ pub struct Args {
     /// The Edit Set to apply, as JSON.
     edits: PathBuf,
 
-    /// Where to write the new Take. Required, and never the input.
+    /// Where to write the new Take. Required, and separate from both inputs.
     #[arg(short = 'o', long = "output")]
     output: PathBuf,
 

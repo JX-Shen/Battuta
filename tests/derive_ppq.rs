@@ -79,6 +79,48 @@ fn the_same_music_at_twice_the_ppq_needs_no_edits_in_either_direction() {
 }
 
 #[test]
+fn a_derive_write_failure_is_reported_with_or_without_rescaling() {
+    let dir = tempfile::tempdir().unwrap();
+    let before = dir.path().join("coarse.mid");
+    let after = dir.path().join("target.mid");
+    let unwritable = dir.path().join("existing-directory");
+    std::fs::create_dir(&unwritable).unwrap();
+    let kept = unwritable.join("kept.txt");
+    std::fs::write(&kept, b"previous contents").unwrap();
+    take(&before, 480, 60, 180, 75);
+
+    for factor in [1, 2] {
+        take(&after, 480 * factor as u16, 60 * factor, 180 * factor, 75);
+        let result = mid()
+            .args(["derive", "--json"])
+            .args([&before, &after])
+            .arg("-o")
+            .arg(&unwritable)
+            .assert()
+            .failure();
+        let output = result.get_output();
+        assert!(String::from_utf8_lossy(&output.stderr).contains("cannot write"));
+        let document: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(document["output"], Value::Null);
+        assert_eq!(document["failure"]["kind"], "output_write_failed");
+        assert_eq!(document["failure"]["path"], json!(unwritable));
+        assert!(document["failure"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("cannot write"));
+        if factor == 2 {
+            assert_eq!(
+                document["rescaling"],
+                json!({"factor":2, "before_ppq":480, "after_ppq":960})
+            );
+        } else {
+            assert!(document.get("rescaling").is_none());
+        }
+        assert_eq!(std::fs::read(&kept).unwrap(), b"previous contents");
+    }
+}
+
+#[test]
 fn applying_the_derived_edits_reproduces_the_target_in_the_source_grid() {
     let dir = tempfile::tempdir().unwrap();
     let before = dir.path().join("before.mid");

@@ -20,7 +20,8 @@ use std::path::PathBuf;
 /// where written order differs, and records the correspondence where a stack
 /// changes count. On refusal or failed verification the output is left untouched.
 /// With --json, the refusal is a list of objects with kind, track and tick,
-/// with null for an unavailable location.
+/// with null for an unavailable location. A write failure gives `failure` with
+/// kind `output_write_failed`, the path and the reason.
 #[derive(clap::Args)]
 #[command(verbatim_doc_comment)]
 pub struct Args {
@@ -62,6 +63,14 @@ pub fn run(args: Args) -> battuta::Result<()> {
 
     let report = match &result {
         Ok(()) => Some(json!({ "output": args.output })),
+        Err(error @ Error::Write { path, .. }) => Some(json!({
+            "output": null,
+            "failure": {
+                "kind": "output_write_failed",
+                "path": path.display().to_string(),
+                "detail": error.to_string(),
+            },
+        })),
         Err(error) => {
             refusal(error, &args).or_else(|| rescaling.map(|_| json!({ "output": null })))
         }

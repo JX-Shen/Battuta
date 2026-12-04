@@ -524,6 +524,44 @@ fn apply_refuses_every_name_of_its_own_input() {
     assert_ne!(before, std::fs::read(&elsewhere).expect("written"));
 }
 
+#[test]
+fn apply_keeps_the_edit_set_when_the_output_names_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let edits = empty_edit_set(dir.path());
+    let original = std::fs::read(&edits).unwrap();
+    std::fs::create_dir(dir.path().join("nested")).unwrap();
+    let nested_alias = dir
+        .path()
+        .join("nested/..")
+        .join(edits.file_name().unwrap());
+    let hard_link = dir.path().join("same-edits.json");
+    std::fs::hard_link(&edits, &hard_link).unwrap();
+
+    for output in [&edits, &nested_alias, &hard_link] {
+        mid()
+            .args(["apply", FIXTURE])
+            .arg(&edits)
+            .arg("-o")
+            .arg(output)
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains("names the Edit Set"))
+            .stderr(predicates::str::contains(edits.to_str().unwrap()));
+        assert_eq!(std::fs::read(output).unwrap(), original);
+    }
+
+    let output = dir.path().join("separate.mid");
+    mid()
+        .args(["apply", FIXTURE])
+        .arg(&edits)
+        .arg("-o")
+        .arg(&output)
+        .assert()
+        .success();
+    assert_eq!(event_stream(&output), event_stream(Path::new(FIXTURE)));
+    assert_eq!(std::fs::read(edits).unwrap(), original);
+}
+
 /// `apply` replaces the file it was given a name for, and reaches through it
 /// into nothing else.
 ///

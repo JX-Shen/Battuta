@@ -608,6 +608,9 @@ pub enum Error {
     )]
     WriteInPlace(PathBuf),
 
+    #[error("apply never writes in place: -o {output} names the Edit Set {input}. Choose a separate output.")]
+    ApplyOverEditSet { output: PathBuf, input: PathBuf },
+
     #[error("{}", TRACK_END_REQUIREMENT)]
     DeriveInvalidTrackEnds {
         differences: Vec<crate::derive::UnreachableDifference>,

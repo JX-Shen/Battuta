@@ -1414,6 +1414,12 @@ pub fn apply_to_new_take(
     if same_file(input, output) {
         return Err(Error::WriteInPlace(output.to_path_buf()));
     }
+    if same_file(edit_set, output) {
+        return Err(Error::ApplyOverEditSet {
+            output: output.to_path_buf(),
+            input: edit_set.to_path_buf(),
+        });
+    }
     let take = Take::read(input)?;
     let edit_set = EditSet::read(edit_set)?;
     apply_allowing(&take, &edit_set, allowed)?.write(output)
