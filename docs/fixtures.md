@@ -94,8 +94,8 @@ further Programs stated later in the Take; 2201 Controller events across seven
 channels (CC1, CC10, CC64); 3867 notes; 46 pitch-bend events on channel 5,
 which dives to -8192 and returns to 0 around bar 36; no SysEx.
 
-The only file here that writes more than one kind of Controller, the only one
-that uses CC64 and CC10, and the only one that bends anything.
+This file gives the Controller and bend readings a sequenced arrangement with
+written pan, damper and a full downward bend.
 
 ## groove-drummer8-funk.mid
 
@@ -178,3 +178,35 @@ when neither PPQ is an integer multiple of the other.
   and Performing Arts Vienna (mdw), <https://doi.org/10.21939/4X22>, with
   updates by the Institute of Computational Perception. This fixture is an
   unmodified copy of the CPJKU file.
+
+## anomaria-welcome-to-natsu-island.mid
+
+あのまりあ (Ano Maria), *Welcome To 夏 Island*, sequenced for the Roland SC-55.
+The archived MIDI member is dated 1994-07-03.
+
+- Source: [archived `welcome.lzh`](https://web.archive.org/web/20060207163602id_/http://www.page.sannet.ne.jp/m_okano/midi/midi/welcome.lzh),
+  member `WELCOME.MID`. The digest below is of the member. The archive read on
+  2026-12-05 has SHA-256 `5782aef0a0642a053cba5f145d2ac8d8fd170cbac875f52ad8fd79c209b7d09e`.
+  The [archived catalogue](https://web.archive.org/web/20010822194302id_/http://www.page.sannet.ne.jp/m_okano/midi/midi.html)
+  says the uploader obtained the author's permission
+  (`一応、あのまりあさんの許可をいただいてUPしております`).
+- SHA-256: `42a460f96b1f1d189a1fa2fb7f6d5c1dd18ae650f6cc06b3cdff5113ae3572dc`
+- Licence: the author's notice in `WELCOME.DOC`. Read 2026-12-05 in CP932.
+  The document SHA-256 is `9b75bf986fd00ce2a60248cd87c3d3279173c316bb8b79461c8e5e79e59f336c`.
+
+  > 著作権は放棄しますので、ＵＰされたボードの規則・慣習などに反しない限り、無断転載・無断演奏・無断改変・無断使用・無断売買等を大歓迎します。
+
+  “I relinquish copyright and welcome republication, performance, modification,
+  use and sale without further permission, subject to the rules and customs of
+  the board to which the work was uploaded.”
+- Attribution: あのまりあ, credited in `WELCOME.DOC`. The fixture retains the
+  author's credit and original MIDI bytes in recognition of the author's moral
+  rights under [Article 59 of Japan's Copyright Act](https://www.japaneselawtranslation.go.jp/ja/laws/download/3379/14/s45Aa000480404je13.0_h30A30.pdf#page=78).
+- Production path: `WELCOME.DOC` names Haji's CVR and K&R's RCC as production
+  tools.
+
+`mid info`: format 1, 10 tracks, 48 PPQ and 22,992 Ticks. The Take has Roland GS
+messages, Bank Select and RPN coarse tuning, fine tuning and pitch-bend range.
+#147 uses the Bank 8 electric-piano variation and a Program overwritten after
+strikes at its Tick. #148 uses the authored fine-to-coarse tuning selection
+and the saxophone's written bends.
