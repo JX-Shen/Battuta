@@ -8,32 +8,9 @@
 
 mod common;
 
-use common::{mid, FAKE_FLUIDSYNTH_VERSION, FIXTURE};
+use common::{mid, wave, FAKE_FLUIDSYNTH_VERSION, FIXTURE};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
-
-/// A small RIFF WAVE file standing in for FluidSynth's output: a `fmt ` chunk
-/// for 16-bit stereo at 44.1 kHz and a `data` chunk of `samples` bytes.
-fn wave(samples: &[u8]) -> Vec<u8> {
-    let mut fmt = Vec::new();
-    fmt.extend(1u16.to_le_bytes()); // PCM
-    fmt.extend(2u16.to_le_bytes()); // channels
-    fmt.extend(44_100u32.to_le_bytes());
-    fmt.extend((44_100u32 * 4).to_le_bytes());
-    fmt.extend(4u16.to_le_bytes());
-    fmt.extend(16u16.to_le_bytes());
-    let mut body = b"WAVE".to_vec();
-    body.extend(b"fmt ");
-    body.extend((fmt.len() as u32).to_le_bytes());
-    body.extend(fmt);
-    body.extend(b"data");
-    body.extend((samples.len() as u32).to_le_bytes());
-    body.extend(samples);
-    let mut file = b"RIFF".to_vec();
-    file.extend((body.len() as u32).to_le_bytes());
-    file.extend(body);
-    file
-}
 
 /// The chunks of a RIFF file, in order, as (id, payload). Panics on a file
 /// whose sizes do not add up, which is a failure of the file under test.

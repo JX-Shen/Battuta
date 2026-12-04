@@ -449,6 +449,29 @@ pub fn empty_path(dir: &Path) -> PathBuf {
     empty
 }
 
+/// A small RIFF WAVE file standing in for FluidSynth's output: a `fmt ` chunk
+/// for 16-bit stereo at 44.1 kHz and a `data` chunk of `samples` bytes.
+pub fn wave(samples: &[u8]) -> Vec<u8> {
+    let mut fmt = Vec::new();
+    fmt.extend(1u16.to_le_bytes()); // PCM
+    fmt.extend(2u16.to_le_bytes()); // channels
+    fmt.extend(44_100u32.to_le_bytes());
+    fmt.extend((44_100u32 * 4).to_le_bytes());
+    fmt.extend(4u16.to_le_bytes());
+    fmt.extend(16u16.to_le_bytes());
+    let mut body = b"WAVE".to_vec();
+    body.extend(b"fmt ");
+    body.extend((fmt.len() as u32).to_le_bytes());
+    body.extend(fmt);
+    body.extend(b"data");
+    body.extend((samples.len() as u32).to_le_bytes());
+    body.extend(samples);
+    let mut file = b"RIFF".to_vec();
+    file.extend((body.len() as u32).to_le_bytes());
+    file.extend(body);
+    file
+}
+
 /// Bytes a fake synthesiser will accept in place of a SoundFont.
 pub fn fake_soundfont(path: &Path) -> PathBuf {
     std::fs::write(path, b"not a soundfont").expect("scratch file is writable");

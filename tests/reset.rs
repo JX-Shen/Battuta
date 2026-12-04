@@ -906,7 +906,7 @@ fn safe_reset_passages_keep_literal_events_and_carried_ambiguity() {
             let before = std::fs::read(&source).unwrap();
             let rig = common::fake_soundfont(&dir.path().join("rig.sf2"));
             let fake = common::fake_fluidsynth(dir.path());
-            std::fs::write(&fake.renders, b"RIFF\x04\x00\x00\x00WAVE").unwrap();
+            std::fs::write(&fake.renders, common::wave(&[1, 2, 3, 4])).unwrap();
             let mut process = common::mid();
             process
                 .arg(command)
