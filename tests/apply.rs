@@ -2421,6 +2421,30 @@ fn transposing_a_note_keeps_the_release_after_the_damper() {
 }
 
 #[test]
+fn setting_the_same_damper_value_keeps_its_place_before_the_release() {
+    use common::{build_state_tracks, control_change, release, strike};
+
+    let dir = tempfile::tempdir().unwrap();
+    let source = build_state_tracks(
+        &dir.path().join("caught.mid"),
+        &[vec![
+            strike(120, 60),
+            control_change(480, 64, 127),
+            release(480, 60),
+            control_change(1440, 64, 0),
+        ]],
+    );
+    let output = common::apply_state_case(
+        &source,
+        r#"{"kind":"set_controller","track":0,"channel":0,"controller":64,"tick":480,"value":127}"#,
+        &[],
+        true,
+    );
+
+    assert_eq!(event_stream(&output), event_stream(&source));
+}
+
+#[test]
 fn a_controller_pair_already_in_the_source_survives_a_restatement() {
     use common::{build_state_tracks, control_change, release, strike};
 

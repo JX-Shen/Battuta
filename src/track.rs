@@ -461,6 +461,13 @@ impl<'a> Rewrite<'a> {
         self.last_at(tick, |kind| statement.is_stated_by(kind))
     }
 
+    /// Whether another event at the Tick overwrites this statement.
+    pub(crate) fn state_is_overwritten(&self, index: usize, statement: Statement) -> bool {
+        let rank = self.slots[index].rank;
+        self.sharing(index)
+            .any(|slot| slot.rank > rank && statement.is_written_by(&slot.kind))
+    }
+
     fn last_at(&self, tick: u32, matches: impl Fn(&TrackEventKind) -> bool) -> Option<usize> {
         self.slots
             .iter()

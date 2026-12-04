@@ -106,7 +106,9 @@ use std::path::PathBuf;
 /// A newly placed Bank Select precedes the Program that reads it. A newly
 /// placed RPN or NRPN selection precedes its Data Entry, Increment or Decrement.
 /// Setting the value of a Bank Select or parameter selection already at the
-/// address keeps that statement's existing Rank.
+/// address keeps that statement's existing Rank. Setting a Controller to the
+/// value it already states also keeps its Rank. A Controller statement goes
+/// after a same-Tick Reset All Controllers that would erase it.
 ///
 /// Several placed at one such position by one Edit Set keep the order the Edit
 /// Set gave them. So the notes struck at T sound under the state the Take now

@@ -190,3 +190,13 @@ did not name. The clauses place only what an Edit puts there. Normalising a
 Take's order on read, or rewriting it by these clauses on request, remains
 refused for the reasons above. Amended 2026-12-02 under #98; the facts per
 message and their evidence are that issue's.
+
+## Amended: placement follows the Edit's request
+
+**An Edit keeps every event it does not move where it was written. An event it
+moves or writes is placed where it does what the Edit asked.** It goes after a
+same-Tick reset that would undo it, and behind a resident strike of the same
+key, so that the resident keeps its identity (ADR-0002).
+
+This extends the carried-order rule to Edits that can take effect at an event's
+original Tick. Amended 2026-12-04 under #143.

@@ -1364,7 +1364,8 @@ fn state_controller(tracks: &mut [Rewrite], new: NewController) -> Result<()> {
     let value = midi_value(new.value, 127).ok_or(Error::ControllerValueOutOfRange(new.value))?;
 
     let track = &mut tracks[index];
-    let placement = Placement::State(Statement::controller(channel, controller));
+    let statement = Statement::controller(channel, controller);
+    let placement = Placement::State(statement);
     match track.controller_at(channel, controller, tick) {
         Some(held) => {
             // `controller_at` found a control change, so the setter cannot
@@ -1372,9 +1373,11 @@ fn state_controller(tracks: &mut [Rewrite], new: NewController) -> Result<()> {
             // at all.
             let replaced = track.set_controller(held, value);
             debug_assert!(replaced.is_some(), "controller_at found a control change");
-            // Setting an existing preparation changes its value at the Rank
-            // the Take states. Only a new or moved statement is placed (#98).
-            if !crate::rank::prepares_controller(controller) {
+            // Keep the Rank of a preparation (#98) or a repeated value (#143).
+            // A reset that clears the statement still requires placement.
+            if (replaced != Some(value) && !crate::rank::prepares_controller(controller))
+                || track.state_is_overwritten(held, statement)
+            {
                 track.place_again(held, placement);
             }
         }
