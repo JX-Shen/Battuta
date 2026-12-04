@@ -1075,8 +1075,14 @@ fn derive_channel_state(
             // removed statement places it before its reader (#120).
             if held > 0 && corrections.contains(&(track, tick, statement)) {
                 if let ChannelState::Controller(controller) = statement.state {
+                    let rpn_selector = matches!(controller, 100 | 101);
                     let sources = removed.entry((statement, value)).or_default();
-                    if let Some((from, deletion)) = sources.pop_front() {
+                    let source = if rpn_selector || sources.len() == 1 {
+                        sources.pop_front()
+                    } else {
+                        None
+                    };
+                    if let Some((from, deletion)) = source {
                         moved.insert(deletion);
                         edits.push(Edit::MoveController {
                             track: track as i64,
@@ -1087,7 +1093,7 @@ fn derive_channel_state(
                         });
                         continue;
                     }
-                    if held == 1 && matches!(controller, 98..=101) {
+                    if held == 1 && rpn_selector {
                         edits.push(Edit::DeleteController {
                             track: track as i64,
                             tick: i64::from(tick),

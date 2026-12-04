@@ -921,11 +921,7 @@ fn assert_rank_swap(before: &std::path::Path, after: &std::path::Path, tick: u32
 
     let edits = before.with_file_name("edits.json");
     for (source, target) in [(before, after), (after, before)] {
-        let diff = diff_json(source, target);
-        let sites = diff["rank_disagreements"].as_array().unwrap();
-        assert_eq!(sites.len(), 1, "{diff}");
-        assert_eq!(sites[0]["tick"], tick);
-        assert_eq!(sites[0]["channel"], 0);
+        assert_rank_site(source, target, tick);
 
         let outcome = common::mid()
             .arg("derive")
@@ -942,6 +938,14 @@ fn assert_rank_swap(before: &std::path::Path, after: &std::path::Path, tick: u32
         );
         assert!(!edits.exists());
     }
+}
+
+fn assert_rank_site(before: &std::path::Path, after: &std::path::Path, tick: u32) {
+    let diff = diff_json(before, after);
+    let sites = diff["rank_disagreements"].as_array().unwrap();
+    assert_eq!(sites.len(), 1, "{diff}");
+    assert_eq!(sites[0]["tick"], tick);
+    assert_eq!(sites[0]["channel"], 0);
 }
 
 #[test]
@@ -972,9 +976,12 @@ fn the_bank_selected_when_the_program_changes_is_a_rank_relation() {
 
 #[test]
 fn parameter_selection_orders_with_every_data_entry_spelling() {
-    use common::{build_state_tracks, control_change};
+    use common::{build_state_tracks, control_change, event_stream, mid};
+    use serde_json::{json, Value};
 
     let dir = tempfile::tempdir().unwrap();
+    let edits = dir.path().join("edits.json");
+    let replay = dir.path().join("replay.mid");
     for selection in [98, 99, 100, 101] {
         for data in [6, 38, 96, 97] {
             let address = control_change(0, selection, 0);
@@ -982,7 +989,45 @@ fn parameter_selection_orders_with_every_data_entry_spelling() {
             let before =
                 build_state_tracks(&dir.path().join("before.mid"), &[vec![address, value]]);
             let after = build_state_tracks(&dir.path().join("after.mid"), &[vec![value, address]]);
-            assert_rank_swap(&before, &after, 0);
+            if selection < 100 {
+                assert_rank_swap(&before, &after, 0);
+                continue;
+            }
+
+            assert_rank_site(&before, &after, 0);
+            assert_rank_site(&after, &before, 0);
+            let refusal = mid()
+                .args(["derive", "--json"])
+                .args([&before, &after])
+                .arg("-o")
+                .arg(&edits)
+                .assert()
+                .failure();
+            let report: Value = serde_json::from_slice(&refusal.get_output().stdout).unwrap();
+            assert_eq!(
+                report["refusal"],
+                json!([{"kind":"event_order","track":0,"tick":0}])
+            );
+            assert!(!edits.exists());
+
+            let derived = mid()
+                .args(["derive", "--json"])
+                .args([&after, &before])
+                .arg("-o")
+                .arg(&edits)
+                .assert()
+                .success();
+            let report: Value = serde_json::from_slice(&derived.get_output().stdout).unwrap();
+            assert_eq!(report["replay"]["kind"], "event_for_event");
+            mid()
+                .arg("apply")
+                .args([&after, &edits])
+                .arg("-o")
+                .arg(&replay)
+                .assert()
+                .success();
+            assert_eq!(event_stream(&replay), event_stream(&before));
+            std::fs::remove_file(&edits).unwrap();
         }
     }
 }

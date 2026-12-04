@@ -699,7 +699,7 @@ pub enum Error {
         source: Box<Error>,
     },
 
-    #[error("the shared note correspondence keeps these strike pitches; its replay cannot exchange them across the sostenuto")]
+    #[error("the shared note correspondence keeps these strike pitches. Its replay cannot exchange them across the sostenuto.")]
     DeriveMatchedStrikeOrder {
         differences: Vec<crate::derive::UnreachableDifference>,
     },
