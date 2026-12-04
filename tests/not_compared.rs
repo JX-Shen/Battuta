@@ -597,18 +597,35 @@ fn message_context(report: &Value) -> Option<&Value> {
 #[test]
 fn a_cc84_value_change_can_keep_or_reverse_its_written_order() {
     let dir = tempfile::tempdir().unwrap();
-    let c = common::strike(10, 60);
-    let e = common::strike(10, 64);
+    let strike = |key: u8, velocity: u8| {
+        (
+            10,
+            on_channel_0(MidiMessage::NoteOn {
+                key: key.into(),
+                vel: velocity.into(),
+            }),
+        )
+    };
+    let c = strike(60, 80);
+    let e = strike(64, 80);
     let original = common::control_change(10, 84, 48);
     let changed = common::control_change(10, 84, 50);
     let take = |name, events| portamento_control_take(dir.path(), name, events);
     let before = take("before.mid", vec![c, original, e]);
     let value_only = take("value-only.mid", vec![c, changed, e]);
     let reversed = take("reversed.mid", vec![e, changed, c]);
+    let louder_c = strike(60, 81);
+    let louder_e = strike(64, 81);
+    let louder = take("louder.mid", vec![louder_c, changed, louder_e]);
+    let louder_reversed = take("louder-reversed.mid", vec![louder_e, changed, louder_c]);
     let adjacent = take("adjacent.mid", vec![c, original, changed, e]);
     let adjacent_reversed = take("adjacent-reversed.mid", vec![c, changed, original, e]);
 
-    for (before, after, count) in [(&before, &reversed, 1), (&adjacent, &adjacent_reversed, 2)] {
+    for (before, after, count) in [
+        (&before, &reversed, 1),
+        (&before, &louder_reversed, 1),
+        (&adjacent, &adjacent_reversed, 2),
+    ] {
         for (before, after) in [(before, after), (after, before)] {
             let diff = diff_json(before.to_str().unwrap(), after);
             assert_eq!(
@@ -622,9 +639,11 @@ fn a_cc84_value_change_can_keep_or_reverse_its_written_order() {
             );
         }
     }
-    for (before, after) in [(&before, &value_only), (&value_only, &before)] {
-        let diff = diff_json(before.to_str().unwrap(), after);
-        assert!(message_context(&diff).is_none(), "{diff}");
+    for after in [&value_only, &louder] {
+        for (before, after) in [(&before, after), (after, &before)] {
+            let diff = diff_json(before.to_str().unwrap(), after);
+            assert!(message_context(&diff).is_none(), "{diff}");
+        }
     }
 }
 

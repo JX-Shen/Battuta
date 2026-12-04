@@ -643,8 +643,6 @@ fn a_take_that_changes_time_signature_refuses_to_talk_about_bars() {
     }
 }
 
-/// Restating the same time signature is what some exports do at every Bar. It
-/// changes nothing, and must not be mistaken for a change.
 #[test]
 fn bars_can_be_selected_before_a_terminal_unreadable_time_signature() {
     use midly::{MetaMessage, TrackEventKind::Meta};
@@ -679,6 +677,7 @@ fn bars_can_be_selected_before_a_terminal_unreadable_time_signature() {
     assert!(stderr.contains("until tick 1920"), "{stderr}");
 }
 
+/// Some exports restate the same time signature at every Bar. The grid stays the same.
 #[test]
 fn a_restated_time_signature_is_not_a_change() {
     let dir = tempfile::tempdir().expect("temp dir");

@@ -1353,9 +1353,9 @@ pub(crate) struct RankedEvent {
     occurrence: usize,
 }
 
-/// A value change keeps the participant's address in a ranked relation.
+/// A value change keeps the participant's address.
 /// Strike occurrence is counted by pitch, as note identity is (ADR-0002).
-fn participant_address(message: MidiMessage) -> MidiMessage {
+pub(crate) fn participant_address(message: MidiMessage) -> MidiMessage {
     match message {
         MidiMessage::NoteOn { key, vel } if vel.as_int() > 0 => MidiMessage::NoteOn {
             key,

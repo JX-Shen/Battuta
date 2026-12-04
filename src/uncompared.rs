@@ -635,30 +635,28 @@ fn message_placement_differs(before: &[TrackEvent<'_>], after: &[TrackEvent<'_>]
     }
     let [before, after] =
         [before, after].map(|events| events.iter().map(|event| event.kind).collect::<Vec<_>>());
-    if order_reversed(&before, &after, |first, second| {
+    let involves_context = |first: &TrackEventKind<'_>, second: &TrackEventKind<'_>| {
         context_message_address(first).is_some() || context_message_address(second).is_some()
-    }) {
+    };
+    if order_reversed(&before, &after, involves_context) {
         return true;
     }
 
-    // A message can keep its ordinal and change its value while events move across it.
-    // Match its address here, after checking the order of unchanged payloads.
-    #[derive(PartialEq, Eq, Hash)]
-    enum Event<'a> {
-        Context((u8, u8)),
-        Other(TrackEventKind<'a>),
-    }
+    // Events can move across a contextual message while their values change.
+    // Match MIDI addresses after checking the order of unchanged payloads.
     let [before, after] = [before, after].map(|events| {
         events
             .into_iter()
-            .map(|event| {
-                context_message_address(&event).map_or(Event::Other(event), Event::Context)
+            .map(|event| match event {
+                TrackEventKind::Midi { channel, message } => TrackEventKind::Midi {
+                    channel,
+                    message: crate::rank::participant_address(message),
+                },
+                other => other,
             })
             .collect::<Vec<_>>()
     });
-    order_reversed(&before, &after, |first, second| {
-        matches!(first, Event::Context(_)) || matches!(second, Event::Context(_))
-    })
+    order_reversed(&before, &after, involves_context)
 }
 
 fn message_placements<'a>(
