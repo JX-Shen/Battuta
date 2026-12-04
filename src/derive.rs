@@ -650,7 +650,6 @@ fn replay_refusal(
                         | Error::StatesOutOfOrder { .. }
                         | Error::NoteEventsLost(_)
                         | Error::CombinedSharedChannelReleaseCoincidence { .. }
-                        | Error::NoteReleaseMessageChanged { .. }
                 ))
         {
             source = Some(Box::new(error));
@@ -733,15 +732,6 @@ fn replay_blocker(error: &Error, notes: &[Note]) -> Option<(UnreachableDifferenc
                 note.track,
                 note.start + note.duration,
                 Some(note.channel),
-            )
-        }
-        Error::NoteReleaseMessageChanged { id, tick, .. } => {
-            let note = notes.iter().find(|note| note.id == *id)?;
-            (
-                UnreachableKind::Uncompared(Uncompared::ReleaseVelocity),
-                note.track,
-                *tick,
-                None,
             )
         }
         Error::CombinedSharedChannelReleaseCoincidence { tick, first, .. } => {

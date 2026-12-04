@@ -148,11 +148,16 @@ pub(crate) enum Placement {
     /// occurrence index if it changes to a pitch already struck there.
     /// See ADR-0002 and #98.
     Strike,
+    /// A transposed zero-duration strike follows the strikes of its new key
+    /// and otherwise keeps its place, leaving its release in place (#133, #143).
+    TransposedZeroDurationStrike,
     /// Ends a note, by either spelling: a note-off, or a note-on at velocity
     /// zero. Placed before every event already at its Tick — a release landing
     /// exactly on the next strike of the same pitch would, placed last, silence
     /// the note that strike had just begun.
     Release,
+    /// Ends a zero-duration note immediately after its arriving strike (#133).
+    ReleaseAfterStrike(usize),
     /// States what a channel is on or holds: a program change or a control
     /// change. ADR-0008 is the principle it is placed by — state before the
     /// strikes or other readers it governs — and `before_the_readers` is the
@@ -604,11 +609,17 @@ impl<'a> Rewrite<'a> {
     /// room for.
     pub(crate) fn place_again(&mut self, index: usize, placement: Placement) {
         let rank = match placement {
-            Placement::Strike if self.slots[index].source_tick == Some(self.slots[index].tick) => {
+            Placement::Strike | Placement::TransposedZeroDurationStrike
+                if self.slots[index].source_tick == Some(self.slots[index].tick) =>
+            {
                 self.strike_at_source(index, self.writes)
             }
             Placement::Strike => self.after_everything(index),
+            Placement::TransposedZeroDurationStrike => self.strike_after_peers(index),
             Placement::Release => self.before_everything(index),
+            Placement::ReleaseAfterStrike(strike) => {
+                self.after_rank(index, self.slots[strike].rank)
+            }
             Placement::State(statement) => self.before_the_readers(index, statement),
             Placement::Tempo => {
                 let strike = self
@@ -616,11 +627,26 @@ impl<'a> Rewrite<'a> {
                     .filter(|slot| striking_channel(&slot.kind).is_some())
                     .map(|slot| slot.rank)
                     .min();
-                self.before_strike_or_at_end(index, strike)
+                self.before_rank_or_at_end(index, strike)
             }
         };
         self.slots[index].rank = rank;
         self.placed(index);
+    }
+
+    fn strike_after_peers(&self, index: usize) -> i64 {
+        let (channel, pitch) = self.struck(index).expect("a strike has a channel and key");
+        let current = self.slots[index].rank;
+        let last = self
+            .sharing(index)
+            .filter(|slot| {
+                slot.rank > current
+                    && strikes(&slot.kind, channel)
+                    && key(&slot.kind) == Some(pitch)
+            })
+            .map(|slot| slot.rank)
+            .max();
+        last.map_or(current, |rank| self.after_rank(index, rank))
     }
 
     /// A strike still at its source Tick keeps its original Rank when it can.
@@ -822,6 +848,15 @@ impl<'a> Rewrite<'a> {
             .map_or(0, |first| first - RANK_SPACING)
     }
 
+    fn after_rank(&self, placing: usize, preceding: i64) -> i64 {
+        let following = self
+            .sharing(placing)
+            .map(|slot| slot.rank)
+            .filter(|rank| *rank > preceding)
+            .min();
+        self.before_rank_or_at_end(placing, following)
+    }
+
     /// Where a channel-state event goes among the events sharing its Tick.
     ///
     /// ADR-0008 is the principle — state before the strikes it governs — and
@@ -849,22 +884,22 @@ impl<'a> Rewrite<'a> {
             .filter(|rank| after.is_none_or(|already| *rank > already))
             .min();
         // 3. Where neither follows, place at the end of the Tick.
-        self.before_strike_or_at_end(placing, reader)
+        self.before_rank_or_at_end(placing, reader)
     }
 
-    fn before_strike_or_at_end(&self, placing: usize, strike: Option<i64>) -> i64 {
-        let Some(strike) = strike else {
+    fn before_rank_or_at_end(&self, placing: usize, following: Option<i64>) -> i64 {
+        let Some(following) = following else {
             return self.after_everything(placing);
         };
-        // "Immediately before" is past everything that strike is already behind,
+        // "Immediately before" is past everything the next event is already behind,
         // which is also what keeps several placed here in the order the Edit Set
         // asked for: each one becomes the last the next has to clear. A Rank is
         // free there because `RANK_SPACING` leaves room between any two.
         self.sharing(placing)
             .map(|slot| slot.rank)
-            .filter(|rank| *rank < strike)
+            .filter(|rank| *rank < following)
             .max()
-            .map_or(strike - RANK_SPACING, |behind| behind + 1)
+            .map_or(following - RANK_SPACING, |behind| behind + 1)
     }
 
     /// Refuse a track whose Ranks contradict the rule that placed them.
@@ -897,14 +932,15 @@ impl<'a> Rewrite<'a> {
     pub(crate) fn stay_placed(
         &self,
         track: usize,
+        paired_strike: impl Fn(usize) -> Option<usize>,
         conflict: &mut impl FnMut(Error) -> Result<()>,
     ) -> Result<()> {
         for (index, slot) in self.slots.iter().enumerate() {
             let Some(placed) = slot.placed.filter(|_| slot.alive) else {
                 continue;
             };
-            if released(&slot.kind).is_some() {
-                self.release_precedes_its_own_strike(track, index, slot)
+            if let Some(address) = released(&slot.kind) {
+                self.release_keeps_strike_order(track, index, slot, address, paired_strike(index))
                     .or_else(&mut *conflict)?;
             }
             if let Some(statement) = stated_by(&slot.kind) {
@@ -923,21 +959,30 @@ impl<'a> Rewrite<'a> {
         Ok(())
     }
 
-    /// A release this Edit Set wrote is in front of every strike of its own
-    /// channel and pitch at its Tick — #25's defect, as a property.
-    fn release_precedes_its_own_strike(
+    /// A moved release precedes every strike of its key at its Tick (#25).
+    /// When its own strike shares the Tick, it follows that strike and
+    /// precedes every later restrike of the key (#133).
+    fn release_keeps_strike_order(
         &self,
         track: usize,
         index: usize,
         slot: &Slot<'a>,
+        (channel, pitch): (u8, u8),
+        paired_strike: Option<usize>,
     ) -> Result<()> {
-        let Some((channel, pitch)) = released(&slot.kind) else {
-            return Ok(());
-        };
-        for behind in self.sharing(index) {
-            if behind.rank < slot.rank
-                && strikes(&behind.kind, channel)
-                && key(&behind.kind) == Some(pitch)
+        let strike_rank = paired_strike.map(|strike| self.slots[strike].rank);
+        if strike_rank.is_some_and(|rank| slot.rank <= rank) {
+            return Err(Error::Encode(format!(
+                "on track {track}, at tick {}, a moved release on channel {channel}, \
+                 pitch {pitch}, precedes its own strike",
+                slot.tick
+            )));
+        }
+        for peer in self.sharing(index) {
+            if peer.rank < slot.rank
+                && strike_rank.is_none_or(|rank| peer.rank > rank)
+                && strikes(&peer.kind, channel)
+                && key(&peer.kind) == Some(pitch)
             {
                 return Err(Error::ReleaseBehindItsStrike {
                     track,
@@ -1418,7 +1463,7 @@ mod tests {
         let mut track = Rewrite::of(&events);
         track.set_tick(1, 0);
         let refused = track
-            .stay_placed(0, &mut Err)
+            .stay_placed(0, |_| None, &mut Err)
             .expect_err("a release behind its own strike silences it");
         assert!(
             matches!(refused, Error::ReleaseBehindItsStrike { .. }),
@@ -1437,7 +1482,7 @@ mod tests {
         let mut track = Rewrite::of(&events);
         track.push(0, control(64, 127), Placement::Strike);
         let refused = track
-            .stay_placed(0, &mut Err)
+            .stay_placed(0, |_| None, &mut Err)
             .expect_err("a state behind the notes it governs does not reach them");
         assert!(
             matches!(refused, Error::StateBehindItsStrikes { .. }),
@@ -1456,7 +1501,7 @@ mod tests {
         let second = track.push(0, control(101, 1), holding(101));
         track.slots[second].rank = track.slots[first].rank - 1;
         let refused = track
-            .stay_placed(0, &mut Err)
+            .stay_placed(0, |_| None, &mut Err)
             .expect_err("two statements reversed leave the wrong one in force");
         assert!(
             matches!(refused, Error::StatesOutOfOrder { .. }),
@@ -1473,7 +1518,7 @@ mod tests {
         let events = vec![event(0, strike(60)), event(0, release(60))];
         let track = Rewrite::of(&events);
         track
-            .stay_placed(0, &mut Err)
+            .stay_placed(0, |_| None, &mut Err)
             .expect("carried-in order is the author's, whatever it is");
     }
 }

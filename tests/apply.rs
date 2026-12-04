@@ -97,12 +97,80 @@ fn extending_across_an_unmatched_release_is_refused() {
 }
 
 #[test]
-fn moving_a_zero_length_note_cannot_write_an_unterminated_result() {
-    refuses_captured_release(
-        "move-zero-length",
-        &[(0, 0x90, 60, 90), (0, 0x80, 60, 0)],
+fn moving_a_zero_duration_note_keeps_its_strike_and_release_in_written_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let edits = edit_set(
+        dir.path(),
+        "move-zero-duration",
         r#"{"kind":"move_note","id":"t0:c0:p60:s0:n0","delta_ticks":120}"#,
     );
+    for (status, velocity) in [(0x80, 64), (0x90, 0)] {
+        let input = common::build_note_event_take(
+            &dir.path().join("source.mid"),
+            &[vec![(0, 0x90, 60, 90), (0, status, 60, velocity)]],
+        );
+        let expected = common::build_note_event_take(
+            &dir.path().join("expected.mid"),
+            &[vec![(120, 0x90, 60, 90), (120, status, 60, velocity)]],
+        );
+        let output = dir.path().join("output.mid");
+        mid()
+            .arg("apply")
+            .args([&input, &edits])
+            .arg("-o")
+            .arg(&output)
+            .assert()
+            .success();
+        assert_eq!(event_stream(&output), event_stream(&expected));
+    }
+}
+
+#[test]
+fn a_zero_duration_note_moves_after_carried_peers_and_before_a_later_restrike() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = common::build_note_event_take(
+        &dir.path().join("source.mid"),
+        &[vec![
+            (0, 0x90, 60, 90),
+            (0, 0x80, 60, 64),
+            (120, 0x90, 60, 70),
+            (120, 0x80, 60, 17),
+            (120, 0x90, 67, 85),
+            (180, 0x90, 60, 100),
+            (240, 0x80, 60, 33),
+            (240, 0x80, 67, 51),
+        ]],
+    );
+    let edits = edit_set(
+        dir.path(),
+        "move-with-peers",
+        concat!(
+            r#"{"kind":"move_note","id":"t0:c0:p60:s0:n0","delta_ticks":120},"#,
+            r#"{"kind":"move_note","id":"t0:c0:p60:s180:n0","delta_ticks":-60}"#,
+        ),
+    );
+    let expected = common::build_note_event_take(
+        &dir.path().join("expected.mid"),
+        &[vec![
+            (120, 0x90, 60, 70),
+            (120, 0x80, 60, 17),
+            (120, 0x90, 67, 85),
+            (120, 0x90, 60, 90),
+            (120, 0x80, 60, 64),
+            (120, 0x90, 60, 100),
+            (180, 0x80, 60, 33),
+            (240, 0x80, 67, 51),
+        ]],
+    );
+    let output = dir.path().join("output.mid");
+    mid()
+        .arg("apply")
+        .args([&input, &edits])
+        .arg("-o")
+        .arg(&output)
+        .assert()
+        .success();
+    assert_eq!(event_stream(&output), event_stream(&expected));
 }
 
 #[test]
@@ -2402,50 +2470,38 @@ fn a_new_strike_cannot_land_across_tracks_from_a_gm_reset() {
 }
 
 #[test]
-fn an_added_note_cannot_reassign_an_existing_release_message() {
+fn an_added_note_can_reassign_an_existing_release_message() {
     let dir = tempfile::tempdir().unwrap();
     let add = r#"{"kind":"add_note","track":0,"channel":0,"pitch":60,"start":5,"duration":15,"velocity":90}"#;
-    for (status, velocity, refuses) in [(0x80, 17, true), (0x90, 0, true), (0x80, 0, false)] {
+    let edits = edit_set(dir.path(), "add", add);
+    for (status, velocity) in [(0x80, 17), (0x90, 0), (0x80, 0)] {
         let input = common::build_note_event_take(
             &dir.path().join("source.mid"),
             &[vec![(0, 0x90, 60, 80), (20, status, 60, velocity)]],
         );
-        let edits = edit_set(dir.path(), "add", add);
+        let expected = common::build_note_event_take(
+            &dir.path().join("expected.mid"),
+            &[vec![
+                (0, 0x90, 60, 80),
+                (5, 0x90, 60, 90),
+                (20, 0x80, 60, 0),
+                (20, status, 60, velocity),
+            ]],
+        );
         let output = dir.path().join("output.mid");
-        let mut command = mid();
-        command
+        mid()
             .arg("apply")
             .args([&input, &edits])
             .arg("-o")
-            .arg(&output);
-        if refuses {
-            std::fs::write(&output, b"previous Take").unwrap();
-            command
-                .assert()
-                .failure()
-                .stderr(predicates::str::contains("t0:c0:p60:s0:n0"))
-                .stderr(predicates::str::contains("t0:c0:p60:s5:n0"))
-                .stderr(predicates::str::contains("tick 20"))
-                .stderr(predicates::str::contains("release message"));
-            assert_eq!(std::fs::read(&output).unwrap(), b"previous Take");
-        } else {
-            command.assert().success();
-            let expected = common::build_note_event_take(
-                &dir.path().join("expected.mid"),
-                &[vec![
-                    (0, 0x90, 60, 80),
-                    (5, 0x90, 60, 90),
-                    (20, 0x80, 60, 0),
-                    (20, 0x80, 60, 0),
-                ]],
-            );
-            assert_eq!(event_stream(&output), event_stream(&expected));
-        }
+            .arg(&output)
+            .assert()
+            .success();
+        assert_eq!(event_stream(&output), event_stream(&expected));
     }
 }
 
 #[test]
-fn transposing_onto_a_shared_key_keeps_the_release_message_on_its_note() {
+fn transposing_onto_a_shared_key_keeps_the_releases_in_place() {
     use common::{build_state_tracks, control_change, strike};
     use midly::{
         num::{u4, u7},
@@ -2481,31 +2537,18 @@ fn transposing_onto_a_shared_key_keeps_the_release_message_on_its_note() {
         r#"{"kind":"transpose_note","id":"t0:c0:p86:s240:n0","semitones":1}"#,
     );
     let output = dir.path().join("output.mid");
-    let outcome = mid()
+    mid()
         .arg("apply")
         .args([&input, &edits])
         .arg("-o")
         .arg(&output)
-        .output()
-        .unwrap();
-    if outcome.status.success() {
-        assert_eq!(event_stream(&output), event_stream(&expected));
-    } else {
-        let error = String::from_utf8(outcome.stderr).unwrap();
-        for fact in [
-            "t0:c0:p87:s120:n0",
-            "t0:c0:p87:s240:n0",
-            "tick 480",
-            "release message",
-        ] {
-            assert!(error.contains(fact), "{error}");
-        }
-        assert!(!output.exists());
-    }
+        .assert()
+        .success();
+    assert_eq!(event_stream(&output), event_stream(&expected));
 }
 
 #[test]
-fn resizing_a_release_onto_a_carried_release_cannot_exchange_their_messages() {
+fn resizing_a_release_onto_a_carried_release_can_exchange_their_messages() {
     let dir = tempfile::tempdir().unwrap();
     let input = common::build_note_event_take(
         &dir.path().join("source.mid"),
@@ -2528,16 +2571,21 @@ fn resizing_a_release_onto_a_carried_release_cannot_exchange_their_messages() {
         .arg("-o")
         .arg(&output)
         .assert()
-        .failure()
-        .stderr(predicates::str::contains("t0:c0:p60:s0:n0"))
-        .stderr(predicates::str::contains("t0:c0:p60:s5:n0"))
-        .stderr(predicates::str::contains("tick 20"))
-        .stderr(predicates::str::contains("release message"));
-    assert!(!output.exists());
+        .success();
+    let expected = common::build_note_event_take(
+        &dir.path().join("expected.mid"),
+        &[vec![
+            (0, 0x90, 60, 80),
+            (5, 0x90, 60, 90),
+            (20, 0x80, 60, 99),
+            (20, 0x80, 60, 17),
+        ]],
+    );
+    assert_eq!(event_stream(&output), event_stream(&expected));
 }
 
 #[test]
-fn releases_moved_to_a_new_shared_tick_keep_their_messages() {
+fn the_last_release_moved_to_a_shared_tick_is_placed_first() {
     let dir = tempfile::tempdir().unwrap();
     let input = common::build_note_event_take(
         &dir.path().join("source.mid"),
@@ -2551,38 +2599,26 @@ fn releases_moved_to_a_new_shared_tick_keep_their_messages() {
     let early = r#"{"kind":"resize_note","id":"t0:c0:p60:s0:n0","delta_ticks":20}"#;
     let late = r#"{"kind":"resize_note","id":"t0:c0:p60:s5:n0","delta_ticks":10}"#;
     let output = dir.path().join("output.mid");
-    std::fs::write(&output, b"previous Take").unwrap();
-
-    let swapping = edit_set(dir.path(), "swapping", &format!("{early},{late}"));
-    mid()
-        .arg("apply")
-        .args([&input, &swapping])
-        .arg("-o")
-        .arg(&output)
-        .assert()
-        .failure()
-        .stderr(predicates::str::contains("t0:c0:p60:s0:n0"))
-        .stderr(predicates::str::contains("t0:c0:p60:s5:n0"))
-        .stderr(predicates::str::contains("tick 40"))
-        .stderr(predicates::str::contains("release message"));
-    assert_eq!(std::fs::read(&output).unwrap(), b"previous Take");
-
-    let preserving = edit_set(dir.path(), "preserving", &format!("{late},{early}"));
-    mid()
-        .arg("apply")
-        .args([&input, &preserving])
-        .arg("-o")
-        .arg(&output)
-        .assert()
-        .success();
-    let expected = common::build_note_event_take(
-        &dir.path().join("expected.mid"),
-        &[vec![
-            (0, 0x90, 60, 80),
-            (5, 0x90, 60, 90),
-            (40, 0x80, 60, 17),
-            (40, 0x80, 60, 99),
-        ]],
-    );
-    assert_eq!(event_stream(&output), event_stream(&expected));
+    for (first, second, first_release, second_release) in
+        [(early, late, 99, 17), (late, early, 17, 99)]
+    {
+        let edits = edit_set(dir.path(), "move-releases", &format!("{first},{second}"));
+        mid()
+            .arg("apply")
+            .args([&input, &edits])
+            .arg("-o")
+            .arg(&output)
+            .assert()
+            .success();
+        let expected = common::build_note_event_take(
+            &dir.path().join("expected.mid"),
+            &[vec![
+                (0, 0x90, 60, 80),
+                (5, 0x90, 60, 90),
+                (40, 0x80, 60, first_release),
+                (40, 0x80, 60, second_release),
+            ]],
+        );
+        assert_eq!(event_stream(&output), event_stream(&expected));
+    }
 }

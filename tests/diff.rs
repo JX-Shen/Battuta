@@ -46,6 +46,42 @@ fn list<'a>(diff: &'a Value, field: &str) -> &'a Vec<Value> {
         .unwrap_or_else(|| panic!("{field} is a list"))
 }
 
+#[test]
+fn diff_discloses_the_matched_notes_whose_release_messages_changed_hands() {
+    use common::build_note_event_take;
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let first = (0, 0x90, 60, 80);
+    let second = (5, 0x90, 60, 90);
+    for (early, late, at_twenty, expected) in [
+        (
+            (20, 0x80, 60, 17),
+            (30, 0x80, 60, 99),
+            (20, 0x80, 60, 99),
+            2,
+        ),
+        ((20, 0x80, 60, 0), (30, 0x90, 60, 0), (20, 0x90, 60, 0), 2),
+        ((20, 0x80, 60, 0), (30, 0x80, 60, 0), (20, 0x80, 60, 0), 0),
+    ] {
+        let before = build_note_event_take(
+            &dir.path().join("before.mid"),
+            &[vec![first, second, early, late]],
+        );
+        let after = build_note_event_take(
+            &dir.path().join("after.mid"),
+            &[vec![first, second, at_twenty, early]],
+        );
+        let diff = diff_json(&before, &after, None);
+        let disclosure = if expected == 0 {
+            json!([])
+        } else {
+            json!([{"kind": "release_velocity", "notes_differing": expected}])
+        };
+        assert_eq!(diff["not_compared"], disclosure);
+    }
+}
+
 /// What a changed pairing says, flattened to what a test wants to assert on.
 fn changed(diff: &Value) -> Vec<(String, String, Vec<String>)> {
     list(diff, "changed")

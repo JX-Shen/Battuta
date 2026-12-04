@@ -173,6 +173,77 @@ fn existing_releases_can_change_order_without_changing_the_written_velocities() 
 }
 
 #[test]
+fn a_resize_can_derive_a_same_track_release_message_handoff() {
+    use common::event_stream;
+
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("before.mid");
+    let b = dir.path().join("target.mid");
+    let edits = dir.path().join("derived.json");
+    let replay = dir.path().join("replay.mid");
+    let strikes = [(0, 0x90, 60, 40), (5, 0x90, 60, 60)];
+    build_note_event_take(
+        &a,
+        &[vec![
+            strikes[0],
+            strikes[1],
+            (20, 0x80, 60, 17),
+            (30, 0x80, 60, 99),
+        ]],
+    );
+    build_note_event_take(
+        &b,
+        &[vec![
+            strikes[0],
+            strikes[1],
+            (20, 0x80, 60, 99),
+            (20, 0x80, 60, 17),
+        ]],
+    );
+    derive(&a, &b, &edits).success();
+    mid()
+        .arg("apply")
+        .args([&a, &edits])
+        .arg("-o")
+        .arg(&replay)
+        .assert()
+        .success();
+    assert_eq!(event_stream(&replay), event_stream(&b));
+}
+
+#[test]
+fn a_move_and_transposition_of_a_zero_duration_note_can_be_derived() {
+    use common::event_stream;
+
+    let dir = tempfile::tempdir().unwrap();
+    let before = build_note_event_take(
+        &dir.path().join("before.mid"),
+        &[vec![(0, 0x90, 60, 82), (0, 0x80, 60, 37)]],
+    );
+    let target = build_note_event_take(
+        &dir.path().join("target.mid"),
+        &[vec![(120, 0x90, 61, 82), (120, 0x80, 61, 37)]],
+    );
+    let edits = dir.path().join("derived.json");
+    let replay = dir.path().join("replay.mid");
+    mid()
+        .arg("derive")
+        .args([&before, &target])
+        .args(["--tolerance", "120", "-o"])
+        .arg(&edits)
+        .assert()
+        .success();
+    mid()
+        .arg("apply")
+        .args([&before, &edits])
+        .arg("-o")
+        .arg(&replay)
+        .assert()
+        .success();
+    assert_eq!(event_stream(&replay), event_stream(&target));
+}
+
+#[test]
 fn existing_releases_can_change_order_when_independent_strikes_commute() {
     use common::event_stream;
 

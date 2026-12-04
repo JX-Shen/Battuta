@@ -1,6 +1,6 @@
 use crate::controller::{FIRST_CHANNEL_MODE, RESET_ALL_CONTROLLERS};
 use crate::error::{Error, Result};
-use crate::note::{Note, NoteId, NoteRelease};
+use crate::note::{Note, NoteId};
 use crate::reading::{Candidate, Reading, Timeline};
 use crate::take::Take;
 use crate::track::{invalid_track_ends, ChannelState, Placement, Rewrite, Stated, Statement};
@@ -473,8 +473,6 @@ pub(crate) fn apply_checked(
             track: note.track,
             on: note.on_event,
             off: note.off_event,
-            release: note.release(),
-            source: Some((note.pitch, note.start + note.duration)),
         })
         .collect();
 
@@ -508,12 +506,23 @@ pub(crate) fn apply_checked(
     if shared_timeline {
         stay_rankable(&tracks, &smf, allowed, conflict)?;
     }
+    let same_tick_strikes: BTreeMap<_, _> = sounding
+        .iter()
+        .filter(|note| {
+            let track = &tracks[note.track];
+            track.holds(note.on) && track.tick(note.on) == track.tick(note.off)
+        })
+        .map(|note| ((note.track, note.off), note.on))
+        .collect();
     for (number, track) in tracks.iter().enumerate() {
-        track.stay_placed(number, conflict)?;
+        track.stay_placed(
+            number,
+            |release| same_tick_strikes.get(&(number, release)).copied(),
+            conflict,
+        )?;
     }
 
     let mut origins: Origins = Vec::with_capacity(tracks.len());
-    let mut slots = Vec::with_capacity(tracks.len());
     smf.tracks = tracks
         .into_iter()
         .zip(&smf.tracks)
@@ -526,7 +535,6 @@ pub(crate) fn apply_checked(
                     .chain([None])
                     .collect(),
             );
-            slots.push(indices);
             Ok(events)
         })
         .collect::<Result<_>>()?;
@@ -536,7 +544,6 @@ pub(crate) fn apply_checked(
     }
     let found = result.notes()?;
     let by_id: BTreeMap<_, _> = found.iter().map(|note| (&note.id, note)).collect();
-    let by_release: BTreeMap<_, _> = expected.iter().map(|note| (note.off, note)).collect();
     for wanted in &expected {
         match by_id.get(&wanted.id) {
             None => conflict(Error::NoteEventsLost(wanted.id.to_string()))?,
@@ -545,24 +552,6 @@ pub(crate) fn apply_checked(
                     id: wanted.id.to_string(),
                     expected: wanted.tick,
                     actual: actual.start + actual.duration,
-                })?;
-            }
-            Some(actual)
-                if wanted
-                    .release
-                    .is_some_and(|release| release != actual.release()) =>
-            {
-                let slot = slots[actual.track][actual.off_event];
-                let other = by_release.get(&(actual.track, slot)).copied();
-                // Preserve the release exchange within a same-Tick strike
-                // stack that #120's Groove replay reads back.
-                if other.is_some_and(|note| note.start == wanted.start) {
-                    continue;
-                }
-                conflict(Error::NoteReleaseMessageChanged {
-                    id: wanted.id.clone(),
-                    other: other.map(|note| note.id.clone()),
-                    tick: wanted.tick,
                 })?;
             }
             _ => {}
@@ -637,9 +626,6 @@ struct NoteSlots {
     track: usize,
     on: usize,
     off: usize,
-    release: NoteRelease,
-    /// The original pitch and release Tick, when the Take already held the note.
-    source: Option<(u8, u32)>,
 }
 
 /// What a note-off can name, and so the group inside which two notes can be
@@ -655,25 +641,20 @@ struct Addressed {
 /// its Tick, and the Tick its release falls on.
 ///
 /// The strike carries its rank because two notes struck together still begin
-/// in an order. The release carries its slot and complete message (#133).
+/// in an order.
 struct Sounding {
     strike: (u32, i64),
     released: u32,
-    off: usize,
-    release: NoteRelease,
-    source: Option<(u8, u32)>,
 }
 
 struct ExpectedNote {
     id: NoteId,
-    start: u32,
     tick: u32,
-    off: (usize, usize),
-    release: Option<NoteRelease>,
 }
 
 /// Check note order and collect the expected releases. The reread checks
-/// every release Tick and the messages at newly shared addresses (#77, #133).
+/// every release Tick (#77). A release message can change hands at that Tick
+/// and `diff` reports it (#133).
 ///
 /// A note-off names a channel and a pitch, never the note-on it ends, so a
 /// reader hands the first release to the earliest note of that channel and pitch
@@ -710,30 +691,12 @@ fn stay_distinct(
             .push(Sounding {
                 strike: track.place(note.on),
                 released: track.tick(note.off),
-                off: note.off,
-                release: note.release,
-                source: note.source,
             });
     }
 
     let mut expected = Vec::new();
     for (addressed, mut notes) in grouped {
         notes.sort_by_key(|note| note.strike);
-        // Read back the messages at a newly keyed or newly shared release
-        // address. Releases that already shared a Tick keep that history (#133).
-        let mut source_ends = BTreeMap::new();
-        let mut introduced_ends = BTreeSet::new();
-        for note in &notes {
-            let same_source = match note.source {
-                Some((pitch, tick)) if pitch == addressed.pitch => {
-                    *source_ends.entry(note.released).or_insert(tick) == tick
-                }
-                _ => false,
-            };
-            if !same_source {
-                introduced_ends.insert(note.released);
-            }
-        }
         // Struck in this order, they have to be released in it too: a reader
         // hands the first release to the earliest note still sounding, so one
         // that began first and ends last would be handed the shorter length.
@@ -776,11 +739,7 @@ fn stay_distinct(
                     note.strike.0,
                     occurrence,
                 ),
-                start: note.strike.0,
                 tick: releases.next().unwrap_or(note.released),
-                off: (addressed.track, note.off),
-                release: (!inverted && introduced_ends.contains(&note.released))
-                    .then_some(note.release),
             });
         }
     }
@@ -1164,14 +1123,6 @@ fn change_note(track: &mut Rewrite, change: Change, note: &Note) -> Result<()> {
     }
     let lost = || Error::NoteEventsLost(note.id.to_string());
 
-    /// A note's two events, with the placement for each when it moves.
-    fn both_events(note: &Note) -> [(usize, Placement); 2] {
-        [
-            (note.on_event, Placement::Strike),
-            (note.off_event, Placement::Release),
-        ]
-    }
-
     match change {
         Change::Velocity(velocity) => {
             let velocity = midi_value(velocity, 127)
@@ -1202,7 +1153,12 @@ fn change_note(track: &mut Rewrite, change: Change, note: &Note) -> Result<()> {
                 track.set_key(note.off_event, pitch).ok_or_else(lost)?;
                 // A strike enters a different occurrence address. Its release
                 // keeps the written place at the same Tick (#143).
-                track.place_again(note.on_event, Placement::Strike);
+                let strike = if track.tick(note.on_event) == track.tick(note.off_event) {
+                    Placement::TransposedZeroDurationStrike
+                } else {
+                    Placement::Strike
+                };
+                track.place_again(note.on_event, strike);
             }
         }
 
@@ -1210,17 +1166,26 @@ fn change_note(track: &mut Rewrite, change: Change, note: &Note) -> Result<()> {
         // delta times around them are re-derived at the end, from Ticks: nothing
         // here touches a neighbour.
         Change::Move(delta_ticks) => {
-            for (index, placement) in both_events(note) {
+            let destination = |index| {
                 let landed = i128::from(track.tick(index)) + i128::from(delta_ticks);
-                let tick = u32::try_from(landed).map_err(|_| Error::MoveOutOfRange {
+                u32::try_from(landed).map_err(|_| Error::MoveOutOfRange {
                     id: note.id.to_string(),
                     delta_ticks,
                     landed,
-                })?;
-                if tick != track.tick(index) {
-                    track.set_tick(index, tick);
-                    track.place_again(index, placement);
-                }
+                })
+            };
+            let start = destination(note.on_event)?;
+            let end = destination(note.off_event)?;
+            if start != track.tick(note.on_event) {
+                track.set_tick(note.on_event, start);
+                track.place_again(note.on_event, Placement::Strike);
+                track.set_tick(note.off_event, end);
+                let release = if start == end {
+                    Placement::ReleaseAfterStrike(note.on_event)
+                } else {
+                    Placement::Release
+                };
+                track.place_again(note.off_event, release);
             }
         }
 
@@ -1302,8 +1267,6 @@ fn add(tracks: &mut [Rewrite], new: NewNote) -> Result<NoteSlots> {
     let track = &mut tracks[index];
     Ok(NoteSlots {
         track: index,
-        release: NoteRelease::NoteOff { velocity: 0 },
-        source: None,
         on: track.push(
             start,
             on_channel(MidiMessage::NoteOn {

@@ -294,16 +294,8 @@ fn combine_reporting(
     // Replay checked the common Take and both Alternatives above. The
     // coordinated pass constructs the events before their final order is
     // known. Read back their release messages after that order is set (#133).
-    let (built, origins) = apply_checked(
-        common,
-        &EditSet { edits: coordinated },
-        &[],
-        &mut |error| match error {
-            Error::NoteReleaseMessageChanged { .. } => Ok(()),
-            error => Err(error),
-        },
-    )
-    .map_err(core_invalid)?;
+    let (built, origins) = apply_checked(common, &EditSet { edits: coordinated }, &[], &mut Err)
+        .map_err(core_invalid)?;
 
     let release_of: HashMap<usize, At> = notes
         .iter()

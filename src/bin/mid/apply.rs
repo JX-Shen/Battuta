@@ -148,6 +148,8 @@ use std::path::PathBuf;
 /// the Tick where the next note of its pitch is struck releases first and leaves
 /// that strike sounding; it does not renumber anything, a release having no
 /// occurrence index of its own.
+/// When a zero-duration note moves, its own strike arrives with its release
+/// and stays before it.
 ///
 /// Refused rather than guessed at:
 ///
