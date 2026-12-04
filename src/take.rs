@@ -318,20 +318,22 @@ impl Take {
         Ok(())
     }
 
-    fn chunks(&self) -> Result<midly::TrackIter<'_>> {
-        midly::parse(&self.bytes)
-            .map(|(_, tracks)| tracks)
-            .map_err(|source| Error::Malformed {
-                path: self.described_path(),
-                source,
-            })
+    /// The declared track count and the remaining SMF chunks.
+    fn file_layout(&self) -> Result<(usize, &[u8])> {
+        let (_, tracks) = midly::parse(&self.bytes).map_err(|source| Error::Malformed {
+            path: self.described_path(),
+            source,
+        })?;
+        // Before iteration, midly's hint is the count stated in MThd.
+        Ok((tracks.size_hint().0, tracks.unread()))
+    }
+
+    pub(crate) fn declared_track_count(&self) -> Result<usize> {
+        self.file_layout().map(|(declared, _)| declared)
     }
 
     fn check_file(&self) -> Result<Option<Truncated>> {
-        let tracks = self.chunks()?;
-        // Before iteration, midly's hint is the count stated in MThd.
-        let declared = tracks.size_hint().0;
-        let mut chunks = tracks.unread();
+        let (declared, mut chunks) = self.file_layout()?;
         let mut found = 0;
         let mut truncated_track = None;
         while let Some((header, data)) = chunks.split_first_chunk::<8>() {
@@ -472,11 +474,7 @@ impl Take {
         write_atomically(path, &self.bytes)
     }
 
-    /// The Take's bytes, for the one writer that must not use `write`.
-    ///
-    /// `temporary` writes into a file it has already registered for removal, so
-    /// it cannot have the new-file-and-rename that `write` performs — see the
-    /// reason at the call site.
+    /// The original file bytes, used to attribute a render to its source.
     pub(crate) fn bytes(&self) -> &[u8] {
         &self.bytes
     }

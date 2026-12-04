@@ -1,7 +1,7 @@
 //! Files written where nothing will find them afterwards.
 //!
-//! `mid play --bars` hands FluidSynth a passage cut out of the user's Take, and
-//! `mid render` has FluidSynth write a WAV that is not yet the one asked for.
+//! A synthesiser reads private copies of its Take and SoundFont. A render
+//! writes its WAV to a separate file until it is ready to publish.
 //! Each file is an implementation detail of its command: it is never presented
 //! as anybody's file, and it must not exist once the command is over. Not after
 //! success, not after a failure, and not after the Ctrl-C that — because `play`
@@ -18,11 +18,13 @@
 use crate::error::{Error, Result};
 use crate::take::Take;
 use std::ffi::CString;
+use std::fs::File;
 use std::io;
+use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdout, Command, ExitStatus};
+use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, Ordering};
 use std::sync::Once;
@@ -43,12 +45,23 @@ impl TemporaryFile {
     /// clean up. Removal becomes this type's own job rather than
     /// `NamedTempFile`'s, so that one owner decides when it happens and in what
     /// order.
-    fn owning(file: tempfile::NamedTempFile) -> std::io::Result<TemporaryFile> {
-        let (_, path) = file.keep().map_err(|failed| failed.error)?;
-        Ok(TemporaryFile {
+    fn owning(file: tempfile::NamedTempFile) -> io::Result<(TemporaryFile, File)> {
+        let (file, path) = file.keep().map_err(|failed| failed.error)?;
+        let temporary = TemporaryFile {
             slot: remember(&path),
             path,
-        })
+        };
+        Ok((temporary, file))
+    }
+
+    /// A private file and its writer, registered before any data is written.
+    pub(crate) fn private(prefix: &str, suffix: &str) -> io::Result<(TemporaryFile, File)> {
+        install();
+        let file = tempfile::Builder::new()
+            .prefix(prefix)
+            .suffix(suffix)
+            .tempfile()?;
+        Self::owning(file)
     }
 
     /// An empty file beside `destination`, for something to be written into
@@ -67,7 +80,7 @@ impl TemporaryFile {
             .prefix(".battuta-writing-")
             .suffix(suffix)
             .tempfile_in(directory)?;
-        TemporaryFile::owning(file)
+        Self::owning(file).map(|(temporary, _)| temporary)
     }
 
     pub(crate) fn path(&self) -> &Path {
@@ -91,29 +104,20 @@ pub(crate) struct TemporaryTake {
 }
 
 impl TemporaryTake {
-    /// Write a Take somewhere temporary and take responsibility for its going.
-    pub(crate) fn holding(take: &Take) -> Result<TemporaryTake> {
-        install();
-        let file = tempfile::Builder::new()
-            .prefix("battuta-passage-")
-            .suffix(".mid")
-            .tempfile()
-            .map_err(Error::PassageUnwritable)?;
-        let temporary = TemporaryTake {
-            file: TemporaryFile::owning(file).map_err(Error::PassageUnwritable)?,
+    /// Encode the checked event stream as a bare SMF for the Rig (#132).
+    pub(crate) fn holding(take: &Take, passage: Option<&Take>) -> Result<TemporaryTake> {
+        let failed = |source| match passage {
+            Some(_) => Error::PassageUnwritable(source),
+            None => Error::TakeSnapshotUnwritable {
+                path: take.described_path(),
+                source,
+            },
         };
-        // Written *into* the registered file, which is the one place in this
-        // crate that must not use `Take::write`. That writes a new file beside
-        // the destination and renames it on, which is right for a Take somebody
-        // keeps and wrong here: this path is on the handler's list and the
-        // intermediate file would not be, so a signal landing mid-write would
-        // remove the registered path and leave the other behind.
-        //
-        // Creating the file and filling it are one condition with one remedy,
-        // and the user is never told this file's name: it is not a file they
-        // have, so it is not a file they can go and fix.
-        std::fs::write(temporary.path(), take.bytes()).map_err(Error::PassageUnwritable)?;
-        Ok(temporary)
+        let smf = passage.unwrap_or(take).smf()?;
+        let (file, writer) = TemporaryFile::private("battuta-take-", ".mid").map_err(failed)?;
+        // Write into the registered file so an interruption removes it.
+        smf.write_std(writer).map_err(failed)?;
+        Ok(TemporaryTake { file })
     }
 
     pub(crate) fn path(&self) -> &Path {
@@ -142,8 +146,9 @@ impl Drop for TemporaryFile {
 
 /// How many temporary files may be outstanding at once.
 ///
-/// `mid play` holds one at most, and `mid render` two. The room for eight is for a library consumer
-/// auditioning passages on several threads; one that wanted more would still
+/// Playback holds a Take and SoundFont. Rendering also holds the unfinished WAV.
+/// The room for eight is also available to library consumers auditioning on
+/// several threads. More files would still
 /// get its files removed on the way out, just not by a signal. The number is
 /// part of what #4 promises rather than a detail behind it, which is why
 /// growing it is not the answer to a consumer that needs more.
@@ -280,6 +285,19 @@ pub(crate) struct Synthesiser {
 }
 
 impl Synthesiser {
+    /// Keep the synthesiser's console output on the diagnostic stream.
+    pub(crate) fn start(args: Vec<PathBuf>) -> Result<Self> {
+        let diagnostics = io::stderr()
+            .as_fd()
+            .try_clone_to_owned()
+            .map_err(Error::FluidsynthUnusable)?;
+        Self::spawn(
+            Command::new("fluidsynth")
+                .args(args)
+                .stdout(Stdio::from(diagnostics)),
+        )
+    }
+
     pub(crate) fn spawn(command: &mut Command) -> Result<Self> {
         install();
         let mut slot = None;

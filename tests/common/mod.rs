@@ -361,6 +361,8 @@ pub struct FakeFluidsynth {
     pub log: PathBuf,
     /// A copy of the Take the fake was given, taken while it still existed.
     pub handed: PathBuf,
+    /// A copy of the SoundFont the fake was given.
+    pub bank: PathBuf,
     /// What the fake writes when it is asked to render to a file with `-F`.
     /// Absent until a test writes it, and then the fake writes nothing.
     pub renders: PathBuf,
@@ -371,41 +373,52 @@ pub struct FakeFluidsynth {
 pub const FAKE_FLUIDSYNTH_VERSION: &str = "0.0.0-fake";
 
 pub fn fake_fluidsynth(dir: &Path) -> FakeFluidsynth {
-    fake(dir, "exit 0")
+    fake(dir, FAKE_FLUIDSYNTH_VERSION, "exit 0")
+}
+
+pub fn chatty_fake_fluidsynth(dir: &Path) -> FakeFluidsynth {
+    fake(dir, FAKE_FLUIDSYNTH_VERSION, "echo fixture-config-ready")
+}
+
+pub fn versioned_fake_fluidsynth(dir: &Path, version: &str) -> FakeFluidsynth {
+    fake(dir, version, "exit 0")
 }
 
 /// A fake that keeps "playing" instead of returning, so that a test can catch
 /// `mid` in the middle of an audition — which is where an interrupt lands.
 pub fn lingering_fake_fluidsynth(dir: &Path) -> FakeFluidsynth {
-    fake(dir, "exec /bin/sleep 30")
+    fake(dir, FAKE_FLUIDSYNTH_VERSION, "exec /bin/sleep 30")
 }
 
 /// A fake that does everything the ordinary one does and then fails.
 pub fn failing_fake_fluidsynth(dir: &Path) -> FakeFluidsynth {
-    fake(dir, "exit 1")
+    fake(dir, FAKE_FLUIDSYNTH_VERSION, "exit 1")
 }
 
 /// Absolute paths for `/bin/cp` and `/bin/sleep`: the child's PATH is the
 /// fake's own directory alone, so that `fluidsynth` can only be the fake and
 /// nothing else is reachable on it.
-fn fake(dir: &Path, last_act: &str) -> FakeFluidsynth {
+fn fake(dir: &Path, version: &str, last_act: &str) -> FakeFluidsynth {
     let bin_dir = dir.join("bin");
     std::fs::create_dir_all(&bin_dir).expect("scratch dir is writable");
     let log = dir.join("fluidsynth-argv");
     let handed = dir.join("handed.mid");
+    let bank = dir.join("handed.sf2");
     let renders = dir.join("fake-render.wav");
     // `--version` is answered and nothing else done, so that the argv logged
     // is always the call that sounds or renders the Take.
     let script = format!(
         "#!/bin/sh\n\
-         if [ \"$1\" = --version ]; then echo 'FluidSynth runtime version {FAKE_FLUIDSYNTH_VERSION}'; exit 0; fi\n\
+         if [ \"$1\" = --version ]; then echo 'FluidSynth runtime version {version}'; exit 0; fi\n\
          wav=\n\
-         for arg in \"$@\"; do [ \"$previous\" = -F ] && wav=\"$arg\"; previous=\"$arg\"; last=\"$arg\"; done\n\
+         for arg in \"$@\"; do [ \"$last\" = -F ] && wav=\"$arg\"; soundfont=\"$last\"; last=\"$arg\"; done\n\
          /bin/cp \"$last\" \"{}\"\n\
+         /bin/cp \"$soundfont\" \"{}\"\n\
          [ -n \"$wav\" ] && [ -f \"{}\" ] && /bin/cp \"{}\" \"$wav\"\n\
          printf '%s\\n' \"$@\" > \"{}\"\n\
          {last_act}\n",
         handed.display(),
+        bank.display(),
         renders.display(),
         renders.display(),
         log.display()
@@ -417,6 +430,7 @@ fn fake(dir: &Path, last_act: &str) -> FakeFluidsynth {
         dir: bin_dir,
         log,
         handed,
+        bank,
         renders,
     }
 }
@@ -435,8 +449,7 @@ pub fn empty_path(dir: &Path) -> PathBuf {
     empty
 }
 
-/// A file standing in for a soundfont. Rig resolution only checks that the path
-/// exists — FluidSynth is the fake, so nothing ever opens this.
+/// Bytes a fake synthesiser will accept in place of a SoundFont.
 pub fn fake_soundfont(path: &Path) -> PathBuf {
     std::fs::write(path, b"not a soundfont").expect("scratch file is writable");
     path.to_path_buf()

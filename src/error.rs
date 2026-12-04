@@ -785,6 +785,37 @@ pub enum Error {
     #[error("the Rig's soundfont {0} does not exist")]
     RigMissing(PathBuf),
 
+    #[error("the Rig's soundfont {0} is a MIDI file. Choose a SoundFont for the Rig.")]
+    SoundfontIsMidi(PathBuf),
+
+    #[error("cannot prepare a private copy of the Take {path}: {source}")]
+    TakeSnapshotUnwritable {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("cannot prepare a private copy of the Rig's soundfont {path}: {source}")]
+    SoundfontSnapshot {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("{path} declares {declared} tracks and contains {actual}. The Rig needs the written count to match the Take.")]
+    RigTrackCount {
+        path: PathBuf,
+        declared: usize,
+        actual: usize,
+    },
+
+    #[error("{path} contains {tracks} tracks. FluidSynth {version} cannot load that track count.")]
+    RigCannotReadTrackCount {
+        path: PathBuf,
+        tracks: usize,
+        version: String,
+    },
+
     #[error(
         "the passage could not be written to a temporary file: {0}. A Bar range is played from \
          a temporary Take, never from one written beside your own files, so playing one needs a \
@@ -809,8 +840,8 @@ pub enum Error {
     RenderOverInput { output: PathBuf, input: PathBuf },
 
     #[error(
-        "`fluidsynth --version` did not say which version it is, so a rendered file could not \
-         say what made it. It answered: {0:?}"
+        "`fluidsynth --version` did not say which version it is, so battuta could not \
+         identify the runtime in use. It answered: {0:?}"
     )]
     FluidsynthVersionUnreadable(String),
 
@@ -819,6 +850,9 @@ pub enum Error {
          attribute and nothing has been written to {0}."
     )]
     RenderNotWav(PathBuf),
+
+    #[error("fluidsynth wrote an incomplete WAV for {0}: the RIFF or chunk lengths disagree with the file size.")]
+    RenderIncompleteWav(PathBuf),
 }
 
 fn edit_outside_combination(side: usize, take: &Path, edit: usize, kind: Option<&str>) -> String {

@@ -1,10 +1,16 @@
 use crate::bars::BarRange;
 use crate::error::{Error, Result};
 use crate::take::Take;
-use crate::temporary::{Synthesiser, TemporaryTake};
+use crate::temporary::{Synthesiser, TemporaryFile, TemporaryTake};
+use crate::track::invalid_track_ends;
 use serde::Serialize;
+use std::fs::File;
+use std::io::{self, Cursor, Read};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+
+// The audited FluidSynth 2.6.0 build loses the track count at 128 (#132).
+const FLUIDSYNTH_2_6_0_MAX_TRACKS: usize = 127;
 
 /// The apparatus a Take is heard through. In V0 that is one soundfont for the
 /// whole Piece; the name is `Rig` rather than `Soundfont` because V1's named
@@ -24,6 +30,12 @@ impl Rig {
     /// audition unattributable, and an unattributable audition is an aesthetic
     /// judgement that is wrong without anyone being able to tell.
     pub fn resolve(flag: Option<PathBuf>) -> Result<Rig> {
+        let rig = Self::select(flag)?;
+        rig.open_soundfont()?;
+        Ok(rig)
+    }
+
+    pub(crate) fn select(flag: Option<PathBuf>) -> Result<Rig> {
         let soundfont = flag
             .or_else(|| std::env::var_os(SOUNDFONT_ENV).map(PathBuf::from))
             .filter(|path| !path.as_os_str().is_empty())
@@ -32,6 +44,37 @@ impl Rig {
             return Err(Error::RigMissing(soundfont));
         }
         Ok(Rig { soundfont })
+    }
+
+    fn open_soundfont(&self) -> Result<impl Read> {
+        let read = |source| Error::Read {
+            path: self.soundfont.clone(),
+            source,
+        };
+        let mut file = File::open(&self.soundfont).map_err(read)?;
+        let mut header = Vec::new();
+        (&mut file)
+            .take(12)
+            .read_to_end(&mut header)
+            .map_err(read)?;
+        if header.starts_with(b"MThd")
+            || (header.starts_with(b"RIFF") && header.get(8..12) == Some(b"RMID"))
+        {
+            return Err(Error::SoundfontIsMidi(self.soundfont.clone()));
+        }
+        Ok(Cursor::new(header).chain(file))
+    }
+
+    pub(crate) fn snapshot(&self) -> Result<TemporaryFile> {
+        let mut source = self.open_soundfont()?;
+        let unwritable = |source| Error::SoundfontSnapshot {
+            path: self.soundfont.clone(),
+            source,
+        };
+        let (snapshot, mut writer) =
+            TemporaryFile::private("battuta-soundfont-", ".sf2").map_err(unwritable)?;
+        io::copy(&mut source, &mut writer).map_err(unwritable)?;
+        Ok(snapshot)
     }
 
     /// The command line handed to FluidSynth — the whole of what playback does.
@@ -85,7 +128,7 @@ pub struct Audition {
 }
 
 /// Check the source Take before preparing anything for playback or rendering.
-pub(crate) fn take_for_rig(path: &Path) -> Result<Take> {
+pub(crate) fn take_for_rig(path: &Path) -> Result<(Take, usize)> {
     let take = Take::read(path)?;
     take.require_complete()?;
     let smf = take.smf()?;
@@ -108,7 +151,39 @@ pub(crate) fn take_for_rig(path: &Path) -> Result<Take> {
             }
         }
     }
-    Ok(take)
+    let declared = take.declared_track_count()?;
+    let actual = smf.tracks.len();
+    if actual != declared {
+        return Err(Error::RigTrackCount {
+            path: path.to_path_buf(),
+            declared,
+            actual,
+        });
+    }
+    if matches!(smf.header.timing, midly::Timing::Timecode(..)) {
+        return Err(Error::NotMetrical {
+            path: path.to_path_buf(),
+        });
+    }
+    if let Some((track, tick)) = invalid_track_ends(&smf).next() {
+        return Err(Error::InvalidTrackEnd {
+            path: path.to_path_buf(),
+            track,
+            tick,
+        });
+    }
+    Ok((take, actual))
+}
+
+pub(crate) fn check_track_count(path: &Path, tracks: usize, version: &str) -> Result<()> {
+    if version == "2.6.0" && tracks > FLUIDSYNTH_2_6_0_MAX_TRACKS {
+        return Err(Error::RigCannotReadTrackCount {
+            path: path.to_path_buf(),
+            tracks,
+            version: version.to_string(),
+        });
+    }
+    Ok(())
 }
 
 /// The whole of `mid play`: resolve the Rig, hand the Take to FluidSynth, and
@@ -136,19 +211,22 @@ pub fn play(
     disclose: &mut dyn FnMut(&Rig),
 ) -> Result<Audition> {
     // The Take's format and the requested passage are decided before the Rig.
-    let parsed = take_for_rig(take)?;
+    let (parsed, tracks) = take_for_rig(take)?;
     let passage = bars.map(|bars| parsed.passage(bars)).transpose()?;
-    let rig = Rig::resolve(rig)?;
-
-    // Written out only now that there is something to play it through, and
-    // written where nothing will find it afterwards.
-    let passage = passage
-        .map(|passage| TemporaryTake::holding(&passage))
-        .transpose()?;
-    let heard = passage.as_ref().map_or(take, TemporaryTake::path);
-
-    let mut child =
-        Synthesiser::spawn(Command::new("fluidsynth").args(rig.fluidsynth_args(heard)))?;
+    let rig = Rig::select(rig)?;
+    let input = TemporaryTake::holding(&parsed, passage.as_ref())?;
+    let soundfont = rig.snapshot()?;
+    if tracks > FLUIDSYNTH_2_6_0_MAX_TRACKS {
+        match fluidsynth_version() {
+            Ok(version) => check_track_count(take, tracks, &version)?,
+            Err(Error::FluidsynthVersionUnreadable(_)) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let snapshot_rig = Rig {
+        soundfont: soundfont.path().to_path_buf(),
+    };
+    let mut child = Synthesiser::start(snapshot_rig.fluidsynth_args(input.path()))?;
 
     // Disclosed only once FluidSynth has actually started, so what the caller
     // is told is which Rig was used rather than which one would have been.
@@ -159,12 +237,36 @@ pub fn play(
         return Err(Error::FluidsynthFailed(status));
     }
 
-    // The Take named is the user's, never the temporary one: the passage is a
-    // detail of how it was played, not a file anybody has. `passage` is dropped
-    // on the way out of this function, and the temporary Take with it.
+    // The receipt names the original Take and Rig.
     Ok(Audition {
         take: take.to_path_buf(),
         bars,
         rig: rig.soundfont,
     })
+}
+
+/// The version FluidSynth states for itself at run time.
+///
+/// The runtime version named by the synthesiser on PATH.
+pub(crate) fn fluidsynth_version() -> Result<String> {
+    let mut child = Synthesiser::spawn(
+        Command::new("fluidsynth")
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null()),
+    )?;
+    let mut answered = Vec::new();
+    child
+        .stdout()
+        .expect("FluidSynth stdout is piped")
+        .read_to_end(&mut answered)
+        .map_err(Error::FluidsynthUnusable)?;
+    child.wait().map_err(Error::FluidsynthUnusable)?;
+    let text = String::from_utf8_lossy(&answered).into_owned();
+    text.lines()
+        .find_map(|line| line.split_once("runtime version "))
+        .and_then(|(_, rest)| rest.split_whitespace().next())
+        .map(str::to_string)
+        .ok_or(Error::FluidsynthVersionUnreadable(text))
 }

@@ -1,6 +1,7 @@
 mod common;
 
 use common::{fake_fluidsynth, mid, FIXTURE};
+use std::path::Path;
 
 #[test]
 fn hands_the_take_and_the_rig_to_fluidsynth() {
@@ -18,16 +19,39 @@ fn hands_the_take_and_the_rig_to_fluidsynth() {
 
     let argv = std::fs::read_to_string(&fake.log).expect("the fake was invoked");
     let argv: Vec<&str> = argv.lines().collect();
+    assert_eq!(&argv[..3], ["-i", "-n", "-q"]);
+    assert_eq!(argv.len(), 5);
+    let handed = Path::new(argv[4]);
+    let bank = Path::new(argv[3]);
+    assert_ne!(handed, Path::new(FIXTURE));
+    assert_ne!(bank, soundfont);
     assert_eq!(
-        argv,
-        vec![
-            "-i",
-            "-n",
-            "-q",
-            soundfont.to_str().expect("path is UTF-8"),
-            FIXTURE
-        ]
+        common::event_stream(&fake.handed),
+        common::event_stream(Path::new(FIXTURE))
     );
+    assert_eq!(
+        std::fs::read(&fake.bank).unwrap(),
+        std::fs::read(&soundfont).unwrap()
+    );
+    assert!(!handed.exists());
+    assert!(!bank.exists());
+}
+
+#[test]
+fn play_keeps_synthesiser_output_out_of_the_json_document() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = common::chatty_fake_fluidsynth(dir.path());
+    let rig = common::fake_soundfont(&dir.path().join("chosen.sf2"));
+    let output = mid()
+        .args(["play", FIXTURE, "--json", "--rig"])
+        .arg(&rig)
+        .env("PATH", &fake.dir)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let audition: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(audition["rig"], serde_json::json!(rig));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("fixture-config-ready"));
 }
 
 /// Every audition is attributable. The disclosure goes to stderr so that it can

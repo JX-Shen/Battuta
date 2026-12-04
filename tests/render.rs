@@ -107,6 +107,7 @@ struct Render {
     /// What the synthesiser received; empty when it was never reached.
     argv: Vec<String>,
     handed: PathBuf,
+    handed_bank: PathBuf,
     /// The fake's own output, as it wrote it.
     written: Vec<u8>,
     soundfont: PathBuf,
@@ -169,6 +170,7 @@ fn render_writing(
             .map(str::to_string)
             .collect(),
         handed: fake.handed,
+        handed_bank: fake.bank,
         written,
         soundfont: soundfont.unwrap_or(Path::new("")).to_path_buf(),
         output,
@@ -195,7 +197,7 @@ fn hands_fluidsynth_what_play_hands_it_and_the_file_to_write() {
     let rendered = render(dir.path(), &[FIXTURE]);
     assert!(rendered.output.status.success(), "{}", rendered.stderr());
 
-    let soundfont = rendered.soundfont.to_str().unwrap();
+    let soundfont = Path::new(&rendered.argv[7]);
     let wav = PathBuf::from(&rendered.argv[4]);
     assert_eq!(
         rendered.argv,
@@ -207,13 +209,17 @@ fn hands_fluidsynth_what_play_hands_it_and_the_file_to_write() {
             &rendered.argv[4],
             "-T",
             "wav",
-            soundfont,
+            &rendered.argv[7],
             &rendered.argv[8]
         ]
     );
+    assert_ne!(soundfont, rendered.soundfont);
+    assert_eq!(sha256(&rendered.handed_bank), sha256(&rendered.soundfont));
+    assert!(!soundfont.exists(), "temporary SoundFont survived render");
+    assert_ne!(Path::new(&rendered.argv[8]), Path::new(FIXTURE));
     assert_eq!(
-        std::fs::read(&rendered.handed).unwrap(),
-        std::fs::read(FIXTURE).unwrap()
+        common::event_stream(&rendered.handed),
+        common::event_stream(Path::new(FIXTURE))
     );
     assert!(
         !Path::new(&rendered.argv[8]).exists(),
@@ -287,8 +293,7 @@ fn a_passage_is_handed_over_as_play_hands_it_and_named_in_the_file() {
     );
 }
 
-/// What `mid` controls is the same both times: the arguments, and the file it
-/// makes of what FluidSynth wrote. No timestamp, nothing random.
+/// Compare the options, the handed input bytes and the attributed WAV across runs.
 #[test]
 fn rendering_one_take_twice_writes_one_file_twice() {
     let first = tempfile::tempdir().expect("temp dir");
@@ -309,7 +314,7 @@ fn rendering_one_take_twice_writes_one_file_twice() {
     assert!(a.output.status.success() && b.output.status.success());
     let without_temporary_names = |argv: &[String]| {
         let mut argv = argv.to_vec();
-        argv.pop();
+        argv.truncate(7);
         argv.remove(4);
         argv
     };
@@ -320,6 +325,10 @@ fn rendering_one_take_twice_writes_one_file_twice() {
     assert_eq!(
         std::fs::read(&a.handed).unwrap(),
         std::fs::read(&b.handed).unwrap()
+    );
+    assert_eq!(
+        std::fs::read(&a.handed_bank).unwrap(),
+        std::fs::read(&b.handed_bank).unwrap()
     );
     assert_eq!(a.rendered(), b.rendered());
 }
@@ -362,6 +371,18 @@ fn the_json_payload_carries_the_rig_and_the_attribution() {
 }
 
 /// No Rig, no render, in the words `play` uses — and nothing written.
+#[test]
+fn render_keeps_synthesiser_output_out_of_the_json_document() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = common::fake_soundfont(&dir.path().join("chosen.sf2"));
+    let fake = common::chatty_fake_fluidsynth(dir.path());
+    let rendering = render_through(dir.path(), &[FIXTURE, "--json"], Some(&rig), fake);
+    assert!(rendering.output.status.success(), "{}", rendering.stderr());
+    let json: serde_json::Value = serde_json::from_str(&rendering.stdout()).unwrap();
+    assert_eq!(json["rig"], serde_json::json!(rig));
+    assert!(rendering.stderr().contains("fixture-config-ready"));
+}
+
 #[test]
 fn refuses_to_render_with_no_rig_configured() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -538,6 +559,291 @@ fn a_render_that_wrote_no_wav_is_refused() {
     assert_eq!(listing(&out), vec!["take.wav"]);
 }
 
+fn handoff(
+    command: &str,
+    bars: bool,
+    take: &Path,
+    rig: &Path,
+    path: &Path,
+    wav: &Path,
+) -> std::process::Output {
+    let mut run = mid();
+    run.args([command, "--json"])
+        .arg(take)
+        .arg("--rig")
+        .arg(rig)
+        .env("PATH", path);
+    if command == "render" {
+        run.arg("-o").arg(wav);
+    }
+    if bars {
+        run.args(["--bars", "1:1"]);
+    }
+    run.output().unwrap()
+}
+
+/// Two notes in a single Bar, with another track carrying its time signature.
+fn one_bar(path: &Path) -> PathBuf {
+    common::build_state_tracks(
+        path,
+        &[
+            vec![(
+                0,
+                midly::TrackEventKind::Meta(midly::MetaMessage::TimeSignature(4, 2, 24, 8)),
+            )],
+            vec![
+                common::strike(120, 60),
+                common::release(480, 60),
+                common::strike(960, 67),
+                common::release(1440, 67),
+            ],
+            vec![],
+        ],
+    )
+}
+
+fn riff_midi(bytes: &[u8]) -> Vec<u8> {
+    let len = bytes.len() as u32;
+    let mut rmid = b"RIFF".to_vec();
+    rmid.extend((12 + len + len % 2).to_le_bytes());
+    rmid.extend(b"RMIDdata");
+    rmid.extend(len.to_le_bytes());
+    rmid.extend(bytes);
+    if len % 2 != 0 {
+        rmid.push(0);
+    }
+    rmid
+}
+
+#[test]
+fn wrapped_and_extended_take_headers_reach_the_rig_as_a_standard_header() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = common::fake_fluidsynth(dir.path());
+    let wav = dir.path().join("take.wav");
+    std::fs::write(&fake.renders, wave(&[1, 2, 3, 4])).unwrap();
+    let rig = common::fake_soundfont(&dir.path().join("chosen.sf2"));
+    let control = one_bar(&dir.path().join("control.mid"));
+    let bare = std::fs::read(&control).unwrap();
+    let mut extended = bare.clone();
+    extended[4..8].copy_from_slice(&8u32.to_be_bytes());
+    extended.splice(14..14, [0, 0]);
+
+    for (filename, bytes) in [
+        ("wrapped.mid", riff_midi(&bare)),
+        ("extended.mid", extended),
+    ] {
+        let take = dir.path().join(filename);
+        std::fs::write(&take, bytes).unwrap();
+        for name in ["play", "render"] {
+            for bars in [false, true] {
+                let result = handoff(name, bars, &take, &rig, &fake.dir, &wav);
+                assert!(
+                    result.status.success(),
+                    "{name}, {filename}, {bars}: {result:?}"
+                );
+                let handed = std::fs::read(&fake.handed).unwrap();
+                assert_eq!(&handed[..8], b"MThd\0\0\0\x06");
+                assert_eq!(
+                    common::event_stream(&fake.handed),
+                    common::event_stream(&control)
+                );
+                if name == "render" {
+                    let json: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+                    assert_eq!(json["attribution"]["take_sha256"], sha256(&take));
+                    let audio = std::fs::read(&wav).unwrap();
+                    assert!(info(&audio, b"ICMT").unwrap().contains(&sha256(&take)));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_midi_file_named_as_a_soundfont_does_not_reach_fluidsynth() {
+    let dir = tempfile::tempdir().unwrap();
+    let take = one_bar(&dir.path().join("notes.mid"));
+    let disguised = dir.path().join("not-a-bank.sf2");
+    std::fs::copy(&take, &disguised).unwrap();
+    let synth = common::empty_path(dir.path());
+    let wav = dir.path().join("existing.wav");
+    let original = wave(&[1, 2, 3, 4]);
+    std::fs::write(&wav, &original).unwrap();
+
+    for rig in [&take, &disguised] {
+        for name in ["play", "render"] {
+            let result = handoff(name, false, &take, rig, &synth, &wav);
+            assert!(!result.status.success(), "{result:?}");
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert!(
+                stderr.contains("MIDI file") && stderr.contains(rig.to_str().unwrap()),
+                "{stderr}"
+            );
+        }
+    }
+    assert_eq!(std::fs::read(&wav).unwrap(), original);
+}
+
+#[test]
+fn the_rig_refuses_the_same_defects_whole_and_by_bar() {
+    use midly::{num::u28, Fps, MetaMessage, Smf, Timing, TrackEvent, TrackEventKind::Meta};
+
+    let dir = tempfile::tempdir().unwrap();
+    let control = one_bar(&dir.path().join("control.mid"));
+    let bytes = std::fs::read(&control).unwrap();
+    let fake = common::fake_fluidsynth(dir.path());
+    let wav = dir.path().join("existing.wav");
+    let original = wave(&[1, 2, 3, 4]);
+    std::fs::write(&fake.renders, &original).unwrap();
+    std::fs::write(&wav, &original).unwrap();
+    let rig = common::fake_soundfont(&dir.path().join("chosen.sf2"));
+    let empty_path = common::empty_path(dir.path());
+
+    let mut undercount = bytes.clone();
+    undercount[10..12].copy_from_slice(&2u16.to_be_bytes());
+    let mut smpte = Smf::parse(&bytes).unwrap();
+    smpte.header.timing = Timing::Timecode(Fps::Fps25, 40);
+    let mut early_end = Smf::parse(&bytes).unwrap();
+    early_end.tracks[1].insert(
+        2,
+        TrackEvent {
+            delta: u28::new(0),
+            kind: Meta(MetaMessage::EndOfTrack),
+        },
+    );
+    let mut bad_event = Smf::parse(&bytes).unwrap();
+    bad_event.tracks[1].insert(
+        2,
+        TrackEvent {
+            delta: u28::new(0),
+            kind: Meta(MetaMessage::Unknown(0x59, &[0])),
+        },
+    );
+
+    let undercount_path = dir.path().join("undercount.mid");
+    std::fs::write(&undercount_path, undercount).unwrap();
+    let smpte_path = dir.path().join("smpte.mid");
+    smpte.save(&smpte_path).unwrap();
+    let early_end_path = dir.path().join("early-end.mid");
+    early_end.save(&early_end_path).unwrap();
+    let bad_event_path = dir.path().join("bad-event.mid");
+    bad_event.save(&bad_event_path).unwrap();
+
+    for name in ["play", "render"] {
+        for bars in [false, true] {
+            let result = handoff(name, bars, &control, &rig, &fake.dir, &wav);
+            assert!(result.status.success(), "{name}, {bars}: {result:?}");
+            let previous = std::fs::read(&wav).unwrap();
+            for (take, message) in [
+                (&undercount_path, "declares 2 tracks and contains 3"),
+                (&smpte_path, "SMPTE timecode division"),
+                (&early_end_path, "track 1, tick 480"),
+                (&bad_event_path, "malformed MIDI event"),
+            ] {
+                let result = handoff(name, bars, take, &rig, &empty_path, &wav);
+                assert!(
+                    !result.status.success(),
+                    "{name}, {take:?}, {bars}: {result:?}"
+                );
+                let stderr = String::from_utf8_lossy(&result.stderr);
+                assert!(
+                    stderr.contains(message),
+                    "{name}, {take:?}, {bars}: {stderr}"
+                );
+                assert_eq!(std::fs::read(&wav).unwrap(), previous);
+            }
+        }
+    }
+}
+
+#[test]
+fn the_fluidsynth_2_6_0_track_limit_applies_whole_and_by_bar() {
+    use midly::{num::u28, MetaMessage, Smf, TrackEvent, TrackEventKind::Meta};
+
+    let dir = tempfile::tempdir().unwrap();
+    let control = one_bar(&dir.path().join("control.mid"));
+    let bytes = std::fs::read(control).unwrap();
+    let rig = common::fake_soundfont(&dir.path().join("chosen.sf2"));
+    let fake = common::versioned_fake_fluidsynth(dir.path(), "2.6.0");
+    let wav = dir.path().join("existing.wav");
+    let existing = wave(&[1, 2, 3, 4]);
+    std::fs::write(&fake.renders, &existing).unwrap();
+    std::fs::write(&wav, &existing).unwrap();
+
+    for count in [127, 128, 129] {
+        let mut take = Smf::parse(&bytes).unwrap();
+        let end = TrackEvent {
+            delta: u28::new(0),
+            kind: Meta(MetaMessage::EndOfTrack),
+        };
+        take.tracks.resize(count, vec![end]);
+        let path = dir.path().join(format!("tracks-{count}.mid"));
+        take.save(&path).unwrap();
+
+        if count == 128 {
+            let no_version = common::versioned_fake_fluidsynth(&dir.path().join("no-version"), "");
+            let result = handoff("play", false, &path, &rig, &no_version.dir, &wav);
+            assert!(result.status.success(), "{result:?}");
+        }
+
+        for name in ["play", "render"] {
+            for bars in [false, true] {
+                if fake.log.exists() {
+                    std::fs::remove_file(&fake.log).unwrap();
+                }
+                let previous = std::fs::read(&wav).unwrap();
+                let result = handoff(name, bars, &path, &rig, &fake.dir, &wav);
+                if count == 127 {
+                    assert!(result.status.success(), "{name}, {bars}: {result:?}");
+                    assert!(fake.log.exists());
+                } else {
+                    assert!(
+                        !result.status.success(),
+                        "{name}, {bars}, {count}: {result:?}"
+                    );
+                    let stderr = String::from_utf8_lossy(&result.stderr);
+                    assert!(
+                        stderr.contains("FluidSynth 2.6.0")
+                            && stderr.contains(&format!("{count} tracks")),
+                        "{stderr}"
+                    );
+                    assert!(!fake.log.exists(), "synthesis should not begin");
+                    assert_eq!(std::fs::read(&wav).unwrap(), previous);
+                }
+                assert_eq!(
+                    chunks(&std::fs::read(&wav).unwrap())[1],
+                    chunks(&existing)[1]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_wav_with_a_short_data_chunk_is_not_published() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    let existing = wave(&[1, 2, 3, 4]);
+    std::fs::write(out.join("take.wav"), &existing).unwrap();
+    let rig = common::fake_soundfont(&dir.path().join("chosen.sf2"));
+    let mut short = wave(&[5, 6, 7, 8]);
+    short.truncate(short.len() - 2);
+    let riff_size = (short.len() - 8) as u32;
+    short[4..8].copy_from_slice(&riff_size.to_le_bytes());
+
+    let rendered = render_writing(
+        dir.path(),
+        &[FIXTURE],
+        Some(&rig),
+        common::fake_fluidsynth(dir.path()),
+        short,
+    );
+    assert!(!rendered.output.status.success());
+    assert!(rendered.stderr().contains("incomplete WAV"));
+    assert_eq!(rendered.rendered(), existing);
+    assert_eq!(listing(&out), ["take.wav"]);
+}
+
 /// One parser, one message: a Bar range `render` cannot honour is refused in
 /// the words `inspect` uses, with or without a Rig, and nothing is reached or
 /// written.
@@ -575,7 +881,7 @@ fn a_bar_range_that_cannot_be_honoured_is_refused_as_inspect_refuses_it() {
 /// the passage it handed over and the WAV FluidSynth was writing — and leaves
 /// the destination unmade.
 #[test]
-fn an_interrupt_takes_both_temporary_files_with_it() {
+fn an_interrupt_takes_the_temporary_files_with_it() {
     let dir = tempfile::tempdir().expect("temp dir");
     let fake = common::lingering_fake_fluidsynth(dir.path());
     std::fs::write(&fake.renders, wave(SAMPLES)).unwrap();
@@ -611,10 +917,11 @@ fn an_interrupt_takes_both_temporary_files_with_it() {
         })
         .expect("the fake never recorded what it was given");
     let writing = PathBuf::from(&argv[4]);
+    let soundfont_copy = Path::new(&argv[7]);
     let passage = PathBuf::from(argv.last().unwrap());
     assert!(
-        writing.exists() && passage.exists(),
-        "nothing was in flight"
+        writing.exists() && passage.exists() && soundfont_copy.exists(),
+        "missing a temporary file in flight"
     );
 
     // SAFETY: `kill` on a child this test spawned and has not yet reaped.
@@ -625,6 +932,10 @@ fn an_interrupt_takes_both_temporary_files_with_it() {
     assert_eq!(status.signal(), Some(libc::SIGINT));
     assert!(!writing.exists(), "the WAV in progress was left behind");
     assert!(!passage.exists(), "the passage was left behind");
+    assert!(
+        !soundfont_copy.exists(),
+        "the SoundFont copy was left behind"
+    );
     assert_eq!(listing(&out), Vec::<String>::new());
 }
 

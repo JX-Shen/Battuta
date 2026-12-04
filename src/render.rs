@@ -13,13 +13,11 @@
 use crate::bars::BarRange;
 use crate::edit::same_file;
 use crate::error::{Error, Result};
-use crate::rig::{take_for_rig, Rig};
+use crate::rig::{check_track_count, fluidsynth_version, take_for_rig, Rig};
 use crate::temporary::{Synthesiser, TemporaryFile, TemporaryTake};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 /// One rendering: which Take, how much of it, through which Rig, into which
 /// file, and what that file says it was made from.
@@ -82,9 +80,9 @@ pub fn render(
     // The passage is cut before the Rig is resolved, as `play` cuts it, so a
     // Bar range that cannot be honoured is refused in the same words whether or
     // not a Rig is configured here.
-    let parsed = take_for_rig(take)?;
+    let (parsed, tracks) = take_for_rig(take)?;
     let passage = bars.map(|bars| parsed.passage(bars)).transpose()?;
-    let rig = Rig::resolve(rig)?;
+    let rig = Rig::select(rig)?;
     if same_file(&rig.soundfont, output) {
         return Err(Error::RenderOverInput {
             output: output.to_path_buf(),
@@ -92,6 +90,12 @@ pub fn render(
         });
     }
 
+    let soundfont = rig.snapshot()?;
+    let snapshot_rig = Rig {
+        soundfont: soundfont.path().to_path_buf(),
+    };
+    let version = fluidsynth_version()?;
+    check_track_count(take, tracks, &version)?;
     let attribution = Attribution {
         battuta: env!("CARGO_PKG_VERSION").to_string(),
         take_sha256: format!("{:x}", Sha256::digest(parsed.bytes())),
@@ -100,12 +104,11 @@ pub fn render(
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default(),
-        soundfont_sha256: sha256_of(&rig.soundfont)?,
-        fluidsynth: fluidsynth_version()?,
+        soundfont_sha256: sha256_of(soundfont.path())?,
+        fluidsynth: version,
     };
 
-    let input = TemporaryTake::holding(passage.as_ref().unwrap_or(&parsed))?;
-    let rendered = input.path();
+    let input = TemporaryTake::holding(&parsed, passage.as_ref())?;
 
     let written = |source: std::io::Error| Error::Write {
         path: output.to_path_buf(),
@@ -113,9 +116,8 @@ pub fn render(
     };
     let wav = TemporaryFile::beside(output, ".wav").map_err(written)?;
 
-    let mut child = Synthesiser::spawn(
-        Command::new("fluidsynth").args(rig.fluidsynth_render_args(rendered, wav.path())),
-    )?;
+    let mut child =
+        Synthesiser::start(snapshot_rig.fluidsynth_render_args(input.path(), wav.path()))?;
     disclose(&rig);
     let status = child.wait().map_err(Error::FluidsynthUnusable)?;
     if !status.success() {
@@ -131,8 +133,7 @@ pub fn render(
     };
 
     let audio = std::fs::read(wav.path()).map_err(written)?;
-    let attributed = with_attribution(audio, &rendering)
-        .ok_or_else(|| Error::RenderNotWav(output.to_path_buf()))?;
+    let attributed = with_attribution(audio, &rendering)?;
     std::fs::write(wav.path(), attributed).map_err(written)?;
     {
         use std::os::unix::fs::PermissionsExt;
@@ -171,17 +172,18 @@ pub fn attribution_text(rendering: &Rendering) -> String {
 }
 
 /// `audio` with a `LIST`/`INFO` chunk after everything it already holds, and
-/// the RIFF size made to count it. `None` when it is not a RIFF WAVE file.
+/// the RIFF size made to count it, after checking the incoming chunk lengths.
 ///
 /// Appended rather than inserted, so that every byte FluidSynth wrote stays
 /// where FluidSynth wrote it. `ISFT` names the software, and is the field other
 /// tools overwrite with their own; the attribution is in `ICMT`, which they
 /// carry over.
-fn with_attribution(mut audio: Vec<u8>, rendering: &Rendering) -> Option<Vec<u8>> {
+fn with_attribution(mut audio: Vec<u8>, rendering: &Rendering) -> Result<Vec<u8>> {
     if audio.len() < 12 || &audio[0..4] != b"RIFF" || &audio[8..12] != b"WAVE" {
-        return None;
+        return Err(Error::RenderNotWav(rendering.output.clone()));
     }
-    // Every chunk starts on an even offset.
+    check_wave_chunks(&audio, &rendering.output)?;
+    // A final odd chunk gets its pad before another chunk follows it.
     if audio.len() % 2 == 1 {
         audio.push(0);
     }
@@ -194,9 +196,39 @@ fn with_attribution(mut audio: Vec<u8>, rendering: &Rendering) -> Option<Vec<u8>
     audio.extend(b"LIST");
     audio.extend((info.len() as u32).to_le_bytes());
     audio.extend(info);
-    let riff_size = u32::try_from(audio.len() - 8).ok()?;
+    let riff_size = u32::try_from(audio.len() - 8)
+        .map_err(|_| Error::RenderNotWav(rendering.output.clone()))?;
     audio[4..8].copy_from_slice(&riff_size.to_le_bytes());
-    Some(audio)
+    Ok(audio)
+}
+
+/// Check the RIFF extent and the payload of each chunk before appending INFO (#132).
+fn check_wave_chunks(audio: &[u8], output: &Path) -> Result<()> {
+    let incomplete = || Error::RenderIncompleteWav(output.to_path_buf());
+    let declared = u32::from_le_bytes(audio[4..8].try_into().expect("RIFF size"));
+    if declared as usize != audio.len() - 8 {
+        return Err(incomplete());
+    }
+    let mut chunks = &audio[12..];
+    let mut has_format = false;
+    let mut has_audio = false;
+    while !chunks.is_empty() {
+        let (header, body) = chunks.split_first_chunk::<8>().ok_or_else(incomplete)?;
+        let size = u32::from_le_bytes(header[4..].try_into().expect("chunk size")) as usize;
+        let (payload, rest) = body.split_at_checked(size).ok_or_else(incomplete)?;
+        match &header[..4] {
+            b"fmt " => has_format |= payload.len() >= 16,
+            b"data" => has_audio = true,
+            b"LIST" => has_audio |= payload.starts_with(b"wavl"),
+            _ => {}
+        }
+        let pad = usize::from(size % 2 != 0 && !rest.is_empty());
+        chunks = &rest[pad..];
+    }
+    if !has_format || !has_audio {
+        return Err(Error::RenderNotWav(output.to_path_buf()));
+    }
+    Ok(())
 }
 
 /// One `INFO` sub-chunk: its text NUL-terminated, padded to an even length.
@@ -223,32 +255,4 @@ fn sha256_of(path: &Path) -> Result<String> {
     let mut hasher = Sha256::new();
     std::io::copy(&mut file, &mut hasher).map_err(read)?;
     Ok(format!("{:x}", hasher.finalize()))
-}
-
-/// The version FluidSynth states for itself at run time.
-///
-/// Asked of the `fluidsynth` on PATH, the one about to render, rather than of
-/// anything installed beside it: the runtime version is the library that does
-/// the synthesis.
-fn fluidsynth_version() -> Result<String> {
-    let mut child = Synthesiser::spawn(
-        Command::new("fluidsynth")
-            .arg("--version")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null()),
-    )?;
-    let mut answered = Vec::new();
-    child
-        .stdout()
-        .expect("FluidSynth stdout is piped")
-        .read_to_end(&mut answered)
-        .map_err(Error::FluidsynthUnusable)?;
-    child.wait().map_err(Error::FluidsynthUnusable)?;
-    let text = String::from_utf8_lossy(&answered).into_owned();
-    text.lines()
-        .find_map(|line| line.split_once("runtime version "))
-        .and_then(|(_, rest)| rest.split_whitespace().next())
-        .map(str::to_string)
-        .ok_or(Error::FluidsynthVersionUnreadable(text))
 }

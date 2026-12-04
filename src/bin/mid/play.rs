@@ -15,8 +15,9 @@ use std::path::PathBuf;
 /// same words when it cannot be honoured. The passage starts playing at once
 /// rather than after the Bars in front of it, it is heard at the Take's own
 /// tempo and time signature, and it carries whatever the Take had already set
-/// by then — the program, the controllers. Your Take is not touched: what
-/// FluidSynth is handed is a temporary file, and nothing is left behind when
+/// by then — the program, the controllers.
+///
+/// FluidSynth gets a temporary SMF and SoundFont copy. Both are removed when
 /// the command ends, Ctrl-C included.
 ///
 /// A selection ending in an unfilled final bar is padded to the end of the bar.
