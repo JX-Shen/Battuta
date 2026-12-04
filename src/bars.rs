@@ -28,6 +28,24 @@ pub struct TickSpan {
     pub end: u32,
 }
 
+/// The selection's exclusive limit can fall beyond every representable Tick (#136).
+#[derive(Clone, Copy)]
+pub(crate) struct BarSpan {
+    pub(crate) start: u32,
+    pub(crate) end: u64,
+}
+
+impl BarSpan {
+    pub(crate) fn contains(self, tick: u32) -> bool {
+        self.start <= tick && u64::from(tick) < self.end
+    }
+
+    /// A missing upper bound includes every representable Tick after the start.
+    pub(crate) fn end_tick(self) -> Option<u32> {
+        self.end.try_into().ok()
+    }
+}
+
 /// Notes started earlier whose voices may reach a passage's opening (#137).
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct HeldVoices {
@@ -98,11 +116,11 @@ impl Take {
         let Some(bars) = bars else {
             return self.notes_in_fragment();
         };
-        let span = self.tick_span(bars)?;
+        let span = self.bar_span(bars)?;
         Ok(self
             .notes_in_fragment()?
             .into_iter()
-            .filter(|note| span.start <= note.start && note.start < span.end)
+            .filter(|note| span.contains(note.start))
             .collect())
     }
 
@@ -119,7 +137,7 @@ impl Take {
         let Some(bars) = bars else {
             return Ok(HeldVoices::default());
         };
-        let span = self.tick_span(bars)?;
+        let span = self.bar_span(bars)?;
         let notes = self.notes_in_fragment()?;
         if span.start == 0 {
             return Ok(HeldVoices::default());
@@ -133,13 +151,21 @@ impl Take {
 
     /// The Ticks a Bar range covers in this Take.
     ///
-    /// The one shared capability behind every `--bars`: `inspect` filters notes
-    /// by this span, and playing a passage is built from it.
+    /// This representation saturates an exclusive limit beyond `u32::MAX`.
+    /// Selection methods can still read events inside that last Bar (#136).
     pub fn tick_span(&self, bars: BarRange) -> Result<TickSpan> {
-        self.tick_span_and_length(bars).map(|(span, _)| span)
+        let span = self.bar_span(bars)?;
+        Ok(TickSpan {
+            start: span.start,
+            end: span.end_tick().unwrap_or(u32::MAX),
+        })
     }
 
-    pub(crate) fn tick_span_and_length(&self, bars: BarRange) -> Result<(TickSpan, u32)> {
+    pub(crate) fn bar_span(&self, bars: BarRange) -> Result<BarSpan> {
+        self.bar_span_and_length(bars).map(|(span, _)| span)
+    }
+
+    pub(crate) fn bar_span_and_length(&self, bars: BarRange) -> Result<(BarSpan, u32)> {
         let info = self.info()?;
         let bar_ticks = self.bar_ticks(info.ppq)?;
         let bar_count = bar_count(info.length_ticks, bar_ticks);
@@ -150,12 +176,11 @@ impl Take {
                 bars: bar_count,
             });
         }
-        // Unreachable past the guard above, and clamping rather than wrapping is
-        // the safe direction if it ever became reachable.
+        // Admission ensures the first selected Bar begins inside the Take.
         Ok((
-            TickSpan {
-                start: (bars.first - 1).saturating_mul(bar_ticks),
-                end: bars.last.saturating_mul(bar_ticks),
+            BarSpan {
+                start: (bars.first - 1) * bar_ticks,
+                end: u64::from(bars.last) * u64::from(bar_ticks),
             },
             info.length_ticks,
         ))

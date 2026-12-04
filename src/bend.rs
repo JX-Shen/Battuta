@@ -164,9 +164,9 @@ impl Take {
     /// sixteen ways of saying nothing, and most Takes bend nothing at all.
     pub fn bends_in(&self, bars: Option<BarRange>) -> Result<Bends> {
         // Whole-Take queries have no upper endpoint; every Tick is valid. #80.
-        let span = bars.map(|bars| self.tick_span(bars)).transpose()?;
+        let span = bars.map(|bars| self.bar_span(bars)).transpose()?;
         let start = span.map_or(0, |span| span.start);
-        let end = span.map(|span| span.end);
+        let end = span.and_then(|span| span.end_tick());
 
         let all = self.effective_bends()?;
 

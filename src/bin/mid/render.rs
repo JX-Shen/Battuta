@@ -76,7 +76,8 @@ pub struct Args {
 pub fn run(args: Args) -> battuta::Result<()> {
     // Disclosed on stderr in `play`'s words, at the moment the library hands
     // it over. See ADR-0005.
-    let rendering = battuta::render::render(
+    let mut overlaps = Vec::new();
+    let rendering = battuta::render::render_with_note_overlaps(
         &args.take,
         args.bars,
         args.rig,
@@ -84,11 +85,23 @@ pub fn run(args: Args) -> battuta::Result<()> {
         &mut |rig: &battuta::Rig| {
             eprintln!("{}", crate::wording::rig(rig));
         },
+        &mut |notes| {
+            for note in notes {
+                eprintln!("{}", crate::wording::passage_note_overlap(note));
+            }
+            overlaps.extend_from_slice(notes);
+        },
     )?;
 
     eprintln!("{}", crate::wording::rendered(&rendering));
     if args.json {
-        println!("{}", crate::json(&rendering));
+        println!(
+            "{}",
+            crate::json(&crate::wording::WithNoteOverlaps {
+                receipt: rendering,
+                passage_note_overlaps: overlaps,
+            })
+        );
     } else {
         println!("{}", rendering.output.display());
     }

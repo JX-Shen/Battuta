@@ -731,19 +731,75 @@ pub(crate) fn sysex_tunings_conflict(first: &[u8], second: &[u8]) -> bool {
     let Some((first, second)) = scale_tuning(first).zip(scale_tuning(second)) else {
         return false;
     };
-    (first.device == second.device || first.device == 0x7f || second.device == 0x7f)
+    first.realtime
+        && second.realtime
+        && same_device(first.device, second.device)
         && first.channels & second.channels != 0
         && first.offsets != second.offsets
 }
 
+fn same_device(first: u8, second: u8) -> bool {
+    first == second || first == 0x7f || second == 0x7f
+}
+
+/// The written order can matter on a receiver that uses the same default
+/// tuning for octave and single-note messages (RP-020, #136).
+pub(crate) fn mixed_default_tunings_conflict(first: &[u8], second: &[u8]) -> bool {
+    let Some((scale, (device, notes))) = scale_tuning(first)
+        .zip(default_note_tuning(second))
+        .or_else(|| scale_tuning(second).zip(default_note_tuning(first)))
+    else {
+        return false;
+    };
+    scale.realtime
+        && scale.channels != 0
+        && same_device(scale.device, device)
+        && notes
+            .into_iter()
+            .enumerate()
+            .any(|(key, offset)| offset.is_some_and(|offset| scale.offsets[key % 12] != offset))
+}
+
+fn default_note_tuning(bytes: &[u8]) -> Option<(u8, [Option<i32>; 128])> {
+    let [0x7f, device, 0x08, 0x02, 0x00, count, data @ .., 0xf7] = bytes else {
+        return None;
+    };
+    if *device > 0x7f
+        || data.len() != usize::from(*count) * 4
+        || *count > 0x7f
+        || data.iter().any(|byte| *byte > 0x7f)
+    {
+        return None;
+    }
+    let mut offsets = [None; 128];
+    for note in data.chunks_exact(4) {
+        let [key, semitone, high, low] = [note[0], note[1], note[2], note[3]];
+        if [semitone, high, low] != [0x7f; 3] {
+            let cents = (i32::from(semitone) - i32::from(key)) * 100;
+            let fraction = i32::from(high) << 7 | i32::from(low);
+            offsets[usize::from(key)] = Some(cents * 8192 + fraction * 50);
+        }
+    }
+    Some((*device, offsets))
+}
+
+/// A non-real-time Scale/Octave Tuning prepares the pitch of a later strike.
+pub(crate) fn non_realtime_tuning_offset(payload: &[u8], channel: u8, key: u8) -> Option<i32> {
+    let scale = scale_tuning(payload)?;
+    (!scale.realtime && scale.channels & (1 << channel) != 0)
+        .then_some(scale.offsets[usize::from(key % 12)])
+}
+
 struct ScaleTuning {
+    realtime: bool,
     device: u8,
     channels: u16,
     offsets: [i32; 12],
 }
 
 fn scale_tuning(bytes: &[u8]) -> Option<ScaleTuning> {
-    let [0x7f, device, 0x08, form, high, middle, low, data @ .., 0xf7] = bytes else {
+    let [mode @ (0x7e | 0x7f), device, 0x08, form, high, middle, low, data @ .., 0xf7] = bytes
+    else {
         return None;
     };
     if *device > 0x7f
@@ -773,6 +829,7 @@ fn scale_tuning(bytes: &[u8]) -> Option<ScaleTuning> {
         _ => return None,
     }
     Some(ScaleTuning {
+        realtime: *mode == 0x7f,
         device: *device,
         channels,
         offsets,

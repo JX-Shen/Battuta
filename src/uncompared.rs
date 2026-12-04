@@ -586,11 +586,11 @@ pub(crate) fn split_sysex_changes(
     changes
 }
 
-fn complete_sysex<'a>(
-    events: impl IntoIterator<Item = (u32, TrackEventKind<'a>)>,
-) -> Vec<(u32, u32, Cow<'a, [u8]>)> {
+pub(crate) fn complete_sysex<'a, Place: Copy>(
+    events: impl IntoIterator<Item = (Place, TrackEventKind<'a>)>,
+) -> Vec<(Place, Place, Cow<'a, [u8]>)> {
     let mut complete = Vec::new();
-    let mut pending: Option<(u32, Vec<u8>)> = None;
+    let mut pending: Option<(Place, Vec<u8>)> = None;
     for (tick, event) in events {
         match event {
             TrackEventKind::SysEx(payload) if payload.ends_with(&[0xf7]) => {

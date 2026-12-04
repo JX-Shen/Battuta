@@ -321,9 +321,9 @@ impl Take {
     /// See #118.
     pub fn controllers_in(&self, bars: Option<BarRange>) -> Result<Controllers> {
         // Whole-Take queries have no upper endpoint; every Tick is valid. #80.
-        let span = bars.map(|bars| self.tick_span(bars)).transpose()?;
+        let span = bars.map(|bars| self.bar_span(bars)).transpose()?;
         let start = span.map_or(0, |span| span.start);
-        let end = span.map(|span| span.end);
+        let end = span.and_then(|span| span.end_tick());
 
         let events = self.controller_events()?;
         let resets = self.reset_events()?;

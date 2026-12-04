@@ -2080,6 +2080,27 @@ fn ranked_against(pair: battuta::RankedPairKind) -> &'static str {
     }
 }
 
+#[derive(serde::Serialize)]
+pub struct WithNoteOverlaps<T> {
+    #[serde(flatten)]
+    pub receipt: T,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub passage_note_overlaps: Vec<battuta::passage::PassageNoteOverlap>,
+}
+
+pub fn passage_note_overlap(overlap: &battuta::passage::PassageNoteOverlap) -> String {
+    use battuta::passage::OmittedNoteEvent;
+    let event = match overlap.event {
+        OmittedNoteEvent::Strike => "strike",
+        OmittedNoteEvent::Release => "release",
+        _ => "event",
+    };
+    format!(
+        "the passage omits the {event} at tick {} of note {}, which overlaps kept note {} on the same channel and pitch. \
+         Playback may differ from the whole Take.", overlap.tick, overlap.omitted_note, overlap.kept_note,
+    )
+}
+
 pub fn error_detail(error: &battuta::Error) -> String {
     use battuta::{Error, SysExOrderAgainst};
     match error {
@@ -2093,6 +2114,7 @@ pub fn error_detail(error: &battuta::Error) -> String {
             let against = match against {
                 SysExOrderAgainst::Tuning => "another SysEx tuning",
                 SysExOrderAgainst::ChannelMessage => "a channel message",
+                SysExOrderAgainst::Strike => "a strike that reads the tuning",
                 _ => "another message",
             };
             format!(

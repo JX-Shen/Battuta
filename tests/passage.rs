@@ -363,7 +363,7 @@ fn passage_case(path: &std::path::Path, tracks: &[Vec<Event>]) -> std::path::Pat
         TrackEventKind::Meta(MetaMessage::TimeSignature(2, 2, 24, 8)),
     )]];
     all.extend_from_slice(tracks);
-    let tracks = all
+    let all = all
         .into_iter()
         .map(|mut events| {
             let end = events.iter().map(|&(tick, _)| tick).max().unwrap_or(0);
@@ -372,11 +372,27 @@ fn passage_case(path: &std::path::Path, tracks: &[Vec<Event>]) -> std::path::Pat
                 TrackEventKind::Meta(MetaMessage::EndOfTrack),
             ));
             events.sort_by_key(|(tick, _)| *tick);
+            events
+        })
+        .collect();
+    write_source(path, PPQ, all)
+}
+
+fn write_source(path: &std::path::Path, ppq: u16, tracks: Vec<Vec<Event>>) -> std::path::PathBuf {
+    let format = if tracks.len() == 1 {
+        midly::Format::SingleTrack
+    } else {
+        midly::Format::Parallel
+    };
+    let tracks = tracks
+        .into_iter()
+        .map(|events| {
             let mut previous = 0;
             events
                 .into_iter()
                 .map(|(tick, kind)| {
-                    let delta = (tick - previous).into();
+                    let delta =
+                        midly::num::u28::try_from(tick - previous).expect("writable input delta");
                     previous = tick;
                     midly::TrackEvent { delta, kind }
                 })
@@ -384,7 +400,7 @@ fn passage_case(path: &std::path::Path, tracks: &[Vec<Event>]) -> std::path::Pat
         })
         .collect();
     midly::Smf {
-        header: midly::Header::new(midly::Format::Parallel, midly::Timing::Metrical(PPQ.into())),
+        header: midly::Header::new(format, midly::Timing::Metrical(ppq.into())),
         tracks,
     }
     .save(path)
@@ -998,7 +1014,7 @@ fn a_passage_does_not_reactivate_an_expired_channel_prefix_for_an_instrument_nam
         common::strike(1080, 67),
         common::release(1200, 67),
     ];
-    passage_case(&path, &[voice.clone()]);
+    passage_case(&path, std::slice::from_ref(&voice));
     let take = battuta::Take::read(&path).unwrap();
     let error = take
         .passage("2:2".parse().unwrap())
@@ -1164,7 +1180,8 @@ fn a_passage_refuses_to_drop_or_retime_sysex_packets() {
 fn a_passage_refuses_to_collapse_sysex_order_across_tracks() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("ordered.mid");
-    let gm_on = (240, TrackEventKind::SysEx(&[0x7e, 0x7f, 9, 1, 0xf7]));
+    let gm1_on = (240, TrackEventKind::SysEx(&[0x7e, 0x7f, 9, 1, 0xf7]));
+    let gm2_on = (240, TrackEventKind::SysEx(&[0x7e, 0x7f, 9, 3, 0xf7]));
     let cc = common::control_change(960, 7, 0);
     let down = TrackEventKind::SysEx(&[
         0x7f, 0x7f, 8, 8, 0, 0, 1, 64, 64, 64, 64, 14, 64, 64, 64, 64, 64, 64, 64, 0xf7,
@@ -1173,7 +1190,8 @@ fn a_passage_refuses_to_collapse_sysex_order_across_tracks() {
         0x7f, 0x7f, 8, 8, 0, 0, 1, 64, 64, 64, 64, 114, 64, 64, 64, 64, 64, 64, 64, 0xf7,
     ]);
     for (first, second) in [
-        (gm_on, cc),
+        (gm1_on, cc),
+        (gm2_on, cc),
         ((240, down), (480, up)),
         ((240, up), (480, down)),
     ] {
@@ -1218,12 +1236,381 @@ fn a_passage_refuses_to_collapse_sysex_order_across_tracks() {
 }
 
 #[test]
+fn a_broadcast_gm_reset_ends_a_pedal_tail() {
+    const GM1: TrackEventKind<'static> = TrackEventKind::SysEx(&[0x7e, 0x7f, 9, 1, 0xf7]);
+    const GM2: TrackEventKind<'static> = TrackEventKind::SysEx(&[0x7e, 0x7f, 9, 3, 0xf7]);
+    const TARGETED: TrackEventKind<'static> = TrackEventKind::SysEx(&[0x7e, 0x10, 9, 1, 0xf7]);
+    const SPLIT_START: TrackEventKind<'static> = TrackEventKind::SysEx(&[0x7e, 0x7f, 9]);
+    const SPLIT_END: TrackEventKind<'static> = TrackEventKind::Escape(&[1, 0xf7]);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("gm-pedal.mid");
+    let output = dir.path().join("passage.mid");
+    let voice = [
+        common::control_change(1500, 64, 127),
+        common::strike(1600, 60),
+        common::release(1750, 60),
+    ];
+    let later_tempo = common::tempo(2520, 1_000_000);
+    for (messages, ends_at) in [
+        (vec![(2080, GM1)], 2080),
+        (vec![(2080, GM2)], 2080),
+        (vec![(2080, TARGETED)], 3000),
+        (vec![], 3000),
+        (vec![(2040, SPLIT_START), (2080, SPLIT_END)], 2080),
+    ] {
+        passage_case(
+            &path,
+            &[
+                voice.to_vec(),
+                [
+                    messages.clone(),
+                    vec![
+                        later_tempo,
+                        (3000, TrackEventKind::Meta(MetaMessage::Marker(b"end"))),
+                    ],
+                ]
+                .concat(),
+            ],
+        );
+        battuta::Take::read(&path)
+            .unwrap()
+            .passage("2:2".parse().unwrap())
+            .unwrap()
+            .write(&output)
+            .unwrap();
+        let bytes = std::fs::read(&output).unwrap();
+        let smf = midly::Smf::parse(&bytes).unwrap();
+        let events = events_at_ticks(&smf.tracks[2]);
+        assert_eq!(events.last().unwrap().0, ends_at - 960);
+        for (from, message) in messages {
+            assert!(events.contains(&(from - 960, message)), "{events:?}");
+        }
+        assert_eq!(events.contains(&(1560, later_tempo.1)), ends_at == 3000);
+    }
+}
+
+#[test]
+fn the_opening_keeps_non_realtime_tuning_in_order_with_the_strike_that_reads_it() {
+    const ALTERED: [u8; 20] = [
+        0x7e, 0x7f, 8, 8, 0, 0, 1, 114, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 0xf7,
+    ];
+    const NEUTRAL: [u8; 20] = {
+        let mut bytes = ALTERED;
+        bytes[7] = 64;
+        bytes
+    };
+    const OTHER_CHANNEL: [u8; 20] = {
+        let mut bytes = ALTERED;
+        bytes[6] = 2;
+        bytes
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("non-realtime-tuning.mid");
+    let tuning = (480, TrackEventKind::SysEx(&ALTERED));
+    let voice = vec![common::strike(960, 60), common::release(1440, 60)];
+    for tracks in [
+        vec![vec![tuning], voice.clone()],
+        vec![voice.clone(), vec![tuning]],
+    ] {
+        let take = passage_case(&path, &tracks);
+        let error = battuta::Take::read(&take)
+            .unwrap()
+            .passage("2:2".parse().unwrap())
+            .unwrap_err();
+        assert!(matches!(error, battuta::Error::PassageWouldLoseSysExOrder {
+            sysex_tick: 480, other_tick: 960, sysex_track, other_track, ..
+        } if sysex_track + other_track == 3 && sysex_track != other_track));
+    }
+    for bytes in [&NEUTRAL, &OTHER_CHANNEL] {
+        let take = passage_case(
+            &path,
+            &[vec![(480, TrackEventKind::SysEx(bytes))], voice.clone()],
+        );
+        let source = battuta::Take::read(&take).unwrap();
+        assert!(source.passage("2:2".parse().unwrap()).is_ok());
+    }
+    passage_case(&path, &[[vec![tuning], voice.clone()].concat()]);
+    let bytes = play_passage(&path, "2:2", dir.path());
+    let smf = midly::Smf::parse(&bytes).unwrap();
+    assert_eq!(
+        &events_at_ticks(&smf.tracks[1])[..2],
+        &[(0, tuning.1), common::strike(0, 60)]
+    );
+}
+
+#[test]
+fn a_passage_refuses_conflicting_octave_and_single_note_tuning_on_the_shared_default() {
+    const SCALE: TrackEventKind<'static> = TrackEventKind::SysEx(&[
+        0x7f, 0x7f, 8, 8, 0, 0, 1, 84, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 0xf7,
+    ]);
+    const SINGLE: TrackEventKind<'static> =
+        TrackEventKind::SysEx(&[0x7f, 0x7f, 8, 2, 0, 1, 60, 60, 96, 0, 0xf7]);
+    const SAME: TrackEventKind<'static> =
+        TrackEventKind::SysEx(&[0x7f, 0x7f, 8, 2, 0, 1, 61, 61, 0, 0, 0xf7]);
+    const OTHER_PROGRAM: TrackEventKind<'static> =
+        TrackEventKind::SysEx(&[0x7f, 0x7f, 8, 2, 1, 1, 60, 60, 96, 0, 0xf7]);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mixed-tuning.mid");
+    let voice = vec![common::strike(1080, 60), common::release(1440, 60)];
+    for tracks in [
+        vec![vec![(240, SCALE)], vec![(480, SINGLE)]],
+        vec![vec![(480, SINGLE)], vec![(240, SCALE)]],
+    ] {
+        passage_case(&path, &[tracks, vec![voice.clone()]].concat());
+        let error = battuta::Take::read(&path)
+            .unwrap()
+            .passage("2:2".parse().unwrap())
+            .unwrap_err();
+        assert!(matches!(error, battuta::Error::PassageWouldLoseSysExOrder {
+            sysex_track: 1, other_track: 2, sysex_tick, other_tick, against: battuta::SysExOrderAgainst::Tuning,
+        } if sysex_tick != other_tick && sysex_tick + other_tick == 720));
+    }
+    for other in [SAME, OTHER_PROGRAM] {
+        passage_case(
+            &path,
+            &[vec![(240, SCALE)], vec![(480, other)], voice.clone()],
+        );
+        assert!(battuta::Take::read(&path)
+            .unwrap()
+            .passage("2:2".parse().unwrap())
+            .is_ok());
+    }
+    passage_case(&path, &[vec![(240, SCALE), (480, SINGLE)], voice]);
+    let bytes = play_passage(&path, "2:2", dir.path());
+    let smf = midly::Smf::parse(&bytes).unwrap();
+    assert_eq!(
+        &events_at_ticks(&smf.tracks[1])[..2],
+        &[(0, SCALE), (0, SINGLE)]
+    );
+}
+
+#[test]
 fn both_audition_commands_explain_padding_and_trailing_silence() {
     for command in ["play", "render"] {
         let help = common::human_output(&[command, "--help"]);
         assert!(help.contains("padded to the end of the bar"), "{help}");
         assert!(help.contains("trailing silence"), "{help}");
         assert!(help.contains("whole Take to compare"), "{help}");
+    }
+}
+
+const FOUR_FOUR: Event = (
+    0,
+    TrackEventKind::Meta(MetaMessage::TimeSignature(4, 2, 24, 8)),
+);
+const END_OF_TRACK: TrackEventKind<'static> = TrackEventKind::Meta(MetaMessage::EndOfTrack);
+
+#[test]
+fn the_last_tick_is_selected_inside_its_bar_and_the_handoff_keeps_the_whole_bar() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("last-tick.mid");
+    let mut events = vec![FOUR_FOUR];
+    for gap in 1..=16 {
+        events.push((
+            gap * 0x0fff_ffff,
+            TrackEventKind::Meta(MetaMessage::Text(b"")),
+        ));
+    }
+    events.extend([
+        common::control_change(u32::MAX, 11, 80),
+        common::strike(u32::MAX, 60),
+        common::release(u32::MAX, 60),
+        (u32::MAX, END_OF_TRACK),
+    ]);
+    let take = write_source(&path, PPQ, vec![events]);
+    assert_eq!(common::info_json(&take)["length_bars"], 2_236_963);
+    let output = mid()
+        .arg("inspect")
+        .arg(&take)
+        .args(["--bars", "2236963:2236963", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let listing: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(listing["notes"].as_array().unwrap().len(), 1);
+    assert_eq!(listing["notes"][0]["start"], u32::MAX);
+    assert_eq!(listing["stated_controllers"][0]["tick"], u32::MAX);
+
+    let bytes = play_passage(&take, "2236963:2236963", dir.path());
+    let smf = midly::Smf::parse(&bytes).unwrap();
+    assert_eq!(
+        events_at_ticks(&smf.tracks[0]),
+        [
+            FOUR_FOUR,
+            (240, TrackEventKind::Meta(MetaMessage::Text(b""))),
+            common::control_change(255, 11, 80),
+            common::strike(255, 60),
+            common::release(255, 60),
+            (1920, END_OF_TRACK),
+        ]
+    );
+}
+
+#[test]
+fn an_empty_track_keeps_its_short_end_in_a_long_passage() {
+    let dir = tempfile::tempdir().unwrap();
+    let end = 268_435_456;
+    let voice = vec![
+        FOUR_FOUR,
+        common::strike(0, 60),
+        common::release(8_192_000, 60),
+        (end, END_OF_TRACK),
+    ];
+    let take = write_source(
+        &dir.path().join("short-track.mid"),
+        16384,
+        vec![voice.clone(), vec![(0, END_OF_TRACK)]],
+    );
+    let bytes = play_passage(&take, "1:4096", dir.path());
+    let smf = midly::Smf::parse(&bytes).unwrap();
+    assert_eq!(events_at_ticks(&smf.tracks[0]), voice);
+    assert_eq!(events_at_ticks(&smf.tracks[1]), [(0, END_OF_TRACK)]);
+}
+
+#[test]
+fn padding_does_not_extend_a_voice_the_take_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("open-damper.mid");
+    let mut events = vec![
+        FOUR_FOUR,
+        common::strike(120, 60),
+        common::control_change(240, 64, 127),
+        common::release(480, 60),
+    ];
+    write_source(
+        &path,
+        PPQ,
+        vec![[events.clone(), vec![(960, END_OF_TRACK)]].concat()],
+    );
+    let error = battuta::Take::read(&path)
+        .unwrap()
+        .passage("1:1".parse().unwrap())
+        .unwrap_err()
+        .to_string();
+    for phrase in ["padding", "pedal", "track 0", "tick 120", "tick 960"] {
+        assert!(error.contains(phrase), "{error}");
+    }
+    events.extend([common::control_change(720, 64, 0), (960, END_OF_TRACK)]);
+    write_source(&path, PPQ, vec![events.clone()]);
+    let bytes = play_passage(&path, "1:1", dir.path());
+    let smf = midly::Smf::parse(&bytes).unwrap();
+    *events.last_mut().unwrap() = (1920, END_OF_TRACK);
+    assert_eq!(events_at_ticks(&smf.tracks[0]), events);
+}
+
+#[test]
+fn play_and_render_disclose_overlaps_with_the_omitted_events_without_carrying_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("omitted.mid");
+    let fake = fake_fluidsynth(dir.path());
+    std::fs::write(&fake.renders, common::wave(&[0; 4])).unwrap();
+    let rig = common::fake_soundfont(&dir.path().join("rig.sf2"));
+    let release = vec![
+        vec![common::strike(720, 60), common::release(1120, 60)],
+        vec![common::strike(1050, 60), common::release(1440, 60)],
+    ];
+    let restrike = vec![vec![
+        common::strike(1600, 60),
+        common::strike(2160, 60),
+        common::release(3000, 60),
+        common::release(3240, 60),
+    ]];
+    let other_pitch = vec![
+        vec![common::strike(720, 59), common::release(1120, 59)],
+        release[1].clone(),
+    ];
+    let before_strike = vec![
+        vec![common::strike(720, 60), common::release(990, 60)],
+        release[1].clone(),
+    ];
+    let other_channel = vec![vec![
+        common::strike(1600, 60),
+        common::strike_on(1, 2160, 60),
+        common::release(3000, 60),
+        common::release_on(1, 3240, 60),
+    ]];
+    for (tracks, fact) in [
+        (
+            release,
+            Some((
+                "release",
+                1120,
+                "t2:c0:p60:s1050:n0",
+                "t1:c0:p60:s720:n0",
+                2,
+                [90, 480],
+            )),
+        ),
+        (
+            restrike,
+            Some((
+                "strike",
+                2160,
+                "t1:c0:p60:s1600:n0",
+                "t1:c0:p60:s2160:n0",
+                1,
+                [640, 2040],
+            )),
+        ),
+        (other_pitch, None),
+        (before_strike, None),
+        (other_channel, None),
+    ] {
+        passage_case(&path, &tracks);
+        for command in ["play", "render"] {
+            let mut run = mid();
+            run.arg(command)
+                .arg(&path)
+                .args(["--bars", "2:2", "--rig"])
+                .arg(&rig)
+                .arg("--json")
+                .env("PATH", &fake.dir);
+            if command == "render" {
+                run.arg("-o").arg(dir.path().join("excerpt.wav"));
+            }
+            let output = run.output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            if let Some((event, tick, kept, omitted, track, [strike, release])) = fact {
+                assert_eq!(
+                    json["passage_note_overlaps"],
+                    serde_json::json!([{
+                        "event": event, "tick": tick, "kept_note": kept, "omitted_note": omitted,
+                    }])
+                );
+                assert!(
+                    stderr.contains(&format!("omits the {event} at tick {tick}")),
+                    "{stderr}"
+                );
+                let bytes = std::fs::read(&fake.handed).unwrap();
+                let handed = midly::Smf::parse(&bytes).unwrap();
+                let notes: Vec<_> = events_at_ticks(&handed.tracks[track])
+                    .into_iter()
+                    .filter(|(_, kind)| {
+                        matches!(
+                            kind,
+                            TrackEventKind::Midi {
+                                message: MidiMessage::NoteOn { .. } | MidiMessage::NoteOff { .. },
+                                ..
+                            }
+                        )
+                    })
+                    .collect();
+                assert_eq!(
+                    notes,
+                    [common::strike(strike, 60), common::release(release, 60)]
+                );
+                if event == "release" {
+                    assert!(events_at_ticks(&handed.tracks[1])
+                        .iter()
+                        .all(|(_, kind)| matches!(kind, TrackEventKind::Meta(_))));
+                }
+            } else {
+                assert!(json.get("passage_note_overlaps").is_none());
+                assert!(!stderr.contains("omits the"), "{stderr}");
+            }
+        }
     }
 }
 

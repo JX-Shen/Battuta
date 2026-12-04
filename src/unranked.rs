@@ -128,7 +128,7 @@ impl Take {
     /// Tick where two tracks meet, so a Tick outside the passage is not
     /// something the passage leaves open.
     pub fn unranked(&self, bars: Option<crate::bars::BarRange>) -> Result<Vec<Unranked>> {
-        let span = bars.map(|bars| self.tick_span(bars)).transpose()?;
+        let span = bars.map(|bars| self.bar_span(bars)).transpose()?;
         let smf = self.smf()?;
         let mut stated: Vec<Stated> = Vec::new();
         let mut tempos = Vec::new();
@@ -301,7 +301,7 @@ impl Take {
         }
 
         if let Some(span) = span {
-            found.retain(|row| span.start <= row.tick && row.tick < span.end);
+            found.retain(|row| span.contains(row.tick));
         }
         found.sort_by_key(|row| (row.tick, row.track, row.against_track));
         Ok(found)

@@ -640,8 +640,8 @@ impl Take {
     pub fn stated_tempos_in(&self, bars: Option<crate::BarRange>) -> Result<Vec<StatedTempo>> {
         let mut statements = self.stated_tempos()?;
         if let Some(bars) = bars {
-            let span = self.tick_span(bars)?;
-            statements.retain(|statement| (span.start..span.end).contains(&statement.tick));
+            let span = self.bar_span(bars)?;
+            statements.retain(|statement| span.contains(statement.tick));
         }
         Ok(statements)
     }
@@ -668,15 +668,12 @@ impl Take {
         &self,
         bars: Option<crate::BarRange>,
     ) -> Result<Vec<UnrankedSpan<Tempo>>> {
-        let span = match bars {
-            Some(bars) => self.tick_span(bars)?,
-            None => crate::TickSpan {
-                start: 0,
-                end: u32::MAX,
-            },
-        };
+        let span = bars.map(|bars| self.bar_span(bars)).transpose()?;
         Ok(tempo_timeline(&self.stated_tempos()?)
-            .unranked(span.start, bars.map(|_| span.end))
+            .unranked(
+                span.map_or(0, |span| span.start),
+                span.and_then(|span| span.end_tick()),
+            )
             .into_iter()
             .map(|span| span.map(Tempo::from_micros_per_quarter))
             .collect())

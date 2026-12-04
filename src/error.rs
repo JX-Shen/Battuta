@@ -9,6 +9,7 @@ const TRACK_END_REQUIREMENT: &str =
 pub enum SysExOrderAgainst {
     Tuning,
     ChannelMessage,
+    Strike,
 }
 
 /// Everything `battuta` can fail at. One variant per condition a caller could
@@ -466,6 +467,26 @@ pub enum Error {
          track {track}, tick {tick}."
     )]
     PassageCannotCarrySysEx { track: usize, tick: u32 },
+
+    #[error(
+        "the passage from tick {start} to bar line {end} is longer than a Take can hold. \
+         Choose a shorter range."
+    )]
+    PassageTooLong { start: u32, end: u64 },
+
+    #[error(
+        "padding the final Bar would extend a pedal-held voice on channel {channel}, pitch {pitch}, \
+         struck on track {note_track} at tick {strike} and sounding until track {end_track} ends \
+         the Take at tick {end_tick}. Play the whole Take to hear the voice end there."
+    )]
+    PassagePaddingWouldExtendVoice {
+        note_track: usize,
+        strike: u32,
+        channel: u8,
+        pitch: u8,
+        end_track: usize,
+        end_tick: u32,
+    },
 
     #[error(
         "the passage would reactivate the Channel Prefix for channel {channel} at tick {prefix_tick} on track {track}, \

@@ -60,17 +60,30 @@ pub fn run(args: Args) -> battuta::Result<()> {
     // what it says and where it goes. Stderr, so that `--json` on stdout stays
     // one JSON document, and so that a shell pipeline cannot drop the
     // attribution by redirecting the payload. See ADR-0005.
-    let audition = battuta::rig::play(
+    let mut overlaps = Vec::new();
+    let audition = battuta::rig::play_with_note_overlaps(
         &args.take,
         args.bars,
         args.rig,
         &mut |rig: &battuta::Rig| {
             eprintln!("{}", crate::wording::rig(rig));
         },
+        &mut |notes| {
+            for note in notes {
+                eprintln!("{}", crate::wording::passage_note_overlap(note));
+            }
+            overlaps.extend_from_slice(notes);
+        },
     )?;
 
     if args.json {
-        println!("{}", crate::json(&audition));
+        println!(
+            "{}",
+            crate::json(&crate::wording::WithNoteOverlaps {
+                receipt: audition,
+                passage_note_overlaps: overlaps,
+            })
+        );
     }
     Ok(())
 }

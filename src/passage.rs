@@ -6,17 +6,39 @@
 //! because FluidSynth plays a file from its beginning and has no range
 //! playback. See #4 and #100 for which events travel.
 
-use crate::bars::{BarRange, TickSpan};
+use crate::bars::{BarRange, BarSpan};
 use crate::error::{Error, Result, SysExOrderAgainst};
+use crate::note::{Note, NoteId};
 use crate::rank;
 use crate::take::Take;
 use crate::track::with_delta_times;
 use midly::{MetaMessage, MidiMessage, Smf, TrackEvent, TrackEventKind};
+use serde::Serialize;
 use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashSet};
 
 pub(crate) mod pedal_tail;
+
+/// The event of an omitted note that overlaps a kept note's written extent (#136).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum OmittedNoteEvent {
+    Strike,
+    Release,
+}
+
+/// An overlap on the same channel and pitch. What it does to sound depends on the receiver.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct PassageNoteOverlap {
+    pub kept_note: NoteId,
+    pub omitted_note: NoteId,
+    pub event: OmittedNoteEvent,
+    /// Where the omitted event was written in the source Take.
+    pub tick: u32,
+}
 
 impl Take {
     /// The Take restricted to a Bar range: that passage, and nothing else.
@@ -31,8 +53,21 @@ impl Take {
     /// including notes held by the damper or sostenuto (#100, #124). If the
     /// range ends at the Take's final Tick, those closing events travel too (#113).
     pub fn passage(&self, bars: BarRange) -> Result<Take> {
+        self.passage_with_note_overlaps(bars).map(|(take, _)| take)
+    }
+
+    /// Prepare the passage and read the source note overlaps it leaves behind (#136).
+    pub fn passage_with_note_overlaps(
+        &self,
+        bars: BarRange,
+    ) -> Result<(Take, Vec<PassageNoteOverlap>)> {
         self.require_complete()?;
-        let (span, take_end) = self.tick_span_and_length(bars)?;
+        let (span, take_end) = self.bar_span_and_length(bars)?;
+        let length =
+            u32::try_from(span.end - u64::from(span.start)).map_err(|_| Error::PassageTooLong {
+                start: span.start,
+                end: span.end,
+            })?;
         let source = self.smf()?;
 
         // Both events of a paired note travel or neither does. An omitted
@@ -41,7 +76,7 @@ impl Take {
         let mut kept = Vec::new();
         let all_notes = self.notes()?;
         for note in &all_notes {
-            if span.start <= note.start && note.start < span.end {
+            if span.contains(note.start) {
                 notes[note.track].kept.insert(note.on_event);
                 notes[note.track].kept.insert(note.off_event);
                 kept.push(note);
@@ -50,23 +85,47 @@ impl Take {
             }
         }
 
-        let (closing, still_sounding) = if span.end >= take_end {
-            // Keep non-note events on the Take's closing Bar line as well (#113).
-            (Some(take_end), false)
+        let (closing, still_sounding) = if span.end == u64::from(take_end) {
+            (Some(take_end), None)
         } else {
-            pedal_tail::sounding_end(&source.tracks, &kept, &notes, span, take_end)
+            pedal_tail::sounding_end(&source.tracks, &kept, &notes, span.start, take_end)
         };
+        if span.end > u64::from(take_end) {
+            if let Some(note) = still_sounding {
+                let end_track = source
+                    .tracks
+                    .iter()
+                    .position(|track| {
+                        track.iter().map(|event| event.delta.as_int()).sum::<u32>() == take_end
+                    })
+                    .expect("a track reaches the Take's end");
+                return Err(Error::PassagePaddingWouldExtendVoice {
+                    note_track: note.track,
+                    strike: note.start,
+                    channel: note.channel,
+                    pitch: note.pitch,
+                    end_track,
+                    end_tick: take_end,
+                });
+            }
+        }
+        let length = still_sounding.map_or(length, |_| length.max(take_end - span.start));
         let window = PassageWindow {
             span,
-            closing,
-            take_end: still_sounding.then_some(take_end),
+            // Keep the Take's own closing events as well (#113).
+            closing: if u64::from(take_end) <= span.end {
+                Some(take_end)
+            } else {
+                closing
+            },
+            length,
         };
 
         // What each track puts at the passage's first Tick, gathered across all
         // of them, because the question it answers is a cross-track one.
         let mut landings = Vec::new();
         let mut sysex_landings = Vec::new();
-        let tracks = source
+        let mut tracks = source
             .tracks
             .iter()
             .enumerate()
@@ -80,15 +139,78 @@ impl Take {
                     &mut sysex_landings,
                 )
             })
-            .collect::<Result<_>>()?;
+            .collect::<Result<Vec<_>>>()?;
+        // The combined track length carries the silence. Extending a shorter
+        // track as well may create a delta it cannot write (#119, #136).
+        if tracks.iter().all(|track| track.end < length) {
+            if let Some(track) = tracks.iter_mut().max_by_key(|track| track.last_event()) {
+                track.end = length;
+            }
+        }
         let smf = Smf {
             header: source.header,
-            tracks,
+            tracks: tracks
+                .into_iter()
+                .map(PassageTrack::finish)
+                .collect::<Result<_>>()?,
         };
         keeps_the_sysex_orders(&sysex_landings, &landings)?;
         keeps_the_orders_the_take_stated(&landings, &source, &smf)?;
-        Take::from_smf(&smf)
+        let take = Take::from_smf(&smf)?;
+        Ok((take, note_overlaps(&all_notes, &kept, window)))
     }
+}
+
+fn note_overlaps(
+    all_notes: &[Note],
+    kept: &[&Note],
+    window: PassageWindow,
+) -> Vec<PassageNoteOverlap> {
+    let mut by_pitch: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for &note in kept {
+        by_pitch
+            .entry((note.channel, note.pitch))
+            .or_default()
+            .push(note);
+    }
+    let mut overlaps = Vec::new();
+    for omitted in all_notes
+        .iter()
+        .filter(|note| !window.span.contains(note.start))
+    {
+        let (event, tick, order) = if omitted.start < window.span.start {
+            (
+                OmittedNoteEvent::Release,
+                omitted.start + omitted.duration,
+                omitted.off_event,
+            )
+        } else {
+            (OmittedNoteEvent::Strike, omitted.start, omitted.on_event)
+        };
+        if !window.carries(tick) {
+            continue;
+        }
+        let Some(notes) = by_pitch.get(&(omitted.channel, omitted.pitch)) else {
+            continue;
+        };
+        for &kept in notes {
+            let end = kept.start + kept.duration;
+            let overlaps_kept = if kept.track == omitted.track {
+                (kept.start, kept.on_event) < (tick, order) && (tick, order) < (end, kept.off_event)
+            } else {
+                kept.start <= tick && tick <= end
+            };
+            if overlaps_kept {
+                overlaps.push(PassageNoteOverlap {
+                    kept_note: kept.id.clone(),
+                    omitted_note: omitted.id.clone(),
+                    event,
+                    tick,
+                });
+            }
+        }
+    }
+    overlaps
 }
 
 #[derive(Clone, Default)]
@@ -158,13 +280,14 @@ fn keeps_the_sysex_orders(sysex: &[SysExLanding<'_>], landings: &[Landing]) -> R
         };
         if let Some(other) = sysex[index + 1..].iter().find(|other| {
             loses_order_with(other.track, other.from)
-                && rank::sysex_tunings_conflict(&message.payload, &other.payload)
+                && (rank::sysex_tunings_conflict(&message.payload, &other.payload)
+                    || rank::mixed_default_tunings_conflict(&message.payload, &other.payload))
         }) {
             return Err(refusal(other.track, other.from, SysExOrderAgainst::Tuning));
         }
 
-        // General MIDI System On resets channel state (#113).
-        if matches!(&*message.payload, [0x7e, device, 0x09, 0x01, 0xf7] if *device <= 0x7f) {
+        // General MIDI System On resets channel state (#113, #136).
+        if rank::gm_system_on(&message.payload) {
             if let Some(other) = landings
                 .iter()
                 .find(|other| loses_order_with(other.track, other.from) && other.message.is_some())
@@ -175,6 +298,19 @@ fn keeps_the_sysex_orders(sysex: &[SysExLanding<'_>], landings: &[Landing]) -> R
                     SysExOrderAgainst::ChannelMessage,
                 ));
             }
+        }
+        if let Some(other) = landings.iter().find(|other| {
+            let (Some(channel), Some(MidiMessage::NoteOn { key, vel })) =
+                (other.channel, other.message)
+            else {
+                return false;
+            };
+            vel.as_int() != 0
+                && loses_order_with(other.track, other.from)
+                && rank::non_realtime_tuning_offset(&message.payload, channel, key.as_int())
+                    .is_some_and(|offset| offset != 0)
+        }) {
+            return Err(refusal(other.track, other.from, SysExOrderAgainst::Strike));
         }
     }
     Ok(())
@@ -361,15 +497,34 @@ fn keeps_the_orders_the_take_stated(
 
 #[derive(Clone, Copy)]
 struct PassageWindow {
-    span: TickSpan,
+    span: BarSpan,
     closing: Option<u32>,
-    take_end: Option<u32>,
+    length: u32,
 }
 
 impl PassageWindow {
     fn carries(self, tick: u32) -> bool {
-        self.span.start <= tick
-            && (tick < self.span.end || self.closing.is_some_and(|closing| tick <= closing))
+        self.span.contains(tick)
+            || self
+                .closing
+                .is_some_and(|closing| self.span.start <= tick && tick <= closing)
+    }
+}
+
+struct PassageTrack<'a> {
+    events: Vec<(u32, TrackEventKind<'a>)>,
+    end: u32,
+}
+
+impl<'a> PassageTrack<'a> {
+    fn last_event(&self) -> u32 {
+        self.events.last().map_or(0, |&(tick, _)| tick)
+    }
+
+    fn finish(mut self) -> Result<Vec<TrackEvent<'a>>> {
+        self.events
+            .push((self.end, TrackEventKind::Meta(MetaMessage::EndOfTrack)));
+        with_delta_times(self.events)
     }
 }
 
@@ -381,13 +536,7 @@ struct PendingSysEx {
 
 /// One track of a Take, restricted to a passage and moved to Tick 0.
 ///
-/// The Take's own end-of-track is replaced with one at the track's last carried
-/// event or the end of the selected Bars, whichever comes later.
-///
-/// Leaving events behind merges the gaps around them, so a passage can need a
-/// longer delta time than any the Take it came from held. That is why this
-/// refuses rather than returning: the encoding rule is `track`'s
-/// `with_delta_times`, and it is the same rule `apply` writes through.
+/// Retain the track's own end inside the selection when it can be written.
 fn restricted<'a>(
     track: &[TrackEvent<'a>],
     window: PassageWindow,
@@ -395,8 +544,8 @@ fn restricted<'a>(
     index_of_track: usize,
     landings: &mut Vec<Landing>,
     sysex_landings: &mut Vec<SysExLanding<'a>>,
-) -> Result<Vec<TrackEvent<'a>>> {
-    let PassageWindow { span, take_end, .. } = window;
+) -> Result<PassageTrack<'a>> {
+    let span = window.span;
     let mut events: Vec<(u32, TrackEventKind<'a>)> = Vec::new();
     let mut tick = 0u32;
     let mut sysex: Option<PendingSysEx> = None;
@@ -579,22 +728,18 @@ fn restricted<'a>(
         }
     }
 
-    // The passage is as long as the Bars it names, even when nothing sounds in
-    // the last of them: a Bar of silence at the end is part of the passage.
-    let end = events
-        .iter()
-        .map(|&(tick, _)| tick)
-        .max()
-        .unwrap_or(0)
-        .max(span.end - span.start);
-    let end = if take_end == Some(tick) {
-        end.max(tick - span.start)
+    let mut track = PassageTrack { events, end: 0 };
+    let last_event = track.last_event();
+    let written_end = tick
+        .saturating_sub(span.start)
+        .min(window.length)
+        .max(last_event);
+    track.end = if midly::num::u28::try_from(written_end - last_event).is_some() {
+        written_end
     } else {
-        end
+        last_event
     };
-    events.push((end, TrackEventKind::Meta(MetaMessage::EndOfTrack)));
-
-    with_delta_times(events)
+    Ok(track)
 }
 
 /// Whether an event sets something that is still true after it — the state a

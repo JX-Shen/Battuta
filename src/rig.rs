@@ -1,5 +1,6 @@
 use crate::bars::BarRange;
 use crate::error::{Error, Result};
+use crate::passage::PassageNoteOverlap;
 use crate::take::Take;
 use crate::temporary::{Synthesiser, TemporaryFile, TemporaryTake};
 use crate::track::invalid_track_ends;
@@ -206,11 +207,24 @@ pub fn play(
     rig: Option<PathBuf>,
     disclose: &mut dyn FnMut(&Rig),
 ) -> Result<Audition> {
+    play_with_note_overlaps(take, bars, rig, disclose, &mut |_| {})
+}
+
+/// Play and disclose overlapping events omitted by the passage after playback starts (#136).
+pub fn play_with_note_overlaps(
+    take: &Path,
+    bars: Option<BarRange>,
+    rig: Option<PathBuf>,
+    disclose: &mut dyn FnMut(&Rig),
+    disclose_overlaps: &mut dyn FnMut(&[PassageNoteOverlap]),
+) -> Result<Audition> {
     // The Take's format and the requested passage are decided before the Rig.
     let (parsed, tracks) = take_for_rig(take)?;
-    let passage = bars.map(|bars| parsed.passage(bars)).transpose()?;
+    let passage = bars
+        .map(|bars| parsed.passage_with_note_overlaps(bars))
+        .transpose()?;
     let rig = Rig::select(rig)?;
-    let input = TemporaryTake::holding(&parsed, passage.as_ref())?;
+    let input = TemporaryTake::holding(&parsed, passage.as_ref().map(|(take, _)| take))?;
     let soundfont = rig.snapshot()?;
     if tracks > FLUIDSYNTH_2_6_0_MAX_TRACKS {
         match fluidsynth_version() {
@@ -227,6 +241,9 @@ pub fn play(
     // Disclosed only once FluidSynth has actually started, so what the caller
     // is told is which Rig was used rather than which one would have been.
     disclose(&rig);
+    if let Some((_, overlaps)) = passage {
+        disclose_overlaps(&overlaps);
+    }
 
     let status = child.wait().map_err(Error::FluidsynthUnusable)?;
     if !status.success() {

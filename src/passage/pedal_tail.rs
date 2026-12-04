@@ -1,5 +1,5 @@
 use super::NoteSelection;
-use crate::bars::{HeldVoices, TickSpan};
+use crate::bars::HeldVoices;
 use crate::note::Note;
 use crate::rank::{pedal_action, PedalAction};
 use midly::{MidiMessage, TrackEvent, TrackEventKind};
@@ -10,6 +10,7 @@ enum Action {
     Strike,
     Release,
     Pedal(PedalAction),
+    SystemReset,
 }
 
 #[derive(Clone, Copy)]
@@ -27,19 +28,19 @@ impl Event {
     }
 }
 
-pub(super) fn sounding_end(
+pub(super) fn sounding_end<'note>(
     tracks: &[Vec<TrackEvent<'_>>],
-    notes: &[&Note],
+    notes: &[&'note Note],
     selection: &[NoteSelection],
-    span: TickSpan,
+    start: u32,
     take_end: u32,
-) -> (Option<u32>, bool) {
+) -> (Option<u32>, Option<&'note Note>) {
     let timelines = voice_timelines(
         tracks,
         notes.iter().map(|note| note.channel),
         None,
         // An independent release can determine the end of the tail that carries it (#136).
-        |track, index, tick| tick >= span.start && selection[track].is_unpaired_release(index),
+        |track, index, tick| tick >= start && selection[track].is_unpaired_release(index),
     );
     let mut closing = None;
     for note in notes {
@@ -47,7 +48,7 @@ pub(super) fn sounding_end(
         let channel = &timelines[usize::from(note.channel)];
         let end = if channel.engaged {
             let Some(end) = replay_voice(note, &channel.events, None).stopped_at else {
-                return (Some(take_end), true);
+                return (Some(take_end), Some(note));
             };
             end.max(release)
         } else {
@@ -55,7 +56,7 @@ pub(super) fn sounding_end(
         };
         closing = closing.max(Some(end));
     }
-    (closing, false)
+    (closing, None)
 }
 
 /// Read earlier strikes at the passage boundary with the same voice model (#137).
@@ -108,6 +109,31 @@ fn voice_timelines(
     }
     let mut timelines: [ChannelTimeline; 16] = std::array::from_fn(|_| ChannelTimeline::default());
     for (track, events) in tracks.iter().enumerate() {
+        let sysex = crate::uncompared::complete_sysex(
+            events
+                .iter()
+                .enumerate()
+                .scan(0, |tick, (index, event)| {
+                    *tick += event.delta.as_int();
+                    Some(((*tick, index), event.kind))
+                })
+                .take_while(|&((tick, _), _)| through.is_none_or(|through| tick <= through)),
+        );
+        for (_, (tick, index), payload) in sysex {
+            if crate::rank::gm_system_on(&payload) && payload[1] == 0x7f {
+                for (channel, timeline) in timelines.iter_mut().enumerate() {
+                    if used[channel] {
+                        timeline.events.push(Event {
+                            tick,
+                            track,
+                            index,
+                            action: Action::SystemReset,
+                            key: None,
+                        });
+                    }
+                }
+            }
+        }
         let mut tick = 0;
         for (index, event) in events.iter().enumerate() {
             tick += event.delta.as_int();
@@ -299,6 +325,11 @@ impl State {
                 if self.voice != Voice::NotStruck {
                     self.voice = Voice::Stopped;
                 }
+            }
+            Action::SystemReset => {
+                self = self.receive(Action::Pedal(PedalAction::Cut));
+                self.damper = false;
+                self.sostenuto = false;
             }
         }
         self

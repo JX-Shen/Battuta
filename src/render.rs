@@ -13,6 +13,7 @@
 use crate::bars::BarRange;
 use crate::edit::same_file;
 use crate::error::{Error, Result};
+use crate::passage::PassageNoteOverlap;
 use crate::rig::{check_track_count, fluidsynth_version, take_for_rig, Rig};
 use crate::temporary::{Synthesiser, TemporaryFile, TemporaryTake};
 use serde::Serialize;
@@ -71,6 +72,18 @@ pub fn render(
     output: &Path,
     disclose: &mut dyn FnMut(&Rig),
 ) -> Result<Rendering> {
+    render_with_note_overlaps(take, bars, rig, output, disclose, &mut |_| {})
+}
+
+/// Render and disclose overlapping events omitted by the passage after rendering starts (#136).
+pub fn render_with_note_overlaps(
+    take: &Path,
+    bars: Option<BarRange>,
+    rig: Option<PathBuf>,
+    output: &Path,
+    disclose: &mut dyn FnMut(&Rig),
+    disclose_overlaps: &mut dyn FnMut(&[PassageNoteOverlap]),
+) -> Result<Rendering> {
     if same_file(take, output) {
         return Err(Error::RenderOverInput {
             output: output.to_path_buf(),
@@ -81,7 +94,9 @@ pub fn render(
     // Bar range that cannot be honoured is refused in the same words whether or
     // not a Rig is configured here.
     let (parsed, tracks) = take_for_rig(take)?;
-    let passage = bars.map(|bars| parsed.passage(bars)).transpose()?;
+    let passage = bars
+        .map(|bars| parsed.passage_with_note_overlaps(bars))
+        .transpose()?;
     let rig = Rig::select(rig)?;
     if same_file(&rig.soundfont, output) {
         return Err(Error::RenderOverInput {
@@ -108,7 +123,7 @@ pub fn render(
         fluidsynth: version,
     };
 
-    let input = TemporaryTake::holding(&parsed, passage.as_ref())?;
+    let input = TemporaryTake::holding(&parsed, passage.as_ref().map(|(take, _)| take))?;
 
     let written = |source: std::io::Error| Error::Write {
         path: output.to_path_buf(),
@@ -119,6 +134,9 @@ pub fn render(
     let mut child =
         Synthesiser::start(snapshot_rig.fluidsynth_render_args(input.path(), wav.path()))?;
     disclose(&rig);
+    if let Some((_, overlaps)) = passage {
+        disclose_overlaps(&overlaps);
+    }
     let status = child.wait().map_err(Error::FluidsynthUnusable)?;
     if !status.success() {
         return Err(Error::FluidsynthFailed(status));

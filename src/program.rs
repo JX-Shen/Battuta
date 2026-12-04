@@ -124,9 +124,9 @@ impl Take {
     /// padded to sixteen rows of nothing.
     pub fn programs_in(&self, bars: Option<BarRange>) -> Result<Programs> {
         // Whole-Take queries have no upper endpoint; every Tick is valid. #80.
-        let span = bars.map(|bars| self.tick_span(bars)).transpose()?;
+        let span = bars.map(|bars| self.bar_span(bars)).transpose()?;
         let start = span.map_or(0, |span| span.start);
-        let end = span.map(|span| span.end);
+        let end = span.and_then(|span| span.end_tick());
         let all = self.stated_programs()?;
 
         let mut channels: Vec<u8> = self
