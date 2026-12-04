@@ -419,6 +419,35 @@ length          5760 ticks (4 bars)
 /// that is true of this Take — it states two, not none. #65's third
 /// reproduction.
 #[test]
+fn the_time_signature_at_the_written_end_governs_no_bar() {
+    let dir = tempfile::tempdir().unwrap();
+    let final_tick = 3840;
+
+    for changed_at in [final_tick, final_tick - 1] {
+        let take = common::build_take(
+            &dir.path().join(format!("signature-at-{changed_at}.mid")),
+            480,
+            &[(0, 4, 4), (changed_at, 3, 4)],
+            &[(240, 360, 60), (3000, 840, 62)],
+        );
+        let info = common::info_json(&take);
+        let input = take.to_str().unwrap();
+        let selected = mid()
+            .args(["inspect", input, "--bars", "2:2"])
+            .output()
+            .unwrap();
+        let has_bars = changed_at == final_tick;
+        assert_eq!(info["length_ticks"], final_tick);
+        assert_eq!(info["time_signature_changes"], 1);
+        assert_eq!(
+            info["length_bars"],
+            serde_json::json!(has_bars.then_some(2))
+        );
+        assert_eq!(selected.status.success(), has_bars, "{selected:?}");
+    }
+}
+
+#[test]
 fn a_take_that_changes_time_signature_says_so() {
     let dir = tempfile::tempdir().expect("temp dir");
     let take = common::build_take(

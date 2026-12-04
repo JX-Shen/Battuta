@@ -721,7 +721,7 @@ impl Take {
         let (stated_tempos, time_signatures) = if independent_sequences {
             (Vec::new(), Vec::new())
         } else {
-            (self.stated_tempos()?, self.time_signatures()?)
+            (self.stated_tempos()?, self.time_signatures(&smf)?)
         };
         let tempo_stated_from = stated_tempos.first().map(|first| first.tick);
         let tempos = tempo_timeline(&stated_tempos);
@@ -761,8 +761,7 @@ impl Take {
     ///
     /// Read from wherever they are rather than from the notes' track: an
     /// ordinary export carries them on a conductor track of its own.
-    fn time_signatures(&self) -> Result<Vec<Candidate<TimeSignature>>> {
-        let smf = self.smf()?;
+    fn time_signatures(&self, smf: &Smf<'_>) -> Result<Vec<Candidate<TimeSignature>>> {
         let mut stated = Vec::new();
 
         for (track, events) in smf.tracks.iter().enumerate() {
@@ -808,7 +807,8 @@ impl Take {
     /// say until part way in, and a Take that says two different things. See
     /// #3 for why none of them is answered with 4/4.
     pub(crate) fn stated_time_signature(&self) -> Result<TimeSignature> {
-        let stated = self.time_signatures()?;
+        let smf = self.smf()?;
+        let stated = self.time_signatures(&smf)?;
         let Some(opening) = stated.first() else {
             return Err(Error::NoTimeSignature {
                 path: self.described_path(),
@@ -828,7 +828,12 @@ impl Take {
         // Restating the same time signature is what some exports do at every
         // Bar; it changes nothing. Stating a different one moves every later Bar
         // line, which is what this cannot answer for.
-        if let Some(changed) = stated.iter().find(|statement| statement.value != first) {
+        // A statement at the written end governs no Tick before it (#136).
+        let written_end = length_ticks(&smf);
+        if let Some(changed) = stated
+            .iter()
+            .find(|statement| statement.tick < written_end && statement.value != first)
+        {
             return Err(Error::TimeSignatureChanges {
                 path: self.described_path(),
                 at_tick: changed.tick,
