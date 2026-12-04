@@ -183,7 +183,7 @@ struct Listing<'a> {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     held_in_indeterminate: Vec<battuta::NoteId>,
     truncated: Option<&'a battuta::take::Truncated>,
-    first_tick_events: Vec<battuta::channel_event::TrackChannelEventsReport>,
+    first_tick_events: Vec<battuta::TrackChannelEvents>,
     #[serde(skip_serializing_if = "Option::is_none")]
     sequences: Option<&'a [battuta::take::IndependentSequence]>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -207,7 +207,7 @@ pub fn run(args: Args) -> battuta::Result<()> {
         eprintln!("{}", crate::wording::bar_grid_assumption(assumption));
     }
     let start = span?.map_or(0, |span| span.start);
-    let first_tick_events = take.channel_events_report_at(start)?;
+    let first_tick_events = take.channel_events_at(start)?;
     let notes = take.notes_in(args.bars)?;
     let held = take.held_voices(args.bars)?;
     let battuta::reading::StateReport {

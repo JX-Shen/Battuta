@@ -2,10 +2,11 @@
 
 mod common;
 
-use battuta::{Against, Candidate, Error, Reading, State, Take};
+use battuta::{Against, Error, Reading, State, Take};
 use common::{control_change, event_stream, mid, pitch_bend, program_change, tempo};
 use midly::{Format, Header, MetaMessage, MidiMessage, Smf, Timing, TrackEvent, TrackEventKind};
 use serde_json::{json, Value};
+use std::fmt::Debug;
 use std::path::{Path, PathBuf};
 
 type Event = (u32, TrackEventKind<'static>);
@@ -605,17 +606,24 @@ fn tempo_and_elapsed_readings_need_one_shared_timeline() {
     }
 }
 
-fn opening_candidates<T>(values: [T; 2]) -> Vec<Candidate<T>> {
-    values
-        .into_iter()
-        .enumerate()
-        .map(|(track, value)| Candidate {
-            track,
-            track_names: [].into(),
-            tick: 0,
-            value,
+#[track_caller]
+fn assert_opening_candidates<T: Debug + PartialEq, V>(reading: &Reading<V, T>, values: [T; 2]) {
+    let Reading::Indeterminate { candidates } = reading else {
+        panic!("expected an indeterminate opening reading");
+    };
+    let actual: Vec<_> = candidates
+        .iter()
+        .map(|candidate| {
+            (
+                candidate.track,
+                candidate.track_names.as_ref(),
+                candidate.tick,
+                &candidate.value,
+            )
         })
-        .collect()
+        .collect();
+    let [first, second] = values.each_ref();
+    assert_eq!(actual, [(0, &[][..], 0, first), (1, &[][..], 0, second)]);
 }
 
 #[test]
@@ -639,23 +647,17 @@ fn channel_state_and_rank_readings_need_one_shared_timeline() {
 
     let path = write_take(dir.path().join("parallel.mid"), Format::Parallel, &tracks);
     let parallel = Take::read(&path).unwrap();
-    assert_eq!(
-        parallel.programs_in(None).unwrap().programs[0].program,
-        Reading::Indeterminate {
-            candidates: opening_candidates([7, 2]),
-        }
+    assert_opening_candidates(
+        &parallel.programs_in(None).unwrap().programs[0].program,
+        [7, 2],
     );
-    assert_eq!(
-        parallel.controllers_in(None).unwrap().controllers[0].value,
-        Reading::Indeterminate {
-            candidates: opening_candidates([Some(30), Some(90)]),
-        }
+    assert_opening_candidates(
+        &parallel.controllers_in(None).unwrap().controllers[0].value,
+        [Some(30), Some(90)],
     );
-    assert_eq!(
-        parallel.bends_in(None).unwrap().bends[0].value,
-        Reading::Indeterminate {
-            candidates: opening_candidates([-128, 256]),
-        }
+    assert_opening_candidates(
+        &parallel.bends_in(None).unwrap().bends[0].value,
+        [-128, 256],
     );
     let pressure = parallel.channel_pressure_at(480).unwrap();
     assert_eq!(
@@ -666,12 +668,7 @@ fn channel_state_and_rank_readings_need_one_shared_timeline() {
         ),
         (0, 480, 0),
     );
-    assert_eq!(
-        pressure[0].reading,
-        Reading::Indeterminate {
-            candidates: opening_candidates([18, 84]),
-        }
-    );
+    assert_opening_candidates(&pressure[0].reading, [18, 84]);
     let unranked_programs: Vec<_> = parallel
         .unranked(None)
         .unwrap()

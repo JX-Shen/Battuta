@@ -79,6 +79,7 @@ pub struct IndependentSequence {
 
 /// What a Take is, before anything in it is looked at.
 #[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive] // #146
 pub struct Info {
     /// SMF format: 0 single track, 1 parallel tracks, 2 sequential tracks.
     pub format: u8,
@@ -107,13 +108,18 @@ pub struct Info {
     pub length_ticks: u32,
     /// Bars covering the written length and every strike. Absent when the Take
     /// has no derivable Bar grid or the count exceeds `u32` (#136).
-    /// [`InfoReport::exact_length_bars`] carries the count in the latter case.
+    /// [`Self::exact_length_bars`] carries the count in the latter case.
     pub length_bars: Option<u32>,
     /// Why the Bar grid cannot be derived, when the time signature prevents it.
     #[serde(skip)]
     pub no_bars: Option<NoBars>,
     /// The file ends before its declarations, or `None` when it does not.
     pub truncated: Option<Truncated>,
+    /// Indeterminate Time Signature intervals and their sources (#137).
+    pub time_signature_conflicts: Vec<UnrankedSpan<TimeSignature>>,
+    /// The exact Bar count when it exceeds [`Self::length_bars`]'s capacity (#136).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exact_length_bars: Option<u64>,
 }
 
 /// Why a Take has no Bar lines: each of the refusals `--bars` reports, as data.
@@ -173,6 +179,7 @@ impl Tempo {
 
 /// The tempo in force at one requested Tick, with its source moment (#92).
 #[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive] // #146
 pub struct TempoAt {
     pub tick: u32,
     /// The latest Tick stating a tempo, absent when the tempo is unstated.
@@ -192,6 +199,7 @@ pub struct TempoAt {
 ///
 /// Not `TempoChange`, for the reason `StatedController` is not `ControlChange`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive] // #146
 pub struct StatedTempo {
     pub track: usize,
     /// The names that track states, in written order; empty where it states
@@ -205,18 +213,6 @@ pub struct StatedTempo {
 pub struct TimeSignature {
     pub numerator: u8,
     pub denominator: u8,
-}
-
-/// The Take's summary and the sources of its Time Signature conflicts (#137).
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[non_exhaustive]
-pub struct InfoReport {
-    #[serde(flatten)]
-    pub info: Info,
-    pub time_signature_conflicts: Vec<UnrankedSpan<TimeSignature>>,
-    /// The exact Bar count when it exceeds `Info::length_bars`'s capacity (#136).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub exact_length_bars: Option<u64>,
 }
 
 impl std::fmt::Display for TimeSignature {
@@ -693,12 +689,8 @@ impl Take {
             .collect())
     }
 
-    pub fn info(&self) -> Result<Info> {
-        self.info_report().map(|report| report.info)
-    }
-
     /// Summarise the Take and include the candidates at Time Signature conflicts.
-    pub fn info_report(&self) -> Result<InfoReport> {
+    pub fn info(&self) -> Result<Info> {
         let ppq = self.ppq()?;
         let smf = self.smf()?;
 
@@ -738,7 +730,7 @@ impl Take {
         let opening_signature = time_signatures.moments.first();
 
         let exact_length_bars = length_bars.filter(|&count| count > u64::from(u32::MAX));
-        let info = Info {
+        Ok(Info {
             format: format_number(smf.header.format),
             independent_sequences,
             tracks: smf.tracks.len(),
@@ -760,9 +752,6 @@ impl Take {
             length_bars: length_bars.and_then(|count| count.try_into().ok()),
             no_bars,
             truncated: self.truncated.clone(),
-        };
-        Ok(InfoReport {
-            info,
             time_signature_conflicts: time_signatures.unranked(0, None),
             exact_length_bars,
         })

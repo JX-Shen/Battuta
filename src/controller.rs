@@ -32,6 +32,7 @@ use std::sync::Arc;
 /// A candidate is `Option<u8>`: `None` is a track whose last word at that Tick
 /// is a Reset All Controllers — #63.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive] // #146
 pub struct Controller {
     pub channel: u8,
     pub controller: u8,
@@ -62,6 +63,7 @@ pub enum ControllerExtreme {
 /// reason `StatedProgram` is not `ProgramChange`: two types under one name in
 /// one crate would read as one type.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive] // #146
 pub struct StatedController {
     pub track: usize,
     /// The names that track states, in written order; empty where it states
@@ -76,6 +78,7 @@ pub struct StatedController {
 /// The Controllers of a passage: what each of its channels holds when it begins,
 /// and where the passage states another.
 #[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive] // #146
 pub struct Controllers {
     pub controllers: Vec<Controller>,
     pub stated: Vec<StatedController>,

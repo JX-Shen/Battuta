@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 /// Channel Pressure in force at a requested Tick, including its source (#137).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive] // #146
 pub struct ChannelPressureAt {
     pub channel: u8,
     pub tick: u32,
@@ -21,40 +22,23 @@ pub struct ChannelPressureAt {
 /// The channel messages one track states at a Tick.
 /// Tracks have no Rank between them.
 #[derive(Debug, Serialize)]
+#[non_exhaustive] // #146
 pub struct TrackChannelEvents {
     pub track: usize,
     pub track_names: Arc<[String]>,
     pub tick: u32,
     pub events: Vec<ChannelEvent>,
     /// Whether a note on this track participates in a causal pair (#133).
-    #[serde(skip)]
     pub orders_with_note: bool,
 }
 
+/// A channel message at a Tick, including the written form of any release.
 #[derive(Debug, PartialEq, Eq, Serialize)]
+#[non_exhaustive] // #146
 pub struct ChannelEvent {
     pub channel: u8,
     #[serde(flatten)]
     pub event: ChannelEventKind,
-}
-
-/// A track's written channel messages and their opening disclosures (#137).
-#[derive(Debug, Serialize)]
-#[non_exhaustive]
-pub struct TrackChannelEventsReport {
-    pub track: usize,
-    pub track_names: Arc<[String]>,
-    pub tick: u32,
-    pub events: Vec<ChannelEventReading>,
-    pub orders_with_note: bool,
-}
-
-/// A channel message and the written form of a release, if it is one (#137).
-#[derive(Debug, Serialize)]
-#[non_exhaustive]
-pub struct ChannelEventReading {
-    #[serde(flatten)]
-    pub message: ChannelEvent,
     /// The written release when this message releases a key (#137).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub release: Option<NoteRelease>,
@@ -174,27 +158,8 @@ impl Take {
     }
 
     /// Channel messages at a Tick, grouped by track in written order.
-    /// The sequence retains identical statements.
+    /// The sequence retains identical statements and the written encoding of each release.
     pub fn channel_events_at(&self, tick: u32) -> Result<Vec<TrackChannelEvents>> {
-        Ok(self
-            .channel_events_report_at(tick)?
-            .into_iter()
-            .map(|track| TrackChannelEvents {
-                track: track.track,
-                track_names: track.track_names,
-                tick: track.tick,
-                events: track
-                    .events
-                    .into_iter()
-                    .map(|event| event.message)
-                    .collect(),
-                orders_with_note: track.orders_with_note,
-            })
-            .collect())
-    }
-
-    /// Channel messages at a Tick with the written encoding of each release.
-    pub fn channel_events_report_at(&self, tick: u32) -> Result<Vec<TrackChannelEventsReport>> {
         let smf = self.smf()?;
         let keys = KeyHistory::read(&smf);
         let mut found = Vec::new();
@@ -212,8 +177,6 @@ impl Take {
                 let TrackEventKind::Midi { channel, message } = event.kind else {
                     continue;
                 };
-                let kind = ChannelEventKind::from_midi(message);
-                let channel = channel.as_int();
                 let release = match message {
                     MidiMessage::NoteOff { vel, .. } => Some(NoteRelease::NoteOff {
                         velocity: vel.as_int(),
@@ -225,11 +188,9 @@ impl Take {
                 };
                 opening.push((
                     order,
-                    ChannelEventReading {
-                        message: ChannelEvent {
-                            channel,
-                            event: kind,
-                        },
+                    ChannelEvent {
+                        channel: channel.as_int(),
+                        event: ChannelEventKind::from_midi(message),
                         release,
                     },
                     event.kind,
@@ -246,7 +207,7 @@ impl Take {
                         opening[index + 1..]
                             .iter()
                             .any(|(other_order, other, other_kind)| {
-                                (event.message.event.is_note() || other.message.event.is_note())
+                                (event.event.is_note() || other.event.is_note())
                                     && keys
                                         .rank_pair_at(
                                             tick,
@@ -257,7 +218,7 @@ impl Take {
                             })
                     });
             let names = crate::take::track_names(events);
-            found.push(TrackChannelEventsReport {
+            found.push(TrackChannelEvents {
                 track,
                 track_names: names,
                 tick,

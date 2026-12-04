@@ -68,7 +68,7 @@ pub struct Args {
 #[derive(serde::Serialize)]
 struct InfoJson<'a> {
     #[serde(flatten)]
-    report: &'a battuta::take::InfoReport,
+    info: &'a battuta::Info,
     #[serde(skip_serializing_if = "Option::is_none")]
     tempo_at: Option<&'a battuta::take::TempoAt>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -81,8 +81,7 @@ struct InfoJson<'a> {
 
 pub fn run(args: Args) -> battuta::Result<()> {
     let take = battuta::Take::read(&args.take)?;
-    let report = take.info_report()?;
-    let info = &report.info;
+    let info = take.info()?;
     let track_name_bytes = take.track_name_bytes()?;
     let track_names = crate::wording::TrackNames::in_take(&track_name_bytes);
     let sequences = take.independent_sequences()?;
@@ -96,7 +95,7 @@ pub fn run(args: Args) -> battuta::Result<()> {
         println!(
             "{}",
             track_names.json(&InfoJson {
-                report: &report,
+                info: &info,
                 tempo_at: tempo_at.as_ref(),
                 timeline: info
                     .independent_sequences
@@ -116,7 +115,7 @@ pub fn run(args: Args) -> battuta::Result<()> {
     }
 
     if let Some(sequences) = sequences {
-        crate::wording::independent_sequences(info);
+        crate::wording::independent_sequences(&info);
         crate::wording::sequence_ends(&sequences);
         return Ok(());
     }
@@ -139,8 +138,7 @@ pub fn run(args: Args) -> battuta::Result<()> {
         .time_signature
         .map(|signature| signature.to_string())
         .or_else(|| {
-            report
-                .time_signature_conflicts
+            info.time_signature_conflicts
                 .first()
                 .filter(|conflict| Some(conflict.from) == info.time_signature_stated_from)
                 .map(signature_conflict)
@@ -180,7 +178,7 @@ pub fn run(args: Args) -> battuta::Result<()> {
         ],
         vec![
             "length".to_string(),
-            match info.length_bars.map(u64::from).or(report.exact_length_bars) {
+            match info.length_bars.map(u64::from).or(info.exact_length_bars) {
                 Some(bars) => format!("{} ticks ({bars} bars)", info.length_ticks),
                 None => format!(
                     "{} ticks ({}; {})",
@@ -191,7 +189,7 @@ pub fn run(args: Args) -> battuta::Result<()> {
             },
         ],
     ]);
-    for conflict in report
+    for conflict in info
         .time_signature_conflicts
         .iter()
         .filter(|item| Some(item.from) != info.time_signature_stated_from)

@@ -13,6 +13,7 @@ use std::sync::Arc;
 /// soundfonts are the same Take here, which is the point: "the brass sounds
 /// wrong" has to stay answerable as either a Piece problem or a Rig problem.
 #[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive] // #146
 pub struct Diff {
     /// The tolerance this diff was matched with, in Ticks.
     ///
@@ -92,6 +93,13 @@ pub struct Diff {
     /// every Elapsed time is, may be heard elsewhere in the after Take — #73.
     /// Not a difference, and `is_empty` does not consult it.
     pub elapsed_times_differ: bool,
+
+    /// Controller comparisons involving at least one candidate set (#137).
+    pub controller_candidate_differences: Vec<ControllerCandidateDifference>,
+    /// Sites with more than one voice assignment at the same total pitch
+    /// distance, even where note attributes resolve the choice (#121).
+    pub ambiguous_note_matches: Vec<AmbiguousNoteMatch>,
+    pub stacked_note_matches: Vec<StackedNoteMatch>,
 }
 
 /// The two Takes' lengths in Ticks.
@@ -103,6 +111,7 @@ pub struct LengthDifference {
 
 /// Two Tempo readings, at least one holding unresolved candidates.
 #[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive] // #146
 pub struct TempoCandidateDifference {
     pub from: u32,
     pub until: Option<u32>,
@@ -114,6 +123,7 @@ pub struct TempoCandidateDifference {
 
 /// An uncomparable Bend interval. An empty side has no value conflict.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive] // #146
 pub struct UnrankedBend {
     pub channel: u8,
     pub from: u32,
@@ -124,6 +134,7 @@ pub struct UnrankedBend {
 
 /// Program intervals excluded from value comparison — #42.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive] // #146
 pub struct UnrankedProgram {
     pub channel: u8,
     #[serde(flatten)]
@@ -134,6 +145,7 @@ pub struct UnrankedProgram {
 /// `None` is a track whose last word at that Tick is a Reset All Controllers —
 /// #63.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive] // #146
 pub struct UnrankedController {
     pub channel: u8,
     pub controller: u8,
@@ -143,6 +155,7 @@ pub struct UnrankedController {
 
 /// Both Controller readings in an interval that has an unresolved side (#137).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive] // #146
 pub struct ControllerCandidateDifference {
     pub channel: u8,
     pub controller: u8,
@@ -156,6 +169,7 @@ pub struct ControllerCandidateDifference {
 
 /// A Channel-state/strike site present in either Take; not a value interval.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive] // #146
 pub struct UnrankedStateSite {
     pub site: UnrankedAcross,
     pub in_before: bool,
@@ -170,6 +184,7 @@ pub struct UnrankedStateSite {
 /// for itself — so the names come in pairs of lists, as a `RankedStatement`'s
 /// do, rather than splitting the site in two. See #61.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive] // #146
 pub struct UnrankedAcross {
     pub tick: u32,
     pub channel: Option<u8>,
@@ -224,6 +239,7 @@ impl UnrankedAcross {
 ///
 /// No channel, because tempo has none: one tempo governs the whole Take.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[non_exhaustive] // #146
 pub struct TempoDifference {
     pub from: u32,
     pub until: Option<u32>,
@@ -243,6 +259,7 @@ pub struct TempoDifference {
 /// Every field is optional together, because a Take may state no tempo at all
 /// across the span — the case a Take stating 120 must never be confused with.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[non_exhaustive] // #146
 pub struct TempoSide {
     pub at_start: Option<Tempo>,
     pub at_end: Option<Tempo>,
@@ -258,6 +275,7 @@ pub struct TempoSide {
 /// `BendSide` for what each side carries and `StatedBend::value` for what the
 /// numbers mean.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[non_exhaustive] // #146
 pub struct BendDifference {
     pub channel: u8,
     pub from: u32,
@@ -282,6 +300,7 @@ pub struct BendDifference {
 /// and a channel never bent are two different Pieces, the same distinction
 /// `ControllerSide` draws between holding 0 and holding nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[non_exhaustive] // #146
 pub struct BendSide {
     pub at_start: Option<i16>,
     pub at_end: Option<i16>,
@@ -303,6 +322,7 @@ pub struct BendSide {
 /// the other, moved. That claim would need a parameter under ADR-0004; the two
 /// sides are read separately and this only says where they differ.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive] // #146
 pub struct ControllerDifference {
     pub channel: u8,
     pub controller: u8,
@@ -330,6 +350,7 @@ pub struct ControllerDifference {
 /// Tick of every reset inside the span. A side with a reset in either and a
 /// null `at_end` ends the span reset, by the last of them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive] // #146
 pub struct ControllerSide {
     pub at_start: Option<u8>,
     pub at_end: Option<u8>,
@@ -354,6 +375,7 @@ pub struct ControllerSide {
 /// two different Pieces, and this is the one place that difference is visible
 /// rather than audible-by-accident.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[non_exhaustive] // #146
 pub struct ProgramDifference {
     pub channel: u8,
     pub at: u32,
@@ -372,6 +394,7 @@ pub struct ProgramDifference {
 /// no single name to report it under, and either name alone would leave a reader
 /// unable to find the note in one of the two Takes it is being told about.
 #[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive] // #146
 pub struct NoteChange {
     pub before: Note,
     pub after: Note,
@@ -404,8 +427,9 @@ impl Diff {
             || !self.unranked_state_sites.is_empty()
     }
 
-    /// Whether this summary has no determinate differences. See [`DiffReport`]
-    /// for Controller candidate comparisons and [`Self::has_unranked`] for #42.
+    /// Whether the comparison has no determinate differences, including between
+    /// Controller readings with disjoint candidate sets (#137).
+    /// See [`Self::has_unranked`] for #42.
     ///
     /// The orchestration and the controller data count. A Take whose horn part
     /// was a violin part has
@@ -421,6 +445,10 @@ impl Diff {
             && self.changed.is_empty()
             && self.programs.is_empty()
             && self.controllers.is_empty()
+            && !self
+                .controller_candidate_differences
+                .iter()
+                .any(|difference| difference.definite)
             && self.rank_disagreements.is_empty()
             && !self.not_compared.iter().any(|entry| {
                 entry.locations.iter().any(|location| {
@@ -453,38 +481,6 @@ impl Diff {
 /// `--tolerance`.
 const DEFAULT_TOLERANCE_DIVISOR: u32 = 4;
 
-/// A comparison with Controller candidate comparisons and note-matching disclosures.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[non_exhaustive]
-pub struct DiffReport {
-    #[serde(flatten)]
-    pub diff: Diff,
-    /// Controller comparisons involving at least one candidate set (#137).
-    pub controller_candidate_differences: Vec<ControllerCandidateDifference>,
-    /// Sites with more than one voice assignment at the same total pitch
-    /// distance, even where note attributes resolve the choice (#121).
-    pub ambiguous_note_matches: Vec<AmbiguousNoteMatch>,
-    pub stacked_note_matches: Vec<StackedNoteMatch>,
-}
-
-impl DiffReport {
-    /// Whether the report finds no determinate difference, including between
-    /// Controller readings with disjoint candidate sets (#137).
-    pub fn is_empty(&self) -> bool {
-        self.diff.is_empty()
-            && !self
-                .controller_candidate_differences
-                .iter()
-                .any(|difference| difference.definite)
-    }
-}
-
-/// Compare two Takes: what was added, what was removed, and what stayed but
-/// changed. See [diff_report] for the matching and its disclosures.
-pub fn diff(before: &Take, after: &Take, tolerance: Option<u32>) -> Result<Diff> {
-    diff_report(before, after, tolerance).map(|report| report.diff)
-}
-
 /// Compare two Takes with Controller candidates and note matching tie-breaks.
 ///
 /// Notes are matched on the same track and channel within the Tick tolerance.
@@ -497,7 +493,7 @@ pub fn diff(before: &Take, after: &Take, tolerance: Option<u32>) -> Result<Diff>
 /// chosen within a stack. The two Takes must state the same PPQ.
 /// When either Take has independent sequences, `not_compared` describes the
 /// local structure and the shared readings that the comparison omits (#138).
-pub fn diff_report(before: &Take, after: &Take, tolerance: Option<u32>) -> Result<DiffReport> {
+pub fn diff(before: &Take, after: &Take, tolerance: Option<u32>) -> Result<Diff> {
     before.require_complete()?;
     after.require_complete()?;
     let before_ppq = before.ppq()?;
@@ -601,7 +597,7 @@ pub fn diff_report(before: &Take, after: &Take, tolerance: Option<u32>) -> Resul
     } else {
         None
     };
-    let diff = Diff {
+    Ok(Diff {
         length_ticks,
         tolerance_ticks,
         same_tick_only,
@@ -625,9 +621,6 @@ pub fn diff_report(before: &Take, after: &Take, tolerance: Option<u32>) -> Resul
             && before.bar_grid(before_ppq).ok() != after.bar_grid(after_ppq).ok(),
         elapsed_times_differ: shared_timeline
             && !before.elapsed_times()?.reads_alike(&after.elapsed_times()?),
-    };
-    Ok(DiffReport {
-        diff,
         controller_candidate_differences,
         ambiguous_note_matches,
         stacked_note_matches,

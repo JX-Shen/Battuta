@@ -1517,19 +1517,15 @@ pub fn stated_program(readings: &Readings, stated: &StatedProgram) -> Vec<String
 /// ordering or a change of value, and the form of any written releases.
 pub fn first_tick_events(
     readings: &Readings,
-    tracks: &[battuta::channel_event::TrackChannelEventsReport],
+    tracks: &[battuta::TrackChannelEvents],
 ) -> Vec<Vec<String>> {
     use battuta::ChannelEventKind::*;
 
     tracks
         .iter()
         .filter_map(|found| {
-            let mut events: Vec<_> = found
-                .events
-                .iter()
-                .map(|item| (&item.message, item.release))
-                .collect();
-            events.dedup_by(|(a, _), (b, _)| {
+            let mut events: Vec<_> = found.events.iter().collect();
+            events.dedup_by(|a, b| {
                 a == b
                     && !a.event.is_note()
                     && !matches!(a.event, ChannelMode { .. } | ResetAllControllers)
@@ -1541,7 +1537,7 @@ pub fn first_tick_events(
                         }
                     )
             });
-            let has_other_messages = events.iter().any(|(event, _)| {
+            let has_other_messages = events.iter().any(|event| {
                 matches!(
                     event.event,
                     ChannelMode { .. }
@@ -1556,21 +1552,15 @@ pub fn first_tick_events(
             });
             if !found.orders_with_note
                 && !has_other_messages
-                && events
-                    .iter()
-                    .filter(|(event, _)| !event.event.is_note())
-                    .count()
-                    < 2
+                && events.iter().filter(|event| !event.event.is_note()).count() < 2
             {
-                events.retain(|(event, _)| matches!(event.event, Release { .. }));
+                events.retain(|event| matches!(event.event, Release { .. }));
             }
-            let (first, _) = events.first()?;
-            let same_channel = events
-                .iter()
-                .all(|(event, _)| event.channel == first.channel);
+            let first = events.first()?;
+            let same_channel = events.iter().all(|event| event.channel == first.channel);
             let said = events
                 .iter()
-                .filter_map(|(event, release)| {
+                .filter_map(|event| {
                     let cell = match event.event {
                         Program { program: value } => program(event.channel, Some(value)),
                         Controller { controller, value } | ChannelMode { controller, value } => {
@@ -1584,7 +1574,7 @@ pub fn first_tick_events(
                         ResetAllControllers => "Reset All Controllers".to_string(),
                         Strike { pitch: key } => format!("{} strike", pitch(key)),
                         Release { pitch: key } => {
-                            let release = release.and_then(release_reading);
+                            let release = event.release.and_then(release_reading);
                             format!("{} {}", pitch(key), release.as_deref().unwrap_or("release"))
                         }
                         _ => return None,

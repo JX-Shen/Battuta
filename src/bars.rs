@@ -16,6 +16,7 @@ const MAX_BAR: u64 = u32::MAX as u64 + 1;
 
 /// A Time Signature whose count of notated thirty-seconds differs from the Bar grid (#140).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[non_exhaustive] // #146
 pub struct StatedBb {
     pub track: usize,
     pub tick: u32,
@@ -70,6 +71,7 @@ impl BarSpan {
 
 /// Notes started earlier whose voices may reach a passage's opening (#137).
 #[derive(Debug, Default, PartialEq, Eq)]
+#[non_exhaustive] // #146
 pub struct HeldVoices {
     /// How many still sound in every ordering of the Take's tracks.
     pub sounding: usize,

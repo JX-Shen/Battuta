@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 /// A site belongs to a window with another correspondence at the same
 /// total Tick and pitch distances (#121, #135).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[non_exhaustive] // #146
 pub struct AmbiguousNoteMatch {
     pub track: usize,
     pub channel: u8,

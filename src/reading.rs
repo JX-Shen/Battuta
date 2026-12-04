@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 /// A possible value after a Tick, from the last statement on this track.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive] // #146
 pub struct Candidate<T> {
     pub track: usize,
     /// The names that track states, in written order; empty where it states
@@ -98,6 +99,7 @@ impl<T: Copy, C> Reading<T, C> {
 /// An indeterminate half-open interval, clipped to the requested window.
 /// Candidate Ticks retain the original source locations. None ends with the Take.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive] // #146
 pub struct UnrankedSpan<T> {
     pub from: u32,
     pub until: Option<u32>,
@@ -125,6 +127,7 @@ impl<T> UnrankedSpan<T> {
 
 /// An interval excluded from comparison. Empty candidates mean that side has no conflict.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive] // #146
 pub struct UnrankedComparison<T> {
     pub from: u32,
     pub until: Option<u32>,

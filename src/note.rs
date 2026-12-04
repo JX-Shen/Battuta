@@ -34,6 +34,7 @@ impl fmt::Display for NoteId {
 
 /// One note of a Take, in the Take's own units: ticks, not seconds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive] // #146
 pub struct Note {
     pub id: NoteId,
     pub track: usize,

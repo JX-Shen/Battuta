@@ -61,6 +61,7 @@ pub enum Uncompared {
 
 /// Content `diff` did not compare, with its count and any known differences (#62, #138).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive] // #146
 pub struct NotCompared {
     pub kind: Uncompared,
     #[serde(flatten)]

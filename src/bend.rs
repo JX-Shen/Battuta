@@ -21,6 +21,7 @@ use std::sync::Arc;
 
 /// A channel's starting reading and the coverage of its interval summary — #42.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive] // #146
 pub struct Bend {
     pub channel: u8,
     pub value: Reading<i16>,
@@ -59,6 +60,7 @@ pub(crate) fn timeline(stated: &[StatedBend], channel: u8) -> Timeline<i16> {
 /// The bends of a passage: how far each of its channels is bent when it begins,
 /// and where the passage bends one.
 #[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive] // #146
 pub struct Bends {
     pub bends: Vec<Bend>,
     pub stated: Vec<StatedBend>,
@@ -71,6 +73,7 @@ pub struct Bends {
 /// `StatedController` is not `ControlChange`: two types under one name in one
 /// crate would read as one type.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive] // #146
 pub struct StatedBend {
     pub track: usize,
     /// The names that track states, in written order; empty where it states

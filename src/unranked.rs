@@ -30,6 +30,7 @@ use std::sync::Arc;
 /// unranked`), and because a reader looking for what to do next needs the
 /// statement rather than one of the notes under it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[non_exhaustive] // #146
 pub struct Unranked {
     pub tick: u32,
     /// The channel whose state this is, or `null` where the state has no

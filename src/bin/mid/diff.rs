@@ -232,8 +232,7 @@ pub struct Args {
 pub fn run(args: Args) -> battuta::Result<()> {
     let before = battuta::Take::read(&args.before)?;
     let after = battuta::Take::read(&args.after)?;
-    let report = battuta::diff::diff_report(&before, &after, args.tolerance)?;
-    let diff = &report.diff;
+    let diff = &battuta::diff::diff(&before, &after, args.tolerance)?;
     let track_names = crate::wording::TrackNames {
         before: &before.track_name_bytes()?,
         after: &after.track_name_bytes()?,
@@ -247,7 +246,7 @@ pub fn run(args: Args) -> battuta::Result<()> {
     eprintln!("{}", crate::wording::diff_tolerance(diff));
 
     if args.json {
-        println!("{}", track_names.json(&report));
+        println!("{}", track_names.json(diff));
         return Ok(());
     }
 
@@ -280,9 +279,9 @@ pub fn run(args: Args) -> battuta::Result<()> {
     let not_compared = (!diff.not_compared.is_empty())
         .then(|| crate::wording::not_compared(track_names, &diff.not_compared));
 
-    if report.is_empty() {
+    if diff.is_empty() {
         let sites = unranked_rows(readings, &diff.unranked_sites);
-        let states = unranked_state_rows(readings, &report);
+        let states = unranked_state_rows(readings, diff);
         if !sites.is_empty() || !states.is_empty() {
             for line in frame() {
                 println!("{line}");
@@ -308,7 +307,7 @@ pub fn run(args: Args) -> battuta::Result<()> {
                 println!("{not_compared}");
             }
         }
-        show_note_matches(&report);
+        show_note_matches(diff);
         return Ok(());
     }
 
@@ -385,7 +384,7 @@ pub fn run(args: Args) -> battuta::Result<()> {
     // Last, and after the differences rather than among them, because they are
     // not differences.
     rows.extend(unranked_rows(readings, &diff.unranked_sites));
-    rows.extend(unranked_state_rows(readings, &report));
+    rows.extend(unranked_state_rows(readings, diff));
     for line in frame() {
         println!("{line}");
     }
@@ -396,24 +395,23 @@ pub fn run(args: Args) -> battuta::Result<()> {
     if let Some(not_compared) = &not_compared {
         println!("{not_compared}");
     }
-    show_note_matches(&report);
+    show_note_matches(diff);
     Ok(())
 }
 
-fn show_note_matches(report: &battuta::diff::DiffReport) {
-    for stack in &report.stacked_note_matches {
+fn show_note_matches(diff: &battuta::Diff) {
+    for stack in &diff.stacked_note_matches {
         println!("{}", crate::wording::stacked_note_match(stack));
     }
-    for site in &report.ambiguous_note_matches {
+    for site in &diff.ambiguous_note_matches {
         println!("{}", crate::wording::ambiguous_note_match(site));
     }
 }
 
 fn unranked_state_rows(
     readings: &crate::wording::Readings,
-    report: &battuta::diff::DiffReport,
+    diff: &battuta::Diff,
 ) -> Vec<Vec<String>> {
-    let diff = &report.diff;
     let track_names = readings.track_names;
     let mut rows = Vec::new();
     for interval in &diff.unranked_tempos {
@@ -445,7 +443,7 @@ fn unranked_state_rows(
             |value| value.to_string(),
         ));
     }
-    for item in &report.controller_candidate_differences {
+    for item in &diff.controller_candidate_differences {
         rows.push(crate::wording::controller_candidate_difference(
             readings, item,
         ));

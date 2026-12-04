@@ -24,6 +24,7 @@ use std::sync::Arc;
 
 /// A channel's starting Program reading and any indeterminate intervals — #42.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive] // #146
 pub struct Program {
     pub channel: u8,
     pub program: Reading<u8>,
@@ -37,6 +38,7 @@ pub struct Program {
 /// `midly::MidiMessage::ProgramChange` is the event as the format holds it, and
 /// two types under one name in one crate would read as one type.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive] // #146
 pub struct StatedProgram {
     pub track: usize,
     /// The names that track states, in written order; empty where it states
@@ -55,6 +57,7 @@ pub struct StatedProgram {
 /// a listener hears and what `play` hands the synthesiser. So each fact appears
 /// once, and the events are the changes that happen *during* the passage.
 #[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive] // #146
 pub struct Programs {
     pub programs: Vec<Program>,
     pub stated: Vec<StatedProgram>,

@@ -176,6 +176,7 @@ impl RankedPairKind {
 /// disclosed separately as an `UnrankedSite`, including at a Tick with a
 /// disagreement in a written relation (#116).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive] // #146
 pub struct RankDisagreement {
     pub tick: u32,
     pub channel: u8,
@@ -187,6 +188,7 @@ pub struct RankDisagreement {
 
 /// A state statement within a disagreement's Tick, channel and pair. #33.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive] // #146
 pub struct RankedStatement {
     pub track: usize,
     /// The names the statement's track states in each Take, in written order,
@@ -266,6 +268,7 @@ pub enum RankRelationChange {
 /// `in_before` and `in_after` say which of the two Takes leaves it open. Both
 /// are true where both do, which is what a Take compared with itself produces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[non_exhaustive] // #146
 pub struct UnrankedSite {
     pub tick: u32,
     pub channel: u8,
