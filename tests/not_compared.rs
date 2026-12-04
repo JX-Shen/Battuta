@@ -1021,3 +1021,106 @@ fn reordering_continuation_bytes_changes_the_assembled_tuning() {
         json!([])
     );
 }
+
+#[test]
+fn a_standalone_f7_keeps_its_order_against_channel_messages() {
+    use common::{build_state_tracks, release, strike};
+    let dir = tempfile::tempdir().unwrap();
+    let escape = (10, TrackEventKind::Escape(&[0xb0, 120, 0]));
+    let on = strike(10, 60);
+    let off = release(20, 60);
+    let a = build_state_tracks(&dir.path().join("source.mid"), &[vec![on, escape, off]]);
+    let b = build_state_tracks(&dir.path().join("target.mid"), &[vec![escape, on, off]]);
+    let edits = dir.path().join("edits.json");
+    for (before, after) in [(&a, &b), (&b, &a)] {
+        let diff = diff_json(before.to_str().unwrap(), after);
+        assert_eq!(diff["not_compared"][0]["kind"], "other");
+        assert_eq!(diff["not_compared"][0]["locations"][0]["tick"], 10);
+        mid()
+            .arg("diff")
+            .args([before, after])
+            .assert()
+            .success()
+            .stdout(predicates::str::contains("standalone F7 order"));
+        mid()
+            .args(["derive", "--json"])
+            .args([before, after])
+            .arg("-o")
+            .arg(&edits)
+            .assert()
+            .failure()
+            .stdout(predicates::str::contains("event_order"));
+        assert!(!edits.exists());
+    }
+    assert_eq!(
+        diff_json(a.to_str().unwrap(), &a)["not_compared"],
+        json!([])
+    );
+}
+
+#[test]
+fn gm_system_on_and_program_are_compared_in_written_order() {
+    use common::{build_state_tracks, event_stream, program_change, release, strike};
+    let dir = tempfile::tempdir().unwrap();
+    let gm = (100, TrackEventKind::SysEx(&[0x7e, 0x7f, 0x09, 0x01, 0xf7]));
+    let program = program_change(100, 40);
+    let on = strike(160, 60);
+    let off = release(300, 60);
+    let a = build_state_tracks(
+        &dir.path().join("program-first.mid"),
+        &[vec![program, gm, on, off]],
+    );
+    let b = build_state_tracks(
+        &dir.path().join("reset-first.mid"),
+        &[vec![gm, program, on, off]],
+    );
+    for (before, after) in [(&a, &b), (&b, &a)] {
+        let diff = diff_json(before.to_str().unwrap(), after);
+        assert_eq!(diff["not_compared"][0]["kind"], "sysex");
+        assert_eq!(diff["not_compared"][0]["locations"][0]["tick"], 100);
+        mid()
+            .arg("diff")
+            .args([before, after])
+            .assert()
+            .success()
+            .stdout(predicates::str::contains(
+                "SysEx order on track 0 at Tick 100",
+            ));
+    }
+    assert_eq!(
+        diff_json(b.to_str().unwrap(), &b)["not_compared"],
+        json!([])
+    );
+    let edits = dir.path().join("edits.json");
+    mid()
+        .args(["derive", "--json"])
+        .args([&b, &a])
+        .arg("-o")
+        .arg(&edits)
+        .assert()
+        .failure()
+        .stdout(predicates::str::contains("sysex_order"));
+    assert!(!edits.exists());
+    mid()
+        .args(["derive", "--json"])
+        .args([&a, &b])
+        .arg("-o")
+        .arg(&edits)
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("event_for_event"));
+    let values: Value = serde_json::from_slice(&std::fs::read(&edits).unwrap()).unwrap();
+    assert_eq!(
+        values["edits"],
+        json!([{"kind":"set_program","track":0,"channel":0,"tick":100,"program":40}])
+    );
+    let replay = dir.path().join("replay.mid");
+    mid()
+        .arg("apply")
+        .args([&a, &edits])
+        .arg("-o")
+        .arg(&replay)
+        .assert()
+        .success();
+    assert_eq!(event_stream(&replay), event_stream(&b));
+}

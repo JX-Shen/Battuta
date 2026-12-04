@@ -1208,6 +1208,13 @@ fn rank_changes(before: &Smf<'_>, after: &Smf<'_>) -> (BTreeSet<ChannelAddress>,
             if before == after {
                 continue;
             }
+            let gm_before = programs_before_gm_reset(&before);
+            let gm_after = programs_before_gm_reset(&after);
+            corrections.extend(
+                gm_before
+                    .difference(&gm_after)
+                    .map(|&statement| (track, tick, statement)),
+            );
             let reset_before = reset_controllers(&before);
             let reset_after = reset_controllers(&after);
             corrections.extend(
@@ -1256,6 +1263,28 @@ fn rank_changes(before: &Smf<'_>, after: &Smf<'_>) -> (BTreeSet<ChannelAddress>,
         }
     }
     (corrections, refusals)
+}
+
+fn programs_before_gm_reset(events: &[TrackEventKind<'_>]) -> BTreeSet<Statement> {
+    let mut seen = BTreeSet::new();
+    let mut overwritten = BTreeSet::new();
+    let mut reset = false;
+    for event in events.iter().rev() {
+        match event {
+            TrackEventKind::SysEx(payload) if crate::rank::gm_system_on(payload) => reset = true,
+            TrackEventKind::Midi {
+                channel,
+                message: MidiMessage::ProgramChange { .. },
+            } => {
+                let statement = Statement::program(channel.as_int());
+                if seen.insert(statement) && reset {
+                    overwritten.insert(statement);
+                }
+            }
+            _ => {}
+        }
+    }
+    overwritten
 }
 
 struct NewOrder {
@@ -1606,6 +1635,17 @@ fn event_differences(
             .into_iter()
             .map(|(track, tick)| {
                 UnreachableDifference::at(UnreachableKind::SysExOrder, track, tick)
+            }),
+    );
+    differences.extend(
+        crate::uncompared::system_order_changes(before, after)
+            .into_iter()
+            .map(|(track, tick, pair)| {
+                let kind = match pair {
+                    crate::uncompared::SystemOrder::ResetAndProgram => UnreachableKind::SysExOrder,
+                    crate::uncompared::SystemOrder::EscapeAndChannel => UnreachableKind::EventOrder,
+                };
+                UnreachableDifference::at(kind, track, tick)
             }),
     );
     for (track, tick) in crate::rank::release_order_changes(before, after) {

@@ -1759,10 +1759,10 @@ pub fn not_compared(track_names: TrackNames, kinds: &[battuta::NotCompared]) -> 
                 channel,
                 pitch,
             } => {
-                let label = if *kind == battuta::Uncompared::Text {
-                    "instrument name"
-                } else {
-                    uncompared(*kind)
+                let label = match kind {
+                    battuta::Uncompared::Text => "instrument name",
+                    battuta::Uncompared::Other => "standalone F7",
+                    _ => uncompared(*kind),
                 };
                 let named =
                     track_in_both(*track, before_track_names, after_track_names, track_names);

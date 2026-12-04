@@ -13,6 +13,7 @@ use midly::{MetaMessage, MidiMessage, TrackEventKind};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::hash::Hash;
 use std::sync::Arc;
 
 /// A kind of Piece content `diff` does not compare.
@@ -204,11 +205,15 @@ pub(crate) fn not_compared(
         }
     }
 
+    let system_orders = system_order_changes(before_smf, after_smf);
     let mut sysex_locations = Vec::new();
     let same_tick = sysex_order_locations(before_smf, after_smf);
     for (track, tick) in same_tick
         .into_iter()
         .chain(split_sysex_changes(before_smf, after_smf))
+        .chain(system_orders.iter().filter_map(|&(track, tick, pair)| {
+            (pair == SystemOrder::ResetAndProgram).then_some((track, tick))
+        }))
         .collect::<std::collections::BTreeSet<_>>()
     {
         let [before_names, after_names] = names_at(track);
@@ -229,7 +234,21 @@ pub(crate) fn not_compared(
     }
 
     let mut written_locations = BTreeMap::<_, Vec<_>>::new();
-    for (track, site) in written_order_changes(before_smf, after_smf) {
+    let escape_locations = system_orders.into_iter().filter_map(|(track, tick, pair)| {
+        (pair == SystemOrder::EscapeAndChannel).then_some((
+            track,
+            WrittenOrderSite {
+                tick,
+                kind: Uncompared::Other,
+                channel: None,
+                pitch: None,
+            },
+        ))
+    });
+    for (track, site) in written_order_changes(before_smf, after_smf)
+        .into_iter()
+        .chain(escape_locations)
+    {
         let [before_names, after_names] = names_at(track);
         written_locations
             .entry(site.kind)
@@ -532,9 +551,9 @@ pub(crate) fn split_sysex_changes(
     before: &midly::Smf<'_>,
     after: &midly::Smf<'_>,
 ) -> Vec<(usize, u32)> {
-    fn split_payloads<'a>(
-        track: &[midly::TrackEvent<'a>],
-    ) -> BTreeMap<(u32, u32), BTreeMap<Cow<'a, [u8]>, usize>> {
+    type SplitPayloads<'a> = BTreeMap<(u32, u32), BTreeMap<Cow<'a, [u8]>, usize>>;
+
+    fn split_payloads<'a>(track: &[midly::TrackEvent<'a>]) -> SplitPayloads<'a> {
         let completed = complete_sysex(track.iter().scan(0, |tick, event| {
             *tick += event.delta.as_int();
             Some((*tick, event.kind))
@@ -595,24 +614,112 @@ fn complete_sysex<'a>(
     complete
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum SystemOrder {
+    ResetAndProgram,
+    EscapeAndChannel,
+}
+
+pub(crate) fn system_order_changes(
+    before: &midly::Smf<'_>,
+    after: &midly::Smf<'_>,
+) -> Vec<(usize, u32, SystemOrder)> {
+    let mut changes = Vec::new();
+    let program = |event: &TrackEventKind<'_>| {
+        matches!(
+            event,
+            TrackEventKind::Midi {
+                message: MidiMessage::ProgramChange { .. },
+                ..
+            }
+        )
+    };
+    let reset = |event: &TrackEventKind<'_>| matches!(event, TrackEventKind::SysEx(_));
+    let midi = |event: &TrackEventKind<'_>| matches!(event, TrackEventKind::Midi { .. });
+    let escape = |event: &TrackEventKind<'_>| matches!(event, TrackEventKind::Escape(_));
+    for (track, (before, after)) in before.tracks.iter().zip(&after.tracks).enumerate() {
+        if before == after {
+            continue;
+        }
+        let after = system_sequences(after);
+        for (tick, before) in system_sequences(before) {
+            let Some(after) = after.get(&tick) else {
+                continue;
+            };
+            if order_reversed(&before, after, |a, b| {
+                (reset(a) && program(b)) || (program(a) && reset(b))
+            }) {
+                changes.push((track, tick, SystemOrder::ResetAndProgram));
+            }
+            if order_reversed(&before, after, |a, b| {
+                (escape(a) && midi(b)) || (midi(a) && escape(b))
+            }) {
+                changes.push((track, tick, SystemOrder::EscapeAndChannel));
+            }
+        }
+    }
+    changes
+}
+
+fn system_sequences<'a>(
+    events: &[midly::TrackEvent<'a>],
+) -> BTreeMap<u32, Vec<TrackEventKind<'a>>> {
+    let mut sites = BTreeMap::new();
+    let mut at = Vec::new();
+    let mut tick = 0;
+    let mut continuing = false;
+    let finish = |sites: &mut BTreeMap<_, _>, tick, at: &mut Vec<_>| {
+        if at
+            .iter()
+            .any(|kind| !matches!(kind, TrackEventKind::Midi { .. }))
+        {
+            sites.insert(tick, std::mem::take(at));
+        } else {
+            at.clear();
+        }
+    };
+    for event in events {
+        let delta = event.delta.as_int();
+        if delta != 0 {
+            finish(&mut sites, tick, &mut at);
+            tick += delta;
+        }
+        match event.kind {
+            TrackEventKind::SysEx(payload) => {
+                continuing = !payload.ends_with(&[0xf7]);
+                if crate::rank::gm_system_on(payload) {
+                    at.push(event.kind);
+                }
+            }
+            TrackEventKind::Escape(bytes) if continuing => continuing = !bytes.ends_with(&[0xf7]),
+            TrackEventKind::Escape(_) | TrackEventKind::Midi { .. } => at.push(event.kind),
+            _ => {}
+        }
+    }
+    finish(&mut sites, tick, &mut at);
+    sites
+}
+
 /// Whether the same payload occurrences at a site reversed a causal pair.
-/// Correspond identical copies in their written order (#126).
 fn sysex_order_changed(before: &[Cow<'_, [u8]>], after: &[Cow<'_, [u8]>]) -> bool {
+    order_reversed(before, after, |first, second| {
+        crate::rank::sysex_tunings_conflict(first, second)
+    })
+}
+
+fn order_reversed<T: Eq + Hash>(before: &[T], after: &[T], pair: impl Fn(&T, &T) -> bool) -> bool {
     if before == after {
         return false;
     }
     let mut after_positions = HashMap::<_, VecDeque<_>>::new();
-    for (index, payload) in after.iter().enumerate() {
-        after_positions
-            .entry(payload.as_ref())
-            .or_default()
-            .push_back(index);
+    for (index, event) in after.iter().enumerate() {
+        after_positions.entry(event).or_default().push_back(index);
     }
     let matched: Vec<_> = before
         .iter()
-        .filter_map(|payload| {
-            let index = after_positions.get_mut(payload.as_ref())?.pop_front()?;
-            Some((index, payload))
+        .filter_map(|event| {
+            let index = after_positions.get_mut(event)?.pop_front()?;
+            Some((index, event))
         })
         .collect();
     matched
@@ -622,8 +729,7 @@ fn sysex_order_changed(before: &[Cow<'_, [u8]>], after: &[Cow<'_, [u8]>]) -> boo
             matched[index + 1..]
                 .iter()
                 .any(|(second_position, second)| {
-                    first_position > second_position
-                        && crate::rank::sysex_tunings_conflict(first, second)
+                    first_position > second_position && pair(first, second)
                 })
         })
 }
