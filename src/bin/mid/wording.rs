@@ -1935,6 +1935,18 @@ pub fn error(error: &battuta::Error) -> String {
     }
 }
 
+pub fn input_track_end(
+    side: &str,
+    path: &std::path::Path,
+    difference: &battuta::derive::UnreachableDifference,
+) -> String {
+    format!(
+        "{side} {}: {}",
+        path.display(),
+        unreachable_difference(difference)
+    )
+}
+
 pub fn unreachable_difference(difference: &battuta::derive::UnreachableDifference) -> String {
     use battuta::derive::UnreachableKind;
     let kind = match difference.kind {

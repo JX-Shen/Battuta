@@ -107,16 +107,21 @@ pub fn derive_with_receipt(
     after.require_complete()?;
     let input = before.smf()?;
     let mut target = after.smf()?;
-    let mut track_ends: Vec<_> = [&input, &target]
-        .into_iter()
-        .flat_map(invalid_track_ends)
-        .map(|(track, tick)| UnreachableDifference::at(UnreachableKind::TrackEnd, track, tick))
-        .collect();
-    if !track_ends.is_empty() {
-        track_ends.sort_unstable();
-        track_ends.dedup();
-        return Err(Error::DeriveInvalidTrackEnds {
-            differences: track_ends,
+    let track_end_problems = |take: &Smf<'_>| {
+        invalid_track_ends(take)
+            .map(|(track, tick)| UnreachableDifference::at(UnreachableKind::TrackEnd, track, tick))
+            .collect::<Vec<_>>()
+    };
+    let before_ends = track_end_problems(&input);
+    let after_ends = track_end_problems(&target);
+    if !before_ends.is_empty() || !after_ends.is_empty() {
+        let mut differences: Vec<_> = before_ends.iter().chain(&after_ends).copied().collect();
+        differences.sort_unstable();
+        differences.dedup();
+        return Err(Error::DeriveInvalidInputTrackEnds {
+            differences,
+            before: before_ends,
+            after: after_ends,
         });
     }
     let rescaling = ppq::rescale(input.header.timing, &mut target)?;

@@ -308,27 +308,86 @@ fn invalid_track_ends_in_either_input_are_refused_before_replay() {
     let invalid = dir.path().join("invalid.mid");
     malformed.save(&invalid).unwrap();
 
+    let missing = dir.path().join("missing-end.mid");
+    let mut other = midly::Smf::parse(&bytes).unwrap();
+    other.tracks[2].pop();
+    other.save(&missing).unwrap();
+
+    let invalid_locations = [(0, 240), (1, 0), (2, 60)];
+    let missing_location = [(2, 480)];
     let output = dir.path().join("edits.json");
-    for pair in [[&valid, &invalid], [&invalid, &valid]] {
-        let command = mid()
-            .arg("derive")
-            .args(pair)
-            .arg("--json")
-            .arg("-o")
-            .arg(&output)
-            .assert()
-            .failure();
-        let report: Value = serde_json::from_slice(&command.get_output().stdout).unwrap();
+    for (before, after, source, target) in [
+        (&valid, &invalid, &[][..], &invalid_locations[..]),
+        (&invalid, &valid, &invalid_locations[..], &[][..]),
+        (
+            &invalid,
+            &invalid,
+            &invalid_locations[..],
+            &invalid_locations[..],
+        ),
+        (
+            &invalid,
+            &missing,
+            &invalid_locations[..],
+            &missing_location[..],
+        ),
+    ] {
+        let run = |json| {
+            let mut command = mid();
+            command
+                .arg("derive")
+                .args([before, after])
+                .arg("-o")
+                .arg(&output);
+            if json {
+                command.arg("--json");
+            }
+            command.output().unwrap()
+        };
+        let machine = run(true);
+        let human = run(false);
+        assert_eq!(machine.status.code(), Some(1));
+        assert_eq!(human.status.code(), Some(1));
+        assert!(human.stdout.is_empty());
+        assert_eq!(machine.stderr, human.stderr);
+        let report: Value = serde_json::from_slice(&machine.stdout).unwrap();
+        let mut locations = Vec::new();
+        for (side, path, issues) in [("source", before, source), ("target", after, target)] {
+            for &(track, tick) in issues {
+                locations.push(json!({"side": side, "path": path, "track": track, "tick": tick}));
+                let detail = format!(
+                    "{side} {}: track end on track {track} at Tick {tick}",
+                    path.display()
+                );
+                let stderr = std::str::from_utf8(&human.stderr).unwrap();
+                assert!(stderr.contains(&detail), "{stderr}");
+            }
+        }
+        assert_eq!(report["track_end_problems"], json!(locations));
+        let mut old_locations: Vec<_> = source.iter().chain(target).copied().collect();
+        old_locations.sort_unstable();
+        old_locations.dedup();
         assert_eq!(
             report["refusal"],
-            json!([
-                {"kind": "track_end", "track": 0, "tick": 240},
-                {"kind": "track_end", "track": 1, "tick": 0},
-                {"kind": "track_end", "track": 2, "tick": 60},
-            ])
+            json!(old_locations
+                .iter()
+                .map(|(track, tick)| json!({"kind": "track_end", "track": track, "tick": tick}))
+                .collect::<Vec<_>>())
         );
         assert!(!output.exists());
     }
+
+    let success = mid()
+        .args(["derive", "--json"])
+        .args([&valid, &valid])
+        .arg("-o")
+        .arg(&output)
+        .output()
+        .unwrap();
+    assert!(success.status.success(), "{success:?}");
+    let report: Value = serde_json::from_slice(&success.stdout).unwrap();
+    assert_eq!(report["replay"]["kind"], "event_for_event");
+    assert!(report.get("track_end_problems").is_none());
 }
 
 #[test]

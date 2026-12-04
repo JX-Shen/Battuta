@@ -62,7 +62,9 @@ pub fn run(args: Args) -> battuta::Result<()> {
 
     let report = match &result {
         Ok(()) => Some(json!({ "output": args.output })),
-        Err(error) => refusal(error).or_else(|| rescaling.map(|_| json!({ "output": null }))),
+        Err(error) => {
+            refusal(error, &args).or_else(|| rescaling.map(|_| json!({ "output": null })))
+        }
     };
     if args.json {
         if let Some(mut report) = report {
@@ -89,7 +91,7 @@ pub fn run(args: Args) -> battuta::Result<()> {
     result
 }
 
-fn refusal(error: &Error) -> Option<Value> {
+fn refusal(error: &Error, args: &Args) -> Option<Value> {
     match error {
         Error::DeriveInexactPpq {
             before_ppq,
@@ -113,6 +115,29 @@ fn refusal(error: &Error) -> Option<Value> {
                 "before_ppq": rescaling.before_ppq,
                 "after_ppq": rescaling.after_ppq,
                 "reason": reason
+            }))
+        }
+        Error::DeriveInvalidInputTrackEnds {
+            differences,
+            before,
+            after,
+        } => {
+            let mut problems = Vec::new();
+            for (side, path, issues) in [
+                ("source", &args.before, before),
+                ("target", &args.after, after),
+            ] {
+                for issue in issues {
+                    eprintln!("{}", crate::wording::input_track_end(side, path, issue));
+                    problems.push(json!({
+                        "side": side, "path": path, "track": issue.track, "tick": issue.tick
+                    }));
+                }
+            }
+            Some(json!({
+                "output": null,
+                "refusal": differences,
+                "track_end_problems": problems,
             }))
         }
         Error::DeriveInvalidTrackEnds { differences }

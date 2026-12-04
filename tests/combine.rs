@@ -1559,7 +1559,7 @@ fn common_cross_track_release_coincidence_is_carried() {
 }
 
 /// A side whose Edit Set does not make the Take supplied beside it is refused
-/// before anything is read from it, and the side is named.
+/// before either replay contributes changes, and the side is named.
 #[test]
 fn a_tampered_side_refuses_as_source_evidence_mismatch() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -2246,6 +2246,118 @@ fn combine_has_its_own_help() {
         .success()
         .stdout(predicates::str::contains("--side"))
         .stdout(predicates::str::contains("never an input"));
+}
+
+#[test]
+fn combine_help_describes_input_reads_before_ordered_replays() {
+    let dir = tempfile::tempdir().unwrap();
+    let common = plain_a(dir.path());
+    let matching = Side {
+        take: common.clone(),
+        edits_path: common::edit_set(dir.path(), "matching", ""),
+        edits: Vec::new(),
+    };
+    let changed = Side {
+        take: common::build_note_event_take(
+            &dir.path().join("changed.mid"),
+            &[vec![(0, 0x90, 60, 47), (120, 0x80, 60, 0)]],
+        ),
+        edits_path: matching.edits_path.clone(),
+        edits: Vec::new(),
+    };
+    let missing = Side {
+        take: dir.path().join("missing.mid"),
+        edits_path: matching.edits_path.clone(),
+        edits: Vec::new(),
+    };
+    let malformed = Side {
+        take: matching.take.clone(),
+        edits_path: dir.path().join("malformed.json"),
+        edits: Vec::new(),
+    };
+    std::fs::write(&malformed.edits_path, "{").unwrap();
+    let destination = dir.path().join("destination.mid");
+
+    for (first, second, kind, verified) in [
+        (&matching, &matching, None, json!([true, true])),
+        (
+            &changed,
+            &matching,
+            Some("source_evidence_mismatch"),
+            json!([false, null]),
+        ),
+        (
+            &changed,
+            &missing,
+            Some("input_read_failed"),
+            json!([null, null]),
+        ),
+        (
+            &changed,
+            &malformed,
+            Some("edit_set_parse_failed"),
+            json!([null, null]),
+        ),
+        (
+            &matching,
+            &changed,
+            Some("source_evidence_mismatch"),
+            json!([true, false]),
+        ),
+        (
+            &matching,
+            &malformed,
+            Some("edit_set_parse_failed"),
+            json!([null, null]),
+        ),
+    ] {
+        let previous = b"previous destination";
+        std::fs::write(&destination, previous).unwrap();
+        let result = combine(&common, [first, second], &destination);
+        assert_eq!(
+            json!([
+                result.document["sides"][0]["verified"],
+                result.document["sides"][1]["verified"]
+            ]),
+            verified
+        );
+        if let Some(kind) = kind {
+            assert_eq!(result.exit_code, Some(1));
+            assert_eq!(result.document["refusal"]["kind"], kind);
+            assert_eq!(result.document["output"], Value::Null);
+            assert_eq!(std::fs::read(&destination).unwrap(), previous);
+            let human = mid()
+                .arg("combine")
+                .arg(&common)
+                .arg("--side")
+                .args([&first.take, &first.edits_path])
+                .arg("--side")
+                .args([&second.take, &second.edits_path])
+                .arg("-o")
+                .arg(&destination)
+                .output()
+                .unwrap();
+            assert_eq!(human.status.code(), Some(1));
+            assert!(human.stdout.is_empty());
+            assert_eq!(human.stderr, result.stderr.as_bytes());
+            assert_eq!(std::fs::read(&destination).unwrap(), previous);
+        } else {
+            assert!(result.success, "{}", result.stderr);
+            assert_eq!(result.document["unchanged"], true);
+            assert_eq!(
+                std::fs::read(&destination).unwrap(),
+                std::fs::read(&common).unwrap()
+            );
+        }
+    }
+
+    let help = mid().args(["combine", "--help"]).output().unwrap();
+    assert!(help.status.success());
+    let help = std::str::from_utf8(&help.stdout).unwrap();
+    let reads = help.find("All inputs are read first").unwrap();
+    let replays = help.find("replayed in argument order").unwrap();
+    let changes = help.find("What each side actually changed").unwrap();
+    assert!(reads < replays && replays < changes);
 }
 
 /// Without `--json`: what was verified and what the library states go to

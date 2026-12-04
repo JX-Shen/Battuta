@@ -601,6 +601,13 @@ pub enum Error {
         differences: Vec<crate::derive::UnreachableDifference>,
     },
 
+    #[error("{}", TRACK_END_REQUIREMENT)]
+    DeriveInvalidInputTrackEnds {
+        differences: Vec<crate::derive::UnreachableDifference>,
+        before: Vec<crate::derive::UnreachableDifference>,
+        after: Vec<crate::derive::UnreachableDifference>,
+    },
+
     #[error("the target PPQ cannot be rescaled by an integer factor")]
     DeriveInexactPpq {
         before_ppq: u16,

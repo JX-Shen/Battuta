@@ -711,7 +711,11 @@ impl Take {
             if cut_track == Some(track_index) {
                 continue;
             }
-            if let Some((&(channel, pitch), _)) = open.iter().find(|(_, v)| !v.is_empty()) {
+            let first_pending = open
+                .iter()
+                .filter_map(|(key, strikes)| strikes.first().map(|strike| (key, strike)))
+                .min_by_key(|(_, strike)| strike.on_event);
+            if let Some((&(channel, pitch), _)) = first_pending {
                 return Err(Error::UnterminatedNote {
                     track: track_index,
                     channel,

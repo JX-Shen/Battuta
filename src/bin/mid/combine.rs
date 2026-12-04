@@ -7,11 +7,11 @@ use std::path::{Path, PathBuf};
 /// common Take, exactly two of them. `-o` is required and is never one of the
 /// inputs; on any refusal nothing is written.
 ///
-/// Each side's Edit Set is first replayed on the common Take, and what it makes
-/// has to be event-for-event the Take supplied beside it — the same tracks, the
-/// same events in the same order, at the same Ticks. Bytes are not compared.
-/// A side that does not replay, or replays to something else, is refused before
-/// anything is read from either side. The sides are checked in the order given.
+/// All inputs are read first, including the common Take and both Edit Sets.
+/// Each side's Edit Set is then replayed in argument order on the common Take.
+/// The replay must match the supplied Take event for event, with the same tracks,
+/// written order and Ticks. Bytes are not compared. Both replays must match
+/// before either side's changes are taken.
 ///
 /// What each side actually changed then becomes a demand on a note of the
 /// common Take. This release takes up three changes to an existing note: its

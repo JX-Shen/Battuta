@@ -357,3 +357,78 @@ fn inspect_still_refuses_an_unreleased_note_on_an_uncut_track() {
         "{stderr}"
     );
 }
+
+#[test]
+fn complete_takes_report_the_earliest_written_pending_strike() {
+    let dir = tempfile::tempdir().unwrap();
+    let complete_events = vec![
+        (0, 0x93, 67, 80),
+        (60, 0x90, 60, 80),
+        (90, 0x91, 55, 80),
+        (120, 0x81, 55, 0),
+        (150, 0x83, 67, 0),
+        (180, 0x80, 60, 0),
+    ];
+    let complete = common::build_note_event_take(
+        &dir.path().join("complete.mid"),
+        std::slice::from_ref(&complete_events),
+    );
+    let consecutive = common::build_note_event_take(
+        &dir.path().join("two-pending.mid"),
+        &[complete_events[..4].to_vec()],
+    );
+    let one_pending = common::build_note_event_take(
+        &dir.path().join("one-pending.mid"),
+        &[complete_events[..5].to_vec()],
+    );
+
+    for (path, channel, pitch, runs) in [(&consecutive, 3, 67, 32), (&one_pending, 0, 60, 1)] {
+        for _ in 0..runs {
+            for (command, json) in [
+                ("inspect", false),
+                ("inspect", true),
+                ("diff", false),
+                ("diff", true),
+            ] {
+                let mut process = mid();
+                process.arg(command).arg(path);
+                if command == "diff" {
+                    process.arg(&complete);
+                }
+                if json {
+                    process.arg("--json");
+                }
+                let result = process.output().unwrap();
+                assert_eq!(result.status.code(), Some(1));
+                assert!(result.stdout.is_empty());
+                let stderr = std::str::from_utf8(&result.stderr).unwrap();
+                assert!(
+                    stderr.contains(&format!(
+                        "track 0 has a note on channel {channel}, pitch {pitch}, that is never released"
+                    )),
+                    "{stderr}"
+                );
+            }
+        }
+    }
+
+    mid().arg("inspect").arg(&complete).assert().success();
+    mid()
+        .arg("diff")
+        .args([&complete, &complete])
+        .assert()
+        .success();
+    let mut cut = std::fs::read(consecutive).unwrap();
+    cut.pop();
+    let cut = take(dir.path(), "cut-with-pending.mid", &cut);
+    let result = mid().args(["inspect", "--json"]).arg(cut).output().unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(
+        report["truncated"]["unreleased_strikes"],
+        json!([
+            {"track": 0, "channel": 3, "pitch": 67, "tick": 0},
+            {"track": 0, "channel": 0, "pitch": 60, "tick": 60},
+        ])
+    );
+}
