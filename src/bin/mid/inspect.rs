@@ -202,37 +202,19 @@ pub fn run(args: Args) -> battuta::Result<()> {
         .map(|bars| take.tick_span(bars))
         .transpose()?
         .map_or(0, |span| span.start);
-    let sequences = take.independent_sequences()?;
-    let shared_timeline = sequences.is_none();
     let first_tick_events = take.channel_events_report_at(start)?;
     let notes = take.notes_in(args.bars)?;
     let held = take.held_voices(args.bars)?;
-    let (programs, controllers, bends, unranked, unranked_tempos) = if shared_timeline {
-        (
-            take.programs_in(args.bars)?,
-            take.controllers_in(args.bars)?,
-            take.bends_in(args.bars)?,
-            take.unranked(args.bars)?,
-            take.unranked_tempos(args.bars)?,
-        )
-    } else {
-        (
-            battuta::Programs {
-                programs: Vec::new(),
-                stated: take.stated_programs()?,
-            },
-            battuta::Controllers {
-                controllers: Vec::new(),
-                stated: take.stated_controllers()?,
-            },
-            battuta::Bends {
-                bends: Vec::new(),
-                stated: take.stated_bends()?,
-            },
-            Vec::new(),
-            Vec::new(),
-        )
-    };
+    let battuta::reading::StateReport {
+        programs,
+        controllers,
+        bends,
+        unranked,
+        unranked_tempos,
+        independent_sequences: sequences,
+        ..
+    } = take.state_report(args.bars)?;
+    let shared_timeline = sequences.is_none();
     let stated_tempos = take.stated_tempos_in(args.bars)?;
     let tempo_at = args.bars.map(|_| take.tempo_at(start)).transpose()?;
     let channel_pressure_at = args

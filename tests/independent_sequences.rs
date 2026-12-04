@@ -481,6 +481,48 @@ fn inspect_lists_written_events_without_merging_independent_sequences() {
 }
 
 #[test]
+fn the_library_state_report_keeps_independent_sequences_local() {
+    let dir = tempfile::tempdir().unwrap();
+    let (first, second) = different_clocks();
+    let state_of = |format| {
+        let path = write_take(dir.path().join("state.mid"), format, &[&first, &second]);
+        Take::read(&path).unwrap()
+    };
+    let independent = state_of(Format::Sequential);
+    let report = independent.state_report(None).unwrap();
+    let ends: Vec<_> = report
+        .independent_sequences
+        .unwrap()
+        .iter()
+        .map(|sequence| (sequence.sequence, sequence.end_tick))
+        .collect();
+    assert_eq!(ends, [(0, Some(1020)), (1, Some(1080))]);
+    assert!(report.programs.programs.is_empty());
+    assert!(report.controllers.controllers.is_empty());
+    assert!(report.bends.bends.is_empty());
+    assert!(report.unranked.is_empty());
+    assert!(report.unranked_tempos.is_empty());
+    let programs: Vec<_> = report
+        .programs
+        .stated
+        .iter()
+        .map(|event| (event.track, event.tick, event.program))
+        .collect();
+    assert_eq!(programs, [(0, 0, 7), (1, 0, 2)]);
+    assert!(matches!(
+        independent.state_report(Some("1:1".parse().unwrap())),
+        Err(Error::NoSharedTimeline { .. })
+    ));
+
+    let parallel = state_of(Format::Parallel).state_report(None).unwrap();
+    assert!(parallel.independent_sequences.is_none());
+    assert!(matches!(
+        &parallel.programs.programs[0].program,
+        battuta::Reading::Indeterminate { candidates } if candidates.len() == 2
+    ));
+}
+
+#[test]
 fn elapsed_time_needs_one_shared_timeline() {
     use std::time::Duration;
 

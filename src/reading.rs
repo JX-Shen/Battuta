@@ -1,5 +1,7 @@
 //! State readings retaining the sources of indeterminate values — #42.
 
+use crate::take::IndependentSequence;
+use crate::{BarRange, Bends, Controllers, Programs, Result, Take, Tempo, Unranked};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -149,6 +151,66 @@ impl<T> UnrankedComparison<T> {
             before: candidates(self.before),
             after: candidates(self.after),
         }
+    }
+}
+
+/// The written channel state and the continuing readings the Take determines.
+///
+/// Independent sequences retain their written statements, with empty shared
+/// reading and Unranked lists (#138).
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive] // #107
+pub struct StateReport {
+    pub programs: Programs,
+    pub controllers: Controllers,
+    pub bends: Bends,
+    pub unranked: Vec<Unranked>,
+    pub unranked_tempos: Vec<UnrankedSpan<Tempo>>,
+    pub independent_sequences: Option<Vec<IndependentSequence>>,
+}
+
+impl Take {
+    /// Read state for the whole Take or for a passage on a shared timeline.
+    pub fn state_report(&self, bars: Option<BarRange>) -> Result<StateReport> {
+        if bars.is_some() {
+            self.require_shared_timeline()?;
+        }
+        let independent_sequences = self.independent_sequences()?;
+        let (programs, controllers, bends, unranked, unranked_tempos) =
+            if independent_sequences.is_some() {
+                (
+                    Programs {
+                        programs: Vec::new(),
+                        stated: self.stated_programs()?,
+                    },
+                    Controllers {
+                        controllers: Vec::new(),
+                        stated: self.stated_controllers()?,
+                    },
+                    Bends {
+                        bends: Vec::new(),
+                        stated: self.stated_bends()?,
+                    },
+                    Vec::new(),
+                    Vec::new(),
+                )
+            } else {
+                (
+                    self.programs_in(bars)?,
+                    self.controllers_in(bars)?,
+                    self.bends_in(bars)?,
+                    self.unranked(bars)?,
+                    self.unranked_tempos(bars)?,
+                )
+            };
+        Ok(StateReport {
+            programs,
+            controllers,
+            bends,
+            unranked,
+            unranked_tempos,
+            independent_sequences,
+        })
     }
 }
 
