@@ -853,6 +853,94 @@ fn an_unpaired_release_travels_in_the_tail_and_can_end_a_kept_voice() {
 }
 
 #[test]
+fn the_release_of_an_earlier_note_keeps_its_track_and_rank_in_the_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("earlier-release-in-tail.mid");
+    let voice = vec![
+        common::control_change(1600, 64, 127),
+        common::strike(1680, 60),
+        common::control_change(2250, 64, 0),
+        common::control_change(2300, 64, 127),
+        common::release(2400, 60),
+        common::tempo(2480, 1_000_000),
+    ];
+    let release = TrackEventKind::Midi {
+        channel: 0.into(),
+        message: MidiMessage::NoteOn {
+            key: 60.into(),
+            vel: 0.into(),
+        },
+    };
+    let before = TrackEventKind::Meta(MetaMessage::Marker(b"before"));
+    let after = TrackEventKind::Meta(MetaMessage::Marker(b"after"));
+    let take = passage_case(
+        &path,
+        &[
+            voice,
+            vec![
+                common::strike(720, 60),
+                (2100, before),
+                (2100, release),
+                (2100, after),
+            ],
+        ],
+    );
+    let bytes = cut_passage(&take, "2:2");
+    let smf = midly::Smf::parse(&bytes).unwrap();
+    assert_eq!(
+        events_at_ticks(&smf.tracks[2]),
+        [
+            (1140, before),
+            (1140, release),
+            (1140, after),
+            (1140, END_OF_TRACK)
+        ]
+    );
+    let voice = events_at_ticks(&smf.tracks[1]);
+    assert!(voice.contains(&common::control_change(1290, 64, 0)));
+    assert!(voice.contains(&common::release(1440, 60)));
+    assert_eq!(voice.last(), Some(&(1440, END_OF_TRACK)));
+}
+
+#[test]
+fn a_definite_key_cut_keeps_a_later_omitted_notes_release_out_of_the_passage() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("earlier-release-after-a-cut.mid");
+    let voice = vec![common::strike(1080, 60), common::release(1440, 60)];
+    let omitted_on = common::strike(720, 60);
+    let omitted_off = common::release(1200, 60);
+    let cut = common::control_change(1200, 120, 0);
+    let earlier_off = vec![common::release(1140, 60)];
+    for (tracks, carried, rebased_others) in [
+        (
+            vec![vec![omitted_on, cut, omitted_off]],
+            false,
+            vec![(240, cut.1)],
+        ),
+        (
+            vec![vec![omitted_on, omitted_off, cut]],
+            true,
+            vec![(240, cut.1)],
+        ),
+        (vec![vec![omitted_on, omitted_off], vec![cut]], true, vec![]),
+        (
+            vec![vec![omitted_on, omitted_off], earlier_off],
+            false,
+            vec![],
+        ),
+    ] {
+        let take = passage_case(&path, &[tracks, vec![voice.clone()]].concat());
+        let bytes = cut_passage(&take, "2:2");
+        let smf = midly::Smf::parse(&bytes).unwrap();
+        let source_track = events_at_ticks(&smf.tracks[1]);
+        assert_eq!(source_track.contains(&(240, omitted_off.1)), carried);
+        for event in rebased_others {
+            assert!(source_track.contains(&event));
+        }
+    }
+}
+
+#[test]
 fn overwritten_tempo_and_controller_statements_keep_their_order_without_competing() {
     for (kind, old, settled) in [("tempo", 500_000, 750_000), ("controller", 20, 80)] {
         let dir = tempfile::tempdir().unwrap();
@@ -1540,14 +1628,21 @@ fn padding_does_not_extend_a_voice_the_take_ends() {
 }
 
 #[test]
-fn play_and_render_disclose_overlaps_with_the_omitted_events_without_carrying_them() {
+fn play_and_render_carry_the_release_and_disclose_the_omitted_restrike() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("omitted.mid");
     let fake = fake_fluidsynth(dir.path());
     std::fs::write(&fake.renders, common::wave(&[0; 4])).unwrap();
     let rig = common::fake_soundfont(&dir.path().join("rig.sf2"));
+    let written_release = TrackEventKind::Midi {
+        channel: 0.into(),
+        message: MidiMessage::NoteOff {
+            key: 60.into(),
+            vel: 17.into(),
+        },
+    };
     let release = vec![
-        vec![common::strike(720, 60), common::release(1120, 60)],
+        vec![common::strike(720, 60), (1120, written_release)],
         vec![common::strike(1050, 60), common::release(1440, 60)],
     ];
     let restrike = vec![vec![
@@ -1570,30 +1665,22 @@ fn play_and_render_disclose_overlaps_with_the_omitted_events_without_carrying_th
         common::release(3000, 60),
         common::release_on(1, 3240, 60),
     ]];
-    for (tracks, fact) in [
+    let bar_two_notes = vec![common::strike(90, 60), common::release(480, 60)];
+    let bar_two_tail = vec![common::strike(640, 60), common::release(2040, 60)];
+    for (tracks, overlap, events) in [
         (
             release,
-            Some((
-                "release",
-                1120,
-                "t2:c0:p60:s1050:n0",
-                "t1:c0:p60:s720:n0",
-                [90, 480],
-            )),
+            None,
+            vec![bar_two_notes[0], (160, written_release), bar_two_notes[1]],
         ),
         (
             restrike,
-            Some((
-                "strike",
-                2160,
-                "t1:c0:p60:s1600:n0",
-                "t1:c0:p60:s2160:n0",
-                [640, 2040],
-            )),
+            Some((2160, "t1:c0:p60:s1600:n0", "t1:c0:p60:s2160:n0")),
+            bar_two_tail.clone(),
         ),
-        (other_pitch, None),
-        (before_strike, None),
-        (other_channel, None),
+        (other_pitch, None, bar_two_notes.clone()),
+        (before_strike, None, bar_two_notes),
+        (other_channel, None, bar_two_tail),
     ] {
         passage_case(&path, &tracks);
         for command in ["play", "render"] {
@@ -1611,34 +1698,31 @@ fn play_and_render_disclose_overlaps_with_the_omitted_events_without_carrying_th
             assert!(output.status.success(), "{output:?}");
             let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
             let stderr = String::from_utf8(output.stderr).unwrap();
-            if let Some((event, tick, kept, omitted, [strike, release])) = fact {
+            let bytes = std::fs::read(&fake.handed).unwrap();
+            let handed = midly::Smf::parse(&bytes).unwrap();
+            let notes: Vec<_> = events_at_ticks(&handed.tracks[0])
+                .into_iter()
+                .filter(|(_, kind)| {
+                    matches!(
+                        kind,
+                        TrackEventKind::Midi {
+                            message: MidiMessage::NoteOn { .. } | MidiMessage::NoteOff { .. },
+                            ..
+                        }
+                    )
+                })
+                .collect();
+            assert_eq!(notes, events);
+            if let Some((tick, kept, omitted)) = overlap {
                 assert_eq!(
                     json["passage_note_overlaps"],
                     serde_json::json!([{
-                        "event": event, "tick": tick, "kept_note": kept, "omitted_note": omitted,
+                        "event": "strike", "tick": tick, "kept_note": kept, "omitted_note": omitted,
                     }])
                 );
                 assert!(
-                    stderr.contains(&format!("omits the {event} at tick {tick}")),
+                    stderr.contains(&format!("omits the strike at tick {tick}")),
                     "{stderr}"
-                );
-                let bytes = std::fs::read(&fake.handed).unwrap();
-                let handed = midly::Smf::parse(&bytes).unwrap();
-                let notes: Vec<_> = events_at_ticks(&handed.tracks[0])
-                    .into_iter()
-                    .filter(|(_, kind)| {
-                        matches!(
-                            kind,
-                            TrackEventKind::Midi {
-                                message: MidiMessage::NoteOn { .. } | MidiMessage::NoteOff { .. },
-                                ..
-                            }
-                        )
-                    })
-                    .collect();
-                assert_eq!(
-                    notes,
-                    [common::strike(strike, 60), common::release(release, 60)]
                 );
             } else {
                 assert!(json.get("passage_note_overlaps").is_none());

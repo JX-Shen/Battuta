@@ -59,11 +59,12 @@ impl Take {
     /// events travel inside the range and through the last kept release,
     /// including notes held by the damper or sostenuto (#100, #124). If the
     /// range ends at the Take's final Tick, those closing events travel too (#113).
+    /// Written releases that can cut a kept note travel independently (#136).
     pub fn passage(&self, bars: BarRange) -> Result<Take> {
         self.passage_with_note_overlaps(bars).map(|(take, _)| take)
     }
 
-    /// Prepare the passage and read the source note overlaps it leaves behind (#136).
+    /// Prepare the passage and disclose its omitted restrikes (#136).
     pub fn passage_with_note_overlaps(
         &self,
         bars: BarRange,
@@ -82,10 +83,9 @@ impl Take {
             })?;
         let source = self.smf()?;
 
-        // Both events of a paired note travel or neither does. An omitted
-        // note's release must not look like an unpaired release.
         let mut notes = vec![NoteSelection::default(); source.tracks.len()];
         let mut kept = Vec::new();
+        let mut earlier_releases = HashSet::new();
         let all_notes = self.notes()?;
         for note in &all_notes {
             if span.contains(note.start) {
@@ -94,7 +94,16 @@ impl Take {
                 kept.push(note);
             } else {
                 notes[note.track].omitted_releases.insert(note.off_event);
+                if note.start < span.start && note.start + note.duration >= span.start {
+                    earlier_releases.insert((note.track, note.off_event));
+                }
             }
+        }
+        // A written release that can cut a kept note travels independently (#113, #136).
+        for (track, index) in
+            pedal_tail::releases_to_carry(&source.tracks, &kept, &notes, &earlier_releases)
+        {
+            notes[track].omitted_releases.remove(&index);
         }
 
         let (closing, still_sounding) = if span.end == u64::from(take_end) {
@@ -172,13 +181,13 @@ impl Take {
         let take = Take::from_smf(&smf)?;
         Ok(PreparedPassage {
             take,
-            note_overlaps: note_overlaps(&all_notes, &kept, window),
+            note_overlaps: omitted_strikes(&all_notes, &kept, window),
             selection_end,
         })
     }
 }
 
-fn note_overlaps(
+fn omitted_strikes(
     all_notes: &[Note],
     kept: &[&Note],
     window: PassageWindow,
@@ -193,27 +202,17 @@ fn note_overlaps(
     let mut overlaps = Vec::new();
     for omitted in all_notes
         .iter()
-        .filter(|note| !window.span.contains(note.start))
+        .filter(|note| u64::from(note.start) >= window.span.end && window.carries(note.start))
     {
-        let (event, tick, order) = if omitted.start < window.span.start {
-            (
-                OmittedNoteEvent::Release,
-                omitted.start + omitted.duration,
-                omitted.off_event,
-            )
-        } else {
-            (OmittedNoteEvent::Strike, omitted.start, omitted.on_event)
-        };
-        if !window.carries(tick) {
-            continue;
-        }
+        let tick = omitted.start;
         let Some(notes) = by_pitch.get(&(omitted.channel, omitted.pitch)) else {
             continue;
         };
         for &kept in notes {
             let end = kept.start + kept.duration;
             let overlaps_kept = if kept.track == omitted.track {
-                (kept.start, kept.on_event) < (tick, order) && (tick, order) < (end, kept.off_event)
+                let strike = (tick, omitted.on_event);
+                (kept.start, kept.on_event) < strike && strike < (end, kept.off_event)
             } else {
                 kept.start <= tick && tick <= end
             };
@@ -221,7 +220,7 @@ fn note_overlaps(
                 overlaps.push(PassageNoteOverlap {
                     kept_note: kept.id.clone(),
                     omitted_note: omitted.id.clone(),
-                    event,
+                    event: OmittedNoteEvent::Strike,
                     tick,
                 });
             }

@@ -31,6 +31,64 @@ impl Event {
     }
 }
 
+/// A release of an omitted note can travel when a kept key may still be held
+/// at its Rank (#136). At one Tick, only events on its track have a written order.
+pub(super) fn releases_to_carry(
+    tracks: &[Vec<TrackEvent<'_>>],
+    notes: &[&Note],
+    selection: &[NoteSelection],
+    earlier_releases: &HashSet<(usize, usize)>,
+) -> HashSet<(usize, usize)> {
+    let mut carried = HashSet::new();
+    if notes.is_empty() || earlier_releases.is_empty() {
+        return carried;
+    }
+    // Any candidate later than the last kept written release finds its key up.
+    let through = notes.iter().map(|note| note.start + note.duration).max();
+    let timelines = voice_timelines(
+        tracks,
+        notes.iter().map(|note| note.channel),
+        through,
+        |track, index, _| {
+            selection[track].is_unpaired_release(index)
+                || earlier_releases.contains(&(track, index))
+        },
+    );
+    for note in notes {
+        let timeline = &timelines[usize::from(note.channel)];
+        let start = timeline
+            .events
+            .partition_point(|event| event.tick < note.start);
+        let mut first_cut = None;
+        let mut cutting_tracks = HashSet::new();
+        for cut in voice_events(note, timeline.events[start..].iter().copied()).filter(|event| {
+            matches!(
+                event.action,
+                Action::Release
+                    | Action::Pedal(PedalAction::Cut | PedalAction::ReleaseKeys)
+                    | Action::SystemReset
+            )
+        }) {
+            if first_cut.is_some_and(|tick| cut.tick > tick) {
+                break;
+            }
+            let same_track = cut.track == note.track;
+            if same_track && cut.index < note.on_event {
+                continue;
+            }
+            let address = (cut.track, cut.index);
+            if earlier_releases.contains(&address) && !cutting_tracks.contains(&cut.track) {
+                carried.insert(address);
+            }
+            if cut.tick > note.start || same_track {
+                first_cut = Some(cut.tick);
+                cutting_tracks.insert(cut.track);
+            }
+        }
+    }
+    carried
+}
+
 pub(super) fn sounding_end<'note>(
     tracks: &[Vec<TrackEvent<'_>>],
     notes: &[&'note Note],
