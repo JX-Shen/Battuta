@@ -416,12 +416,9 @@ fn unranked_state_rows(
             |value| value.to_string(),
         ));
     }
-    for item in &diff.unranked_controllers {
-        rows.extend(crate::wording::unranked_comparison(
-            readings,
-            format!("controller channel {} CC{}", item.channel, item.controller),
-            &item.interval,
-            crate::wording::controller_value,
+    for item in &diff.controller_candidate_differences {
+        rows.push(crate::wording::controller_candidate_difference(
+            readings, item,
         ));
     }
     for interval in &diff.unranked_bends {

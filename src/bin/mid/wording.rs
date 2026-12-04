@@ -725,7 +725,7 @@ pub fn bend(readings: &Readings, held: &battuta::Bend, inside: bool) -> Vec<Stri
                         )
                     })
                 }),
-                &[],
+                None,
             ));
             if !went.is_empty() {
                 cell = format!("{cell} ({})", went.join(", "));
@@ -891,7 +891,7 @@ pub fn controller_rows(readings: &Readings, difference: &ControllerDifference) -
                     })
                 },
             ),
-            &side.resets,
+            side.reset_at_start.or_else(|| side.resets.first().copied()),
         );
         excursions.extend(
             side.resets
@@ -919,6 +919,30 @@ pub fn controller_rows(readings: &Readings, difference: &ControllerDifference) -
         side(&difference.before),
         side(&difference.after),
     )
+}
+
+pub fn controller_candidate_difference(
+    readings: &Readings,
+    difference: &battuta::ControllerCandidateDifference,
+) -> Vec<String> {
+    let side = |reading| state_reading(readings, reading, u8::to_string, controller_value);
+    let outcome = if difference.definite {
+        "definite difference"
+    } else {
+        "may be unchanged"
+    };
+    vec![
+        format!(
+            "controller channel {} CC{}",
+            difference.channel, difference.controller
+        ),
+        span(readings, difference.from, difference.until),
+        format!(
+            "before {} -> after {} ({outcome})",
+            side(&difference.before),
+            side(&difference.after)
+        ),
+    ]
 }
 
 /// Where a stretch of the Piece two Takes disagree over begins and ends.
@@ -993,15 +1017,15 @@ impl Side {
 /// dropped for equalling where the span began, so there is a point to have moved
 /// from and the direction is read off it.
 ///
-/// An extreme reached after one of `resets` has no such point: the reset ended
+/// An extreme reached after `first_reset` has no such point: the reset ended
 /// the value the side began on. It is named `peak` or `lowest`, as `inspect`
 /// names a Controller's extremes, and carries no verb (#69).
 ///
 /// Unordered: `in_time_order` orders them, with whatever else the side says.
-fn extremes(reached: [Option<(u32, String)>; 2], resets: &[u32]) -> Vec<(u32, String)> {
+fn extremes(reached: [Option<(u32, String)>; 2], first_reset: Option<u32>) -> Vec<(u32, String)> {
     let [up, down] = reached;
     let named = |(tick, said): (u32, String), verb: &str, name: &str| {
-        let after_reset = resets.iter().any(|&reset| reset < tick);
+        let after_reset = first_reset.is_some_and(|reset| reset < tick);
         (
             tick,
             format!("{} {said}", if after_reset { name } else { verb }),
@@ -1102,7 +1126,7 @@ pub fn tempo_rows(readings: &Readings, difference: &TempoDifference) -> Vec<Vec<
                         )
                     })
                 }),
-                &[],
+                None,
             ),
             at_end: side.at_end.map(|at_end| tempo_reading(at_end, micros)),
             ends_elsewhere: side.at_end.map(|at_end| at_end.micros_per_quarter) != start,
@@ -1122,40 +1146,49 @@ pub fn tempo_candidate_difference(
     difference: &battuta::TempoCandidateDifference,
 ) -> Vec<String> {
     use battuta::Reading::{Determinate, Indeterminate};
-    let (value, candidates, side) = match (&difference.before, &difference.after) {
-        (Indeterminate { candidates }, Determinate { value }) => (*value, candidates, "before"),
-        (Determinate { value }, Indeterminate { candidates }) => (*value, candidates, "after"),
-        _ => unreachable!("a candidate comparison has one determinate side"),
+    let values = |reading: &battuta::Reading<_>| match reading {
+        Determinate { value } => vec![*value],
+        Indeterminate { candidates } => {
+            let mut distinct: Vec<_> = candidates.iter().map(|candidate| candidate.value).collect();
+            distinct.sort_unstable_by_key(|tempo: &battuta::Tempo| {
+                std::cmp::Reverse(tempo.micros_per_quarter)
+            });
+            distinct.dedup_by_key(|tempo| tempo.micros_per_quarter);
+            distinct
+        }
+        _ => unreachable!("a Tempo candidate comparison has a Tempo on each side"),
     };
-    let mut distinct: Vec<_> = candidates.iter().map(|candidate| candidate.value).collect();
-    distinct.sort_unstable_by_key(|tempo| std::cmp::Reverse(tempo.micros_per_quarter));
-    distinct.dedup_by_key(|tempo| tempo.micros_per_quarter);
-    let micros = tempo_labels_collide(distinct.iter().copied().chain([value]));
-    let options = distinct
-        .into_iter()
-        .map(|tempo| tempo_reading(tempo, micros))
-        .collect::<Vec<_>>()
-        .join(" or ");
-    let value = tempo_reading(value, micros);
-    let (before, after) = if side == "before" {
-        (options, value)
-    } else {
-        (value, options)
+    let before = values(&difference.before);
+    let after = values(&difference.after);
+    let micros = tempo_labels_collide(before.iter().chain(&after).copied());
+    let options = |values: Vec<_>| {
+        values
+            .into_iter()
+            .map(|tempo| tempo_reading(tempo, micros))
+            .collect::<Vec<_>>()
+            .join(" or ")
     };
+    let before = options(before);
+    let after = options(after);
     let qualification = if difference.definite {
         ""
     } else {
         " (may be unchanged)"
     };
-    vec![
+    let mut row = vec![
         "tempo".to_string(),
         span(readings, difference.from, difference.until),
         format!("{before} -> {after}{qualification}"),
-        format!(
-            "{side} candidates: {}",
-            state_candidates(candidates, tempo_value)
-        ),
-    ]
+    ];
+    for (side, reading) in [("before", &difference.before), ("after", &difference.after)] {
+        if let Indeterminate { candidates } = reading {
+            row.push(format!(
+                "{side} candidates: {}",
+                state_candidates(candidates, tempo_value)
+            ));
+        }
+    }
+    row
 }
 
 /// A tempo as a musician says it, with the microseconds beside it where the
@@ -1250,7 +1283,7 @@ pub fn bend_rows(readings: &Readings, difference: &BendDifference) -> Vec<Vec<St
                     )
                 })
             }),
-            &[],
+            None,
         ),
         at_end: side.at_end.map(|at_end| at_end.to_string()),
         ends_elsewhere: side.at_end != side.at_start,

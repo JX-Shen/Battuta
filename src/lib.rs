@@ -42,9 +42,10 @@ pub use controller::{
     spec_name, Controller, ControllerExtreme, Controllers, StatedController, FIRST_CHANNEL_MODE,
 };
 pub use diff::{
-    BendDifference, BendSide, Change, ControllerDifference, ControllerSide, Diff, NoteChange,
-    ProgramDifference, TempoCandidateDifference, TempoDifference, TempoSide, UnrankedAcross,
-    UnrankedBend, UnrankedController, UnrankedProgram, UnrankedStateSite,
+    BendDifference, BendSide, Change, ControllerCandidateDifference, ControllerDifference,
+    ControllerSide, Diff, NoteChange, ProgramDifference, TempoCandidateDifference, TempoDifference,
+    TempoSide, UnrankedAcross, UnrankedBend, UnrankedController, UnrankedProgram,
+    UnrankedStateSite,
 };
 pub use edit::{apply, apply_allowing, Edit, EditSet, Site};
 pub use elapsed::{ElapsedTimes, NoElapsedTime};

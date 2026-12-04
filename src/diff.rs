@@ -3,6 +3,8 @@ use crate::note::{match_notes, AmbiguousNoteMatch, Note, NoteMatching, StackedNo
 use crate::rank::{RankDisagreement, UnrankedSite};
 use crate::take::{Take, Tempo};
 use serde::Serialize;
+use std::collections::BTreeSet;
+use std::ops::Bound::{Excluded, Unbounded};
 use std::sync::Arc;
 
 /// What differs between two Takes, in the Piece's terms.
@@ -65,10 +67,12 @@ pub struct Diff {
     /// Bend intervals excluded from value comparison, with each side's sources — #42.
     pub unranked_bends: Vec<UnrankedBend>,
     pub unranked_tempos: Vec<crate::UnrankedComparison<Tempo>>,
-    /// Determinate Tempo values compared against a candidate set (#117).
+    /// Tempo comparisons involving at least one candidate set (#117, #137).
     pub tempo_candidate_differences: Vec<TempoCandidateDifference>,
     pub unranked_programs: Vec<UnrankedProgram>,
     pub unranked_controllers: Vec<UnrankedController>,
+    /// Controller comparisons involving at least one candidate set (#137).
+    pub controller_candidate_differences: Vec<ControllerCandidateDifference>,
     /// Channel-state/strike relations, distinct from continuing value conflicts — #42.
     pub unranked_state_sites: Vec<UnrankedStateSite>,
 
@@ -98,14 +102,14 @@ pub struct LengthDifference {
     pub after: u32,
 }
 
-/// A Tempo value compared with the other Take's unresolved candidates.
+/// Two Tempo readings, at least one holding unresolved candidates.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct TempoCandidateDifference {
     pub from: u32,
     pub until: Option<u32>,
     pub before: crate::Reading<Tempo>,
     pub after: crate::Reading<Tempo>,
-    /// Whether the determinate value differs from every candidate.
+    /// Whether every possible Tempo differs from every one on the other side.
     pub definite: bool,
 }
 
@@ -136,6 +140,19 @@ pub struct UnrankedController {
     pub controller: u8,
     #[serde(flatten)]
     pub interval: crate::UnrankedComparison<Option<u8>>,
+}
+
+/// Both Controller readings in an interval that has an unresolved side (#137).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ControllerCandidateDifference {
+    pub channel: u8,
+    pub controller: u8,
+    pub from: u32,
+    pub until: Option<u32>,
+    pub before: crate::Reading<u8, Option<u8>>,
+    pub after: crate::Reading<u8, Option<u8>>,
+    /// Whether the readings have no value or reset in common.
+    pub definite: bool,
 }
 
 /// A Channel-state/strike site present in either Take; not a value interval.
@@ -404,6 +421,10 @@ impl Diff {
             && self.changed.is_empty()
             && self.programs.is_empty()
             && self.controllers.is_empty()
+            && !self
+                .controller_candidate_differences
+                .iter()
+                .any(|difference| difference.definite)
             && self.rank_disagreements.is_empty()
             && !self.not_compared.iter().any(|entry| {
                 entry.locations.iter().any(|location| {
@@ -520,7 +541,11 @@ pub fn diff_report(before: &Take, after: &Take, tolerance: Option<u32>) -> Resul
 
     let (bends, unranked_bends) = bend_differences(before, after)?;
     let (programs, unranked_programs) = program_differences(before, after)?;
-    let (controllers, unranked_controllers) = controller_differences(before, after)?;
+    let ControllerDifferences {
+        differences: controllers,
+        unranked: unranked_controllers,
+        candidate_differences: controller_candidate_differences,
+    } = controller_differences(before, after)?;
     let TempoDifferences {
         differences: tempos,
         unranked: unranked_tempos,
@@ -551,6 +576,7 @@ pub fn diff_report(before: &Take, after: &Take, tolerance: Option<u32>) -> Resul
         unranked_programs,
         controllers,
         unranked_controllers,
+        controller_candidate_differences,
         rank_disagreements,
         unranked_sites,
         tempos,
@@ -717,6 +743,17 @@ fn scalar_in_force(stated: &[(u32, Option<i64>)], at: u32) -> Option<i64> {
         .flatten()
 }
 
+fn scalar_values<T: Copy>(
+    timeline: &crate::reading::Timeline<T>,
+    scalar: impl Fn(T) -> Option<i64>,
+) -> Vec<(u32, Option<i64>)> {
+    timeline
+        .moments
+        .iter()
+        .map(|(tick, reading)| (*tick, reading.determinate().flatten().and_then(&scalar)))
+        .collect()
+}
+
 struct TempoDifferences {
     differences: Vec<TempoDifference>,
     unranked: Vec<crate::UnrankedComparison<Tempo>>,
@@ -728,15 +765,8 @@ fn tempo_differences(before: &Take, after: &Take) -> Result<TempoDifferences> {
     let before_tempos = crate::take::tempo_timeline(&before.stated_tempos()?);
     let after_tempos = crate::take::tempo_timeline(&after.stated_tempos()?);
     let comparison = compare(&before_tempos, &after_tempos);
-    let scalars = |timeline: &crate::reading::Timeline<u32>| -> Vec<(u32, Option<i64>)> {
-        timeline
-            .moments
-            .iter()
-            .map(|(tick, reading)| (*tick, reading.determinate().flatten().map(i64::from)))
-            .collect()
-    };
-    let before_values = scalars(&before_tempos);
-    let after_values = scalars(&after_tempos);
+    let before_values = scalar_values(&before_tempos, |tempo| Some(i64::from(tempo)));
+    let after_values = scalar_values(&after_tempos, |tempo| Some(i64::from(tempo)));
     let side = |reading: Reading| TempoSide {
         at_start: reading.at_start.map(as_tempo),
         at_end: reading.at_end.map(as_tempo),
@@ -745,10 +775,21 @@ fn tempo_differences(before: &Take, after: &Take) -> Result<TempoDifferences> {
         slowest: reading.highest.map(|(micros, _)| as_tempo(micros)),
         slowest_at: reading.highest.map(|(_, tick)| tick),
     };
-    let differences = comparison
-        .differences
-        .into_iter()
-        .map(|(from, until)| TempoDifference {
+    // An in-force zero needs an opening reading of its own (#137).
+    let mut zero_starts = BTreeSet::new();
+    for timeline in [&before_tempos, &after_tempos] {
+        let mut was_zero = false;
+        for (tick, reading) in &timeline.moments {
+            let is_zero = reading.settled() == Some(crate::reading::Settled::Value(0));
+            if is_zero && !was_zero {
+                zero_starts.insert(*tick);
+            }
+            was_zero = is_zero;
+        }
+    }
+    let mut differences = Vec::new();
+    let mut push = |from, until| {
+        differences.push(TempoDifference {
             from,
             until,
             before: side(reading(
@@ -765,8 +806,15 @@ fn tempo_differences(before: &Take, after: &Take) -> Result<TempoDifferences> {
                 &comparison.moments,
                 |micros| micros != 0,
             )),
-        })
-        .collect();
+        });
+    };
+    for (mut from, until) in comparison.differences {
+        for &zero in zero_starts.range((Excluded(from), until.map_or(Unbounded, Excluded))) {
+            push(from, Some(zero));
+            from = zero;
+        }
+        push(from, until);
+    }
     Ok(TempoDifferences {
         differences,
         candidate_differences: tempo_candidate_differences(
@@ -787,31 +835,73 @@ fn tempo_candidate_differences(
     after: &crate::reading::Timeline<u32>,
     moments: &[u32],
 ) -> Vec<TempoCandidateDifference> {
-    use crate::Reading::{Determinate, Indeterminate};
-    let mut differences: Vec<TempoCandidateDifference> = Vec::new();
+    candidate_comparisons(before, after, moments, |held| match held {
+        crate::reading::Settled::Value(value) => Some(value),
+        _ => None,
+    })
+    .into_iter()
+    .filter(|item| {
+        !matches!(item.before, crate::Reading::Unstated)
+            && !matches!(item.after, crate::Reading::Unstated)
+    })
+    .map(|item| TempoCandidateDifference {
+        from: item.from,
+        until: item.until,
+        before: item.before.map(Tempo::from_micros_per_quarter),
+        after: item.after.map(Tempo::from_micros_per_quarter),
+        definite: item.definite,
+    })
+    .collect()
+}
+
+struct CandidateComparison<T> {
+    from: u32,
+    until: Option<u32>,
+    before: crate::Reading<T>,
+    after: crate::Reading<T>,
+    definite: bool,
+}
+
+fn candidate_comparisons<T: Copy + Eq>(
+    before: &crate::reading::Timeline<T>,
+    after: &crate::reading::Timeline<T>,
+    moments: &[u32],
+    comparable_value: impl Fn(crate::reading::Settled<T>) -> Option<T>,
+) -> Vec<CandidateComparison<T>> {
+    let mut differences: Vec<CandidateComparison<T>> = Vec::new();
     for (index, &from) in moments.iter().enumerate() {
         let mine = before.at(from);
         let theirs = after.at(from);
-        let (value, candidates) = match (&mine, &theirs) {
-            (Determinate { value }, Indeterminate { candidates })
-            | (Indeterminate { candidates }, Determinate { value }) => (value, candidates),
-            _ => continue,
+        let definite = match (mine.settled(), theirs.settled()) {
+            (Some(_), Some(_)) => continue,
+            (Some(settled), None) => comparable_value(settled).is_some_and(|value| {
+                theirs
+                    .candidates()
+                    .iter()
+                    .all(|candidate| candidate.value != value)
+            }),
+            (None, Some(settled)) => comparable_value(settled).is_some_and(|value| {
+                mine.candidates()
+                    .iter()
+                    .all(|candidate| candidate.value != value)
+            }),
+            (None, None) => !mine
+                .candidates()
+                .iter()
+                .any(|a| theirs.candidates().iter().any(|b| a.value == b.value)),
         };
-        let definite = candidates.iter().all(|candidate| candidate.value != *value);
-        let before = mine.map(Tempo::from_micros_per_quarter);
-        let after = theirs.map(Tempo::from_micros_per_quarter);
         let until = moments.get(index + 1).copied();
         if let Some(last) = differences
             .last_mut()
-            .filter(|last| last.until == Some(from) && last.before == before && last.after == after)
+            .filter(|last| last.until == Some(from) && last.before == mine && last.after == theirs)
         {
             last.until = until;
         } else {
-            differences.push(TempoCandidateDifference {
+            differences.push(CandidateComparison {
                 from,
                 until,
-                before,
-                after,
+                before: mine,
+                after: theirs,
                 definite,
             });
         }
@@ -1093,11 +1183,14 @@ fn program_differences(
     Ok((differences, unranked))
 }
 
-/// Compare each Controller address only across determinate intervals — #42.
-fn controller_differences(
-    before: &Take,
-    after: &Take,
-) -> Result<(Vec<ControllerDifference>, Vec<UnrankedController>)> {
+struct ControllerDifferences {
+    differences: Vec<ControllerDifference>,
+    unranked: Vec<UnrankedController>,
+    candidate_differences: Vec<ControllerCandidateDifference>,
+}
+
+/// Compare each Controller address, retaining both readings of unranked intervals.
+fn controller_differences(before: &Take, after: &Take) -> Result<ControllerDifferences> {
     let before_stated = before.controller_events()?;
     let after_stated = after.controller_events()?;
     let before_resets = before.reset_events()?;
@@ -1111,6 +1204,7 @@ fn controller_differences(
     pairs.dedup();
     let mut differences = Vec::new();
     let mut unranked = Vec::new();
+    let mut candidate_differences = Vec::new();
     for (channel, controller) in pairs {
         let before_said =
             crate::controller::said(&before_stated, &before_resets, channel, controller);
@@ -1118,15 +1212,35 @@ fn controller_differences(
         let before_timeline = crate::controller::timeline(&before_said);
         let after_timeline = crate::controller::timeline(&after_said);
         let comparison = compare(&before_timeline, &after_timeline);
-        let side = |said: &[crate::Candidate<Option<u8>>],
+        candidate_differences.extend(
+            candidate_comparisons(
+                &before_timeline,
+                &after_timeline,
+                &comparison.moments,
+                |held| match held {
+                    crate::reading::Settled::Value(value) => Some(value),
+                    crate::reading::Settled::Reset => Some(None),
+                    crate::reading::Settled::Unstated => None,
+                },
+            )
+            .into_iter()
+            .map(|item| ControllerCandidateDifference {
+                channel,
+                controller,
+                from: item.from,
+                until: item.until,
+                before: crate::controller::handed_over(item.before),
+                after: crate::controller::handed_over(item.after),
+                definite: item.definite,
+            }),
+        );
+        let before_values = scalar_values(&before_timeline, |value| value.map(i64::from));
+        let after_values = scalar_values(&after_timeline, |value| value.map(i64::from));
+        let side = |scalars: &[(u32, Option<i64>)],
                     timeline: &crate::reading::Timeline<Option<u8>>,
                     from: u32,
                     until: Option<u32>| {
-            let scalars: Vec<_> = said
-                .iter()
-                .map(|said| (said.tick, said.value.map(i64::from)))
-                .collect();
-            let reading = reading(&scalars, from, until, &comparison.moments, |_| true);
+            let reading = reading(scalars, from, until, &comparison.moments, |_| true);
             ControllerSide {
                 at_start: reading.at_start.map(|value| value as u8),
                 at_end: reading.at_end.map(|value| value as u8),
@@ -1155,8 +1269,8 @@ fn controller_differences(
                 controller,
                 from,
                 until,
-                before: side(&before_said, &before_timeline, from, until),
-                after: side(&after_said, &after_timeline, from, until),
+                before: side(&before_values, &before_timeline, from, until),
+                after: side(&after_values, &after_timeline, from, until),
             });
         }
         unranked.extend(
@@ -1170,7 +1284,11 @@ fn controller_differences(
                 }),
         );
     }
-    Ok((differences, unranked))
+    Ok(ControllerDifferences {
+        differences,
+        unranked,
+        candidate_differences,
+    })
 }
 
 /// Everything that differs between two matched notes, in the fixed order

@@ -216,7 +216,7 @@ pub(crate) fn timeline(said: &[Candidate<Option<u8>>]) -> Timeline<Option<u8>> {
 
 /// A Controller reading as `battuta` hands it over: a value, and candidates
 /// that may be a reset.
-fn handed_over(reading: Reading<Option<u8>>) -> Reading<u8, Option<u8>> {
+pub(crate) fn handed_over(reading: Reading<Option<u8>>) -> Reading<u8, Option<u8>> {
     match reading {
         Reading::Unstated => Reading::Unstated,
         Reading::Determinate { value: Some(value) } => Reading::Determinate { value },

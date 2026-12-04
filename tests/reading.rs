@@ -505,6 +505,258 @@ fn a_tempo_compared_with_candidates_keeps_each_determinate_interval() {
 }
 
 #[test]
+fn two_tempo_candidate_sets_differ_when_they_cannot_agree() {
+    let dir = tempfile::tempdir().unwrap();
+    let left = take(
+        dir.path(),
+        "left.mid",
+        "tempo",
+        &[(0, 500_000), (480, 500_000), (960, 500_000)],
+        &[(480, 750_000)],
+    );
+    for (low, definite) in [(600_000, true), (750_000, false)] {
+        let right = take(
+            dir.path(),
+            "right.mid",
+            "tempo",
+            &[(0, 500_000), (480, low), (960, 500_000)],
+            &[(480, 1_000_000)],
+        );
+        let args = ["diff", left.to_str().unwrap(), right.to_str().unwrap()];
+        let diff = output(&[&args[..], &["--json"]].concat());
+        let [interval] = diff["tempo_candidate_differences"]
+            .as_array()
+            .unwrap()
+            .as_slice()
+        else {
+            panic!(
+                "expected one interval: {}",
+                diff["tempo_candidate_differences"]
+            );
+        };
+        assert_eq!(interval["from"], 480);
+        assert_eq!(interval["until"], 960);
+        assert_eq!(interval["definite"], definite);
+        for (side, values) in [("before", [500_000, 750_000]), ("after", [low, 1_000_000])] {
+            assert_eq!(interval[side]["kind"], "indeterminate");
+            let candidates = interval[side]["candidates"].as_array().unwrap();
+            assert_eq!(candidates.len(), 2);
+            for (candidate, (track, value)) in candidates.iter().zip([1, 2].into_iter().zip(values))
+            {
+                assert_eq!(candidate["track"], track);
+                assert_eq!(candidate["tick"], 480);
+                assert_eq!(candidate["value"]["micros_per_quarter"], value);
+            }
+        }
+        let human = common::human_output(&args);
+        assert!(human.contains("before candidates:"), "{human}");
+        assert!(human.contains("after candidates:"), "{human}");
+        assert_eq!(
+            human.contains("no determinate differences"),
+            !definite,
+            "{human}"
+        );
+        assert_eq!(human.contains("may be unchanged"), !definite, "{human}");
+    }
+}
+
+#[test]
+fn an_in_force_zero_tempo_opens_a_new_difference_interval() {
+    let dir = tempfile::tempdir().unwrap();
+    let reference = take(dir.path(), "reference.mid", "tempo", &[(0, 500_000)], &[]);
+    for (extra, expected) in [
+        (vec![], vec![(480, 1440, 750_000)]),
+        (
+            vec![(960, 0), (1200, 750_000)],
+            vec![(480, 960, 750_000), (960, 1440, 0)],
+        ),
+        (vec![(960, 0), (960, 750_000)], vec![(480, 1440, 750_000)]),
+    ] {
+        let mut statements = vec![(0, 500_000), (480, 750_000)];
+        statements.extend(extra);
+        statements.push((1440, 500_000));
+        let target = take(dir.path(), "target.mid", "tempo", &statements, &[]);
+        let args = [
+            "diff",
+            reference.to_str().unwrap(),
+            target.to_str().unwrap(),
+        ];
+        let text = common::human_output(&args);
+        assert_eq!(
+            text.contains("undeterminable (0 us)"),
+            expected.len() == 2,
+            "{text}"
+        );
+        let report = output(&[&args[..], &["--json"]].concat());
+        let intervals = report["tempos"].as_array().unwrap();
+        assert_eq!(intervals.len(), expected.len(), "{intervals:?}");
+        for (reading, (from, until, micros)) in intervals.iter().zip(expected) {
+            assert_eq!(reading["from"], from);
+            assert_eq!(reading["until"], until);
+            assert_eq!(reading["after"]["at_start"]["micros_per_quarter"], micros);
+            assert_eq!(reading["after"]["at_end"]["micros_per_quarter"], 750_000);
+            if micros == 0 {
+                assert_eq!(reading["after"]["at_start"]["bpm"], Value::Null);
+            }
+        }
+    }
+}
+
+#[test]
+fn controller_diff_extremes_follow_values_that_take_effect() {
+    let dir = tempfile::tempdir().unwrap();
+    let reference = take(dir.path(), "reference.mid", "controller", &[(0, 100)], &[]);
+    for (extra, lowest, lowest_at) in [
+        (vec![], 80, 480),
+        (vec![(960, 0), (960, 80)], 80, 480),
+        (vec![(960, 0), (1200, 80)], 0, 960),
+    ] {
+        let mut statements = vec![(0, 100), (480, 80)];
+        statements.extend(extra);
+        statements.push((1440, 100));
+        let target = take(dir.path(), "target.mid", "controller", &statements, &[]);
+        let args = [
+            "diff",
+            reference.to_str().unwrap(),
+            target.to_str().unwrap(),
+        ];
+        let report = output(&[&args[..], &["--json"]].concat());
+        let intervals = report["controllers"].as_array().unwrap();
+        assert_eq!(intervals.len(), 1);
+        assert_eq!(intervals[0]["from"], 480);
+        assert_eq!(intervals[0]["until"], 1440);
+        let side = &intervals[0]["after"];
+        assert_eq!(side["at_start"], 80);
+        assert_eq!(side["at_end"], 80);
+        assert_eq!(side["peak"], 80);
+        assert_eq!(side["lowest"], lowest);
+        assert_eq!(side["lowest_at"], lowest_at);
+        let text = common::human_output(&args);
+        assert_eq!(text.contains("down to 0"), lowest == 0, "{text}");
+    }
+}
+
+#[test]
+fn a_controller_interval_opening_on_a_reset_has_no_direction() {
+    let dir = tempfile::tempdir().unwrap();
+    let reference = take(dir.path(), "reference.mid", "controller", &[(0, 100)], &[]);
+    for (opening, after_reset) in [
+        (common::control_change(480, 11, 60).1, false),
+        (common::control_change(480, 121, 0).1, true),
+    ] {
+        let target = take(dir.path(), "target.mid", "controller", &[(0, 100)], &[]);
+        append_track(
+            &target,
+            &[
+                (480, opening),
+                (600, event("controller", 25)),
+                (720, event("controller", 75)),
+                (960, event("controller", 100)),
+            ],
+        );
+        let args = [
+            "diff",
+            reference.to_str().unwrap(),
+            target.to_str().unwrap(),
+        ];
+        let report = output(&[&args[..], &["--json"]].concat());
+        let intervals = report["controllers"].as_array().unwrap();
+        assert_eq!(intervals.len(), 1);
+        assert_eq!(intervals[0]["from"], 480);
+        assert_eq!(intervals[0]["until"], 960);
+        let side = &intervals[0]["after"];
+        let (at_start, reset_at_start) = if after_reset {
+            (Value::Null, json!(480))
+        } else {
+            (json!(60), Value::Null)
+        };
+        assert_eq!(side["at_start"], at_start);
+        assert_eq!(side["reset_at_start"], reset_at_start);
+        assert_eq!(side["resets"], json!([]));
+        assert_eq!(side["lowest"], 25);
+        assert_eq!(side["peak"], 75);
+        let text = common::human_output(&args);
+        let (low, high) = if after_reset {
+            ("lowest 25", "peak 75")
+        } else {
+            ("down to 25", "up to 75")
+        };
+        assert!(text.contains(low) && text.contains(high), "{text}");
+    }
+}
+
+#[test]
+fn controller_candidates_are_compared_with_each_value_on_the_other_side() {
+    let dir = tempfile::tempdir().unwrap();
+    let uncertain = take(
+        dir.path(),
+        "uncertain.mid",
+        "controller",
+        &[(0, 100), (480, 20), (1440, 100)],
+        &[(480, 100)],
+    );
+    for (statements, expected) in [
+        (vec![(0, 100)], vec![(480, 1440, 100, false)]),
+        (vec![(0, 40)], vec![(480, 1440, 40, true)]),
+        (
+            vec![(0, 100), (960, 40), (1440, 100)],
+            vec![(480, 960, 100, false), (960, 1440, 40, true)],
+        ),
+    ] {
+        let settled = take(dir.path(), "settled.mid", "controller", &statements, &[]);
+        for (left, right, conflict_side, value_side) in [
+            (&uncertain, &settled, "before", "after"),
+            (&settled, &uncertain, "after", "before"),
+        ] {
+            let args = ["diff", left.to_str().unwrap(), right.to_str().unwrap()];
+            let report = output(&[&args[..], &["--json"]].concat());
+            let readings = report["controller_candidate_differences"]
+                .as_array()
+                .unwrap();
+            assert_eq!(readings.len(), expected.len());
+            let legacy = &report["unranked_controllers"][0];
+            assert_eq!(
+                legacy[conflict_side],
+                json!([
+                    {"track": 1, "track_names": [], "tick": 480, "value": 20},
+                    {"track": 2, "track_names": [], "tick": 480, "value": 100},
+                ])
+            );
+            assert_eq!(legacy[value_side], json!([]));
+            for (interval, &(from, until, value, definite)) in readings.iter().zip(&expected) {
+                assert_eq!(interval["from"], from);
+                assert_eq!(interval["until"], until);
+                assert_eq!(interval["channel"], 0);
+                assert_eq!(interval["controller"], 11);
+                assert_eq!(interval["definite"], definite);
+                assert_eq!(
+                    interval[value_side],
+                    json!({"kind": "determinate", "value": value})
+                );
+                assert_eq!(interval[conflict_side]["kind"], "indeterminate");
+                assert_eq!(interval[conflict_side]["candidates"], legacy[conflict_side]);
+            }
+            let text = common::human_output(&args);
+            for (_, _, value, definite) in &expected {
+                assert!(text.contains(&format!("{value_side} {value}")), "{text}");
+                assert!(
+                    text.contains(if *definite {
+                        "definite difference"
+                    } else {
+                        "may be unchanged"
+                    }),
+                    "{text}"
+                );
+            }
+            assert!(
+                text.contains("20 from track 1 at tick 480; 100 from track 2 at tick 480"),
+                "{text}"
+            );
+        }
+    }
+}
+
+#[test]
 fn inspect_lists_each_written_tempo_address_inside_the_passage() {
     let dir = tempfile::tempdir().expect("temp dir");
     let path = take(
