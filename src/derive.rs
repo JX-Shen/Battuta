@@ -11,7 +11,7 @@ use crate::error::{Error, Result};
 use crate::note::{match_notes, strike_address, Note, StackedNoteMatch};
 use crate::rank::{departures, Departure, RankedPairKind};
 use crate::take::{write_atomically, Take};
-use crate::track::{invalid_track_ends, stated_by, valued, ChannelState, Statement};
+use crate::track::{invalid_track_ends, stated_by, valued, ChannelState, Rewrite, Statement};
 use crate::uncompared::{
     gm_system_on_completions, sysex_order_changed_at_tick, uncompared, Uncompared,
 };
@@ -353,24 +353,35 @@ impl Verification<'_, '_> {
                     links,
                     carried_controllers,
                 );
-                if placements == attempted {
+                if attempted.contains(&placements) {
                     continue;
                 }
-                let candidate =
-                    add_controller_round_trips(&edit_set, &placements, carried_controllers, &takes);
-                attempted = placements;
-                match self.replay(
-                    candidate,
-                    structural.clone(),
-                    blocked.clone(),
-                    &BTreeMap::new(),
-                    try_resizes,
-                ) {
-                    Ok(verified @ (_, ReplayPrecision::EventForEvent)) => return Ok(verified),
-                    Ok(verified) => {
-                        equivalent.get_or_insert(verified);
+                let keeping_positions = std::iter::once_with(|| {
+                    controller_placements_at_target_rank(target, &placements)
+                });
+                for addresses in std::iter::once(placements.clone()).chain(keeping_positions) {
+                    if addresses.is_empty() || !attempted.insert(addresses.clone()) {
+                        continue;
                     }
-                    Err(_) => {}
+                    let candidate = add_controller_round_trips(
+                        &edit_set,
+                        &addresses,
+                        carried_controllers,
+                        &takes,
+                    );
+                    match self.replay(
+                        candidate,
+                        structural.clone(),
+                        blocked.clone(),
+                        &BTreeMap::new(),
+                        try_resizes,
+                    ) {
+                        Ok(verified @ (_, ReplayPrecision::EventForEvent)) => return Ok(verified),
+                        Ok(verified) => {
+                            equivalent.get_or_insert(verified);
+                        }
+                        Err(_) => {}
+                    }
                 }
             }
             if let Some(verified) = equivalent {
@@ -1249,6 +1260,38 @@ fn related_controller_placements(
         }
     }
     placements
+}
+
+/// Leave a changed statement in place if `apply` would move it away from
+/// its target Rank on return, such as a selector written after a data reader.
+fn controller_placements_at_target_rank(
+    target: &Smf<'_>,
+    addresses: &BTreeSet<ChannelAddress>,
+) -> BTreeSet<ChannelAddress> {
+    let sites: BTreeSet<_> = addresses
+        .iter()
+        .map(|&(track, tick, _)| (track, tick))
+        .collect();
+    let mut placeable = BTreeSet::new();
+    for (track, tick) in sites {
+        let events = &target.tracks[track];
+        let (first, at_tick) = events_at_site(events, tick);
+        let wanted = Rewrite::of(&events[first..first + at_tick.len()]);
+        for (index, kind) in at_tick.iter().enumerate() {
+            let Some(statement) = stated_by(kind) else {
+                continue;
+            };
+            let address = (track, tick, statement);
+            if addresses.contains(&address)
+                && wanted
+                    .state_precedes_its_readers(track, index, statement)
+                    .is_ok()
+            {
+                placeable.insert(address);
+            }
+        }
+    }
+    placeable
 }
 
 /// Move and return a changed statement with its input origin intact (#143).

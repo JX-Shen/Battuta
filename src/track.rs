@@ -974,7 +974,7 @@ impl<'a> Rewrite<'a> {
                     .or_else(&mut *conflict)?;
             }
             if let Some(statement) = stated_by(&slot.kind) {
-                self.state_precedes_its_readers(track, index, slot, statement)
+                self.state_precedes_its_readers(track, index, statement)
                     .or_else(&mut *conflict)?;
                 self.states_keep_the_order_they_were_written_in(
                     track, index, slot, statement, placed,
@@ -1031,13 +1031,13 @@ impl<'a> Rewrite<'a> {
     /// it onwards. The strikes before *that* one belong to it, not to this: a
     /// Tick may state an address twice, and the first of them is what the
     /// strikes between them sound under.
-    fn state_precedes_its_readers(
+    pub(crate) fn state_precedes_its_readers(
         &self,
         track: usize,
         index: usize,
-        slot: &Slot<'a>,
         statement: Statement,
     ) -> Result<()> {
+        let slot = &self.slots[index];
         let governs_from = self
             .sharing(index)
             .filter(|other| other.rank < slot.rank && statement.is_written_by(other))

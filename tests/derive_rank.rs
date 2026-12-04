@@ -459,6 +459,28 @@ fn changed_parameter_data_can_return_in_target_order() {
 }
 
 #[test]
+fn changing_a_selector_after_its_reader_can_keep_its_position() {
+    use common::{build_state_tracks, control_change};
+
+    let dir = tempfile::tempdir().unwrap();
+    let cc = |number, value| control_change(480, number, value);
+    let initial = [control_change(0, 101, 0), control_change(0, 100, 0)];
+    let take = |name: &str, events| {
+        build_state_tracks(
+            &dir.path().join(name),
+            &[initial.into_iter().chain(events).collect()],
+        )
+    };
+    let increment = cc(96, 0);
+    let target = take("target.mid", [increment, cc(100, 2), cc(6, 5)]);
+    for [first, second] in [[cc(6, 4), increment], [increment, cc(6, 4)]] {
+        let before = take("before.mid", [first, second, cc(100, 1)]);
+        let witness = derive_and_replay_exactly(&before, &target, dir.path());
+        assert_eq!(moved_controllers(&witness), [6, 6]);
+    }
+}
+
+#[test]
 fn changed_bank_statements_can_replay_a_target_read_by_an_unchanged_program() {
     use common::{build_state_tracks, control_change, program_change, release, strike};
 
