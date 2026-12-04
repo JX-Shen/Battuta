@@ -726,7 +726,7 @@ impl Take {
         let (stated_tempos, time_signatures) = if independent_sequences {
             (Vec::new(), Vec::new())
         } else {
-            (self.stated_tempos()?, self.time_signatures(&smf)?)
+            (self.stated_tempos()?, self.time_signatures(&smf, None)?)
         };
         let tempo_stated_from = stated_tempos.first().map(|first| first.tick);
         let tempos = tempo_timeline(&stated_tempos);
@@ -764,11 +764,15 @@ impl Take {
         })
     }
 
-    /// Every time signature the Take states, in the order they take effect.
+    /// Time signatures the Take states, in the order they take effect.
     ///
     /// Read from wherever they are rather than from the notes' track: an
     /// ordinary export carries them on a conductor track of its own.
-    fn time_signatures(&self, smf: &Smf<'_>) -> Result<Vec<Candidate<TimeSignature>>> {
+    fn time_signatures(
+        &self,
+        smf: &Smf<'_>,
+        except_tick: Option<u32>,
+    ) -> Result<Vec<Candidate<TimeSignature>>> {
         let mut stated = Vec::new();
 
         for (track, events) in smf.tracks.iter().enumerate() {
@@ -780,6 +784,9 @@ impl Take {
                 else {
                     continue;
                 };
+                if except_tick == Some(tick) {
+                    continue;
+                }
                 // The denominator is stored as a power of two. A power this
                 // model cannot represent is reported as such: a denominator of 0
                 // would be a wrong answer, and a wrong answer about the time
@@ -815,7 +822,22 @@ impl Take {
     /// #3 for why none of them is answered with 4/4.
     pub(crate) fn stated_time_signature(&self) -> Result<TimeSignature> {
         let smf = self.smf()?;
-        let stated = self.time_signatures(&smf)?;
+        // Skip a later statement at the written end when there is an opening (#136).
+        // Keep Tick 0 and the first statement of a Take with no opening (#3).
+        let written_end = length_ticks(&smf);
+        let has_opening = smf.tracks.iter().any(|events| {
+            events
+                .iter()
+                .take_while(|event| event.delta.as_int() == 0)
+                .any(|event| {
+                    matches!(
+                        event.kind,
+                        TrackEventKind::Meta(MetaMessage::TimeSignature(..))
+                    )
+                })
+        });
+        let terminal = (written_end != 0 && has_opening).then_some(written_end);
+        let stated = self.time_signatures(&smf, terminal)?;
         let Some(opening) = stated.first() else {
             return Err(Error::NoTimeSignature {
                 path: self.described_path(),
@@ -835,12 +857,7 @@ impl Take {
         // Restating the same time signature is what some exports do at every
         // Bar; it changes nothing. Stating a different one moves every later Bar
         // line, which is what this cannot answer for.
-        // Opening statements must agree (#3). Later statements at the written
-        // end govern no Tick before it (#136).
-        let written_end = length_ticks(&smf);
-        if let Some(changed) = stated.iter().find(|statement| {
-            (statement.tick == 0 || statement.tick < written_end) && statement.value != first
-        }) {
+        if let Some(changed) = stated.iter().find(|statement| statement.value != first) {
             return Err(Error::TimeSignatureChanges {
                 path: self.described_path(),
                 at_tick: changed.tick,

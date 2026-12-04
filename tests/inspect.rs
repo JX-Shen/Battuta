@@ -646,6 +646,40 @@ fn a_take_that_changes_time_signature_refuses_to_talk_about_bars() {
 /// Restating the same time signature is what some exports do at every Bar. It
 /// changes nothing, and must not be mistaken for a change.
 #[test]
+fn bars_can_be_selected_before_a_terminal_unreadable_time_signature() {
+    use midly::{MetaMessage, TrackEventKind::Meta};
+
+    let dir = tempfile::tempdir().unwrap();
+    let signature = |tick, power| (tick, Meta(MetaMessage::TimeSignature(4, power, 24, 8)));
+    let take = |name, signatures| {
+        common::build_state_tracks(
+            &dir.path().join(name),
+            &[
+                signatures,
+                vec![common::strike(120, 60), common::release(480, 60)],
+            ],
+        )
+    };
+
+    let terminal = take("terminal.mid", vec![signature(0, 2), signature(1920, 16)]);
+    assert_eq!(starts_in_bars(&terminal, "1:1"), vec![120]);
+
+    for at in [0, 1919] {
+        let governing = take("governing.mid", vec![signature(0, 2), signature(at, 16)]);
+        let output = inspect_bars(&governing, "1:1");
+        assert!(!output.status.success(), "{output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("the file declares 65536"), "{stderr}");
+    }
+
+    let late = take("late.mid", vec![signature(1920, 2)]);
+    let output = inspect_bars(&late, "1:1");
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("until tick 1920"), "{stderr}");
+}
+
+#[test]
 fn a_restated_time_signature_is_not_a_change() {
     let dir = tempfile::tempdir().expect("temp dir");
     let take = common::build_take(
