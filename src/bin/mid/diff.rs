@@ -24,6 +24,12 @@ use std::path::PathBuf;
 /// held key reverse their written order, with the track, Tick, channel and
 /// pitch in `locations`.
 ///
+/// A comparison involving MIDI format 2 uses track numbers and local Ticks
+/// for notes. The `independent_sequences` entry in `not_compared` gives the
+/// formats, track counts, known sequence ends and track numbers where written
+/// Time Signature, Tempo or channel-state statements differ. Shared state,
+/// Rank, Bars and Elapsed time readings are omitted.
+///
 /// Notes on the same track and channel can match when their start Ticks are
 /// within the tolerance. The assignment makes as many pairs as possible, then
 /// minimises total Tick distance, total pitch distance, differing release
@@ -246,7 +252,15 @@ pub fn run(args: Args) -> battuta::Result<()> {
     // Every position on both sides is read against the before Take's Bar
     // lines, and where the after Take's differ that is said once, before any
     // row it frames: #64.
-    let readings = crate::wording::Readings::of(&before).with_track_names(track_names);
+    let independent = diff
+        .not_compared
+        .iter()
+        .any(|entry| entry.kind == battuta::Uncompared::IndependentSequences);
+    let readings = if independent {
+        crate::wording::Readings::none(track_names)
+    } else {
+        crate::wording::Readings::of(&before).with_track_names(track_names)
+    };
     let readings = &readings;
     // Asked once the rows are worded, because the Elapsed time line is said
     // only where some row carries one — #73.

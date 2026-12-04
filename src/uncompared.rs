@@ -49,10 +49,11 @@ pub enum Uncompared {
     EndOfTrack,
     /// Every other meta event, and escaped bytes.
     Other,
+    /// Shared-timeline readings omitted when either Take has independent sequences (#138).
+    IndependentSequences,
 }
 
-/// One kind of content `diff` did not compare, where the two Takes differ in
-/// it, and how much of it is counted (#62).
+/// Content `diff` did not compare, with its count and any known differences (#62, #138).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct NotCompared {
     pub kind: Uncompared,
@@ -63,7 +64,7 @@ pub struct NotCompared {
     pub locations: Vec<NotComparedLocation>,
 }
 
-/// A location where otherwise uncompared content differs.
+/// A location or scope of a comparison left out of `diff`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 #[non_exhaustive]
@@ -95,6 +96,46 @@ pub enum NotComparedLocation {
         #[serde(skip_serializing_if = "Option::is_none")]
         pitch: Option<u8>,
     },
+    /// Format, track count and local sequence endpoints. The reported track numbers
+    /// have different written Time Signature, Tempo or channel-state statements.
+    IndependentSequences {
+        before_format: u8,
+        after_format: u8,
+        before_tracks: usize,
+        after_tracks: usize,
+        before_sequences: Option<Vec<crate::take::IndependentSequence>>,
+        after_sequences: Option<Vec<crate::take::IndependentSequence>>,
+        state_statements_differ_on: Vec<usize>,
+    },
+}
+
+impl NotComparedLocation {
+    pub(crate) fn changes_sequence_structure(&self) -> bool {
+        let Self::IndependentSequences {
+            before_format,
+            after_format,
+            before_tracks,
+            after_tracks,
+            before_sequences,
+            after_sequences,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        before_format != after_format
+            || before_tracks != after_tracks
+            || before_sequences
+                .iter()
+                .flatten()
+                .zip(after_sequences.iter().flatten())
+                .any(|(before, after)| {
+                    before
+                        .end_tick
+                        .zip(after.end_tick)
+                        .is_some_and(|(before, after)| before != after)
+                })
+    }
 }
 
 /// The written MIDI form of an unpaired release.
@@ -156,6 +197,76 @@ pub(crate) fn uncompared(kind: &TrackEventKind) -> Option<Uncompared> {
             | MetaMessage::Unknown(..) => Some(Uncompared::Other),
         },
     }
+}
+
+/// Disclose a missing shared reading and the local facts available without one (#138).
+pub(crate) fn independent_sequences(
+    before: &midly::Smf<'_>,
+    after: &midly::Smf<'_>,
+) -> Option<NotCompared> {
+    let sides = [before, after];
+    let [before_sequences, after_sequences] = sides.map(|smf| {
+        (smf.header.format == midly::Format::Sequential)
+            .then(|| crate::take::sequence_ends(smf, None))
+    });
+    if before_sequences.is_none() && after_sequences.is_none() {
+        return None;
+    }
+
+    let [before_count, after_count] = sides.map(|smf| {
+        smf.tracks
+            .iter()
+            .map(|track| written_state(track).count())
+            .sum()
+    });
+    let state_statements_differ_on = (0..before.tracks.len().max(after.tracks.len()))
+        .filter(|&track| {
+            let [first, second] =
+                sides.map(|smf| smf.tracks.get(track).map_or(&[][..], Vec::as_slice));
+            !written_state(first).eq(written_state(second))
+        })
+        .collect();
+
+    Some(NotCompared {
+        kind: Uncompared::IndependentSequences,
+        count: Counted::Events {
+            before: before_count,
+            after: after_count,
+        },
+        locations: vec![NotComparedLocation::IndependentSequences {
+            before_format: crate::take::format_number(before.header.format),
+            after_format: crate::take::format_number(after.header.format),
+            before_tracks: before.tracks.len(),
+            after_tracks: after.tracks.len(),
+            before_sequences,
+            after_sequences,
+            state_statements_differ_on,
+        }],
+    })
+}
+
+fn written_state<'a>(
+    events: &'a [midly::TrackEvent<'a>],
+) -> impl Iterator<Item = (u32, TrackEventKind<'a>)> + 'a {
+    events
+        .iter()
+        .scan(0, |tick, event| {
+            *tick += event.delta.as_int();
+            Some((*tick, event.kind))
+        })
+        .filter(|(_, kind)| {
+            matches!(
+                kind,
+                TrackEventKind::Meta(MetaMessage::Tempo(_) | MetaMessage::TimeSignature(..))
+                    | TrackEventKind::Midi {
+                        message: MidiMessage::ProgramChange { .. }
+                            | MidiMessage::Controller { .. }
+                            | MidiMessage::PitchBend { .. }
+                            | MidiMessage::ChannelAftertouch { .. },
+                        ..
+                    }
+            )
+        })
 }
 
 /// The kinds `diff` does not compare in which the two Takes differ.

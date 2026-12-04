@@ -479,3 +479,245 @@ fn inspect_lists_written_events_without_merging_independent_sequences() {
         assert!(human.contains(&format!("tick 960 ({elapsed})")), "{human}");
     }
 }
+
+#[test]
+fn elapsed_time_needs_one_shared_timeline() {
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (first, second) = different_clocks();
+    let path = write_take(
+        dir.path().join("sequences.mid"),
+        Format::Sequential,
+        &[&first, &second],
+    );
+    assert!(matches!(
+        Take::read(&path).unwrap().elapsed_times(),
+        Err(Error::NoSharedTimeline { .. })
+    ));
+    for (format, tracks, millis) in [
+        (
+            Format::Parallel,
+            vec![first.as_slice(), second.as_slice()],
+            1500,
+        ),
+        (Format::SingleTrack, vec![first.as_slice()], 1000),
+        (Format::SingleTrack, vec![second.as_slice()], 1500),
+    ] {
+        let path = write_take(dir.path().join("shared.mid"), format, &tracks);
+        let elapsed = Take::read(&path).unwrap().elapsed_times().unwrap();
+        assert_eq!(elapsed.elapsed_at(960), Ok(Duration::from_millis(millis)));
+    }
+}
+
+fn diff_output(before: &Path, after: &Path, json: bool) -> String {
+    let mut child = mid();
+    child.arg("diff").args([before, after]);
+    if json {
+        child.arg("--json");
+    }
+    let output = child.output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn sequence_disclosure(report: &Value) -> &Value {
+    &report["not_compared"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["kind"] == "independent_sequences")
+        .unwrap_or_else(|| panic!("missing independent sequence disclosure: {report}"))["locations"]
+        [0]
+}
+
+#[test]
+fn diff_discloses_format_sequence_count_and_local_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = [tempo(80, 500_000), meta(80, MetaMessage::EndOfTrack)];
+    let second = [meta(120, MetaMessage::EndOfTrack)];
+    let later = [tempo(100, 500_000), meta(100, MetaMessage::EndOfTrack)];
+    let same_end = [tempo(60, 500_000), meta(80, MetaMessage::EndOfTrack)];
+    let added = [tempo(40, 500_000), meta(40, MetaMessage::EndOfTrack)];
+    let original = write_take(
+        dir.path().join("original.mid"),
+        Format::Sequential,
+        &[&first, &second],
+    );
+    let parallel = write_take(
+        dir.path().join("parallel.mid"),
+        Format::Parallel,
+        &[&first, &second],
+    );
+    let structure_differs = |before: &Path, after: &Path| {
+        let before = Take::read(before).unwrap();
+        let after = Take::read(after).unwrap();
+        !battuta::diff::diff(&before, &after, None)
+            .unwrap()
+            .is_empty()
+    };
+
+    for (before, after, formats) in [
+        (&parallel, &original, (1, 2)),
+        (&original, &parallel, (2, 1)),
+    ] {
+        let report: Value = serde_json::from_str(&diff_output(before, after, true)).unwrap();
+        let disclosure = sequence_disclosure(&report);
+        assert_eq!(
+            (
+                disclosure["before_format"].as_u64().unwrap(),
+                disclosure["after_format"].as_u64().unwrap()
+            ),
+            formats
+        );
+        assert!(structure_differs(before, after));
+        let human = diff_output(before, after, false);
+        assert!(
+            human.contains("MIDI format 1") && human.contains("MIDI format 2"),
+            "{human}"
+        );
+        assert!(!human.contains("time signatures differ"), "{human}");
+    }
+
+    for (tracks, expected_ends, changed_structure) in [
+        (
+            vec![first.as_slice(), second.as_slice(), added.as_slice()],
+            json!([80, 120, 40]),
+            true,
+        ),
+        (
+            vec![later.as_slice(), second.as_slice()],
+            json!([100, 120]),
+            true,
+        ),
+        (
+            vec![same_end.as_slice(), second.as_slice()],
+            json!([80, 120]),
+            false,
+        ),
+    ] {
+        let target = write_take(dir.path().join("target.mid"), Format::Sequential, &tracks);
+        let report: Value = serde_json::from_str(&diff_output(&original, &target, true)).unwrap();
+        let disclosure = sequence_disclosure(&report);
+        assert_eq!(disclosure["before_tracks"], 2);
+        assert_eq!(
+            disclosure["after_tracks"],
+            expected_ends.as_array().unwrap().len()
+        );
+        let ends: Vec<_> = disclosure["after_sequences"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|sequence| sequence["end_tick"].clone())
+            .collect();
+        assert_eq!(json!(ends), expected_ends);
+        assert_eq!(disclosure["before_sequences"][0]["end_tick"], 80);
+        assert!(report["length_ticks"].is_null(), "{report}");
+        assert_eq!(structure_differs(&original, &target), changed_structure);
+    }
+}
+
+#[test]
+fn diff_names_where_written_state_changes_without_comparing_shared_readings() {
+    let dir = tempfile::tempdir().unwrap();
+    let sequence = |signature, program, changed_clock| {
+        let mut events = vec![
+            meta(0, MetaMessage::TimeSignature(signature, 2, 24, 8)),
+            tempo(0, 500_000),
+            program_change(0, program),
+        ];
+        if changed_clock {
+            events.push(tempo(10, 400_000));
+        }
+        events.extend([
+            strike(50, 60, 90),
+            release(70, 60),
+            meta(80, MetaMessage::EndOfTrack),
+        ]);
+        events
+    };
+    let first = sequence(4, 0, true);
+    let second = sequence(4, 2, false);
+    let moved_from = sequence(4, 0, false);
+    let moved_to = sequence(4, 2, true);
+    let changed_program = sequence(4, 1, true);
+    let changed_signature = sequence(3, 2, false);
+
+    for format in [Format::Sequential, Format::Parallel] {
+        let before = write_take(dir.path().join("before.mid"), format, &[&first, &second]);
+        let moved = write_take(
+            dir.path().join("moved.mid"),
+            format,
+            &[&moved_from, &moved_to],
+        );
+        let program = write_take(
+            dir.path().join("program.mid"),
+            format,
+            &[&changed_program, &second],
+        );
+        let metre = write_take(
+            dir.path().join("metre.mid"),
+            format,
+            &[&first, &changed_signature],
+        );
+        for (after, written_changes) in [
+            (&before, json!([])),
+            (&moved, json!([0, 1])),
+            (&program, json!([0])),
+            (&metre, json!([1])),
+        ] {
+            let report: Value = serde_json::from_str(&diff_output(&before, after, true)).unwrap();
+            if format == Format::Sequential {
+                assert_eq!(
+                    sequence_disclosure(&report)["state_statements_differ_on"],
+                    written_changes
+                );
+                for field in [
+                    "tempos",
+                    "unranked_tempos",
+                    "programs",
+                    "unranked_programs",
+                    "unranked_state_sites",
+                    "unranked_sites",
+                    "rank_disagreements",
+                ] {
+                    assert_eq!(report[field], json!([]), "{field}");
+                }
+                assert_eq!(report["bar_lines_differ"], false);
+                assert_eq!(report["elapsed_times_differ"], false);
+                let human = diff_output(&before, after, false);
+                assert!(
+                    human.contains("independent sequences") && human.contains("not compared"),
+                    "{human}"
+                );
+                assert!(!human.contains("time signatures differ"), "{human}");
+            } else {
+                assert!(!report["not_compared"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|entry| entry["kind"] == "independent_sequences"));
+                assert_eq!(report["tempos"], json!([]), "both tracks use one tempo map");
+                assert_eq!(report["bar_lines_differ"], after == &metre);
+                if after == &program {
+                    assert_eq!(report["unranked_programs"].as_array().unwrap().len(), 1);
+                }
+            }
+        }
+    }
+    let before = write_take(
+        dir.path().join("single-before.mid"),
+        Format::SingleTrack,
+        &[&first],
+    );
+    let after = write_take(
+        dir.path().join("single-after.mid"),
+        Format::SingleTrack,
+        &[&changed_program],
+    );
+    let single: Value = serde_json::from_str(&diff_output(&before, &after, true)).unwrap();
+    assert_eq!(
+        single["programs"],
+        json!([{"at":0, "channel":0, "before":0, "after":1, "until":null}])
+    );
+}

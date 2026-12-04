@@ -75,8 +75,9 @@ pub struct Diff {
     pub unranked_state_sites: Vec<UnrankedStateSite>,
 
     /// The kinds of content this comparison does not look at in which the two
-    /// Takes differ — #62. Not differences, and `is_empty` does not consult it:
-    /// it says what a diff that found nothing did not look for.
+    /// Takes differ — #62. It also identifies the readings omitted for an
+    /// independent sequence, alongside the format and local endpoints (#138).
+    /// Known structural differences count in `is_empty`.
     pub not_compared: Vec<crate::NotCompared>,
 
     /// Whether the two Takes' Bar lines differ, so that a Tick of the after
@@ -424,6 +425,7 @@ impl Diff {
             && !self.not_compared.iter().any(|entry| {
                 entry.locations.iter().any(|location| {
                     matches!(location, crate::NotComparedLocation::SysExOrder { .. })
+                        || location.changes_sequence_structure()
                 })
             })
             && self.tempos.is_empty()
@@ -490,6 +492,8 @@ pub fn diff(before: &Take, after: &Take, tolerance: Option<u32>) -> Result<Diff>
 /// A missing tolerance defaults to a sixteenth note in the Takes' PPQ. An
 /// explicit zero limits matching to the same Tick and pitch, with occurrence
 /// chosen within a stack. The two Takes must state the same PPQ.
+/// When either Take has independent sequences, `not_compared` describes the
+/// local structure and the shared readings that the comparison omits (#138).
 pub fn diff_report(before: &Take, after: &Take, tolerance: Option<u32>) -> Result<DiffReport> {
     before.require_complete()?;
     after.require_complete()?;
@@ -545,27 +549,40 @@ pub fn diff_report(before: &Take, after: &Take, tolerance: Option<u32>) -> Resul
         .map(|(_, note)| note.clone())
         .collect();
 
+    let before_smf = before.smf()?;
+    let after_smf = after.smf()?;
+    let sequences = crate::uncompared::independent_sequences(&before_smf, &after_smf);
+    let shared_timeline = sequences.is_none();
+    let (rank, bend, program, controller, tempo, unranked_state_sites) = if shared_timeline {
+        (
+            crate::rank::rank_differences(before, after, &before_notes, &after_notes, &matched_to)?,
+            bend_differences(before, after)?,
+            program_differences(before, after)?,
+            controller_differences(before, after)?,
+            tempo_differences(before, after)?,
+            state_sites(before, after, &before_notes, &after_notes)?,
+        )
+    } else {
+        Default::default()
+    };
     let crate::rank::RankDifferences {
         disagreements: rank_disagreements,
         unranked: unranked_sites,
         held_key_orders,
-    } = crate::rank::rank_differences(before, after, &before_notes, &after_notes, &matched_to)?;
-
-    let (bends, unranked_bends) = bend_differences(before, after)?;
-    let (programs, unranked_programs) = program_differences(before, after)?;
+    } = rank;
+    let (bends, unranked_bends) = bend;
+    let (programs, unranked_programs) = program;
     let ControllerDifferences {
         differences: controllers,
         unranked: unranked_controllers,
         candidate_differences: controller_candidate_differences,
-    } = controller_differences(before, after)?;
+    } = controller;
     let TempoDifferences {
         differences: tempos,
         unranked: unranked_tempos,
         candidate_differences: tempo_candidate_differences,
-    } = tempo_differences(before, after)?;
-    let before_smf = before.smf()?;
-    let after_smf = after.smf()?;
-    let not_compared = crate::uncompared::not_compared(
+    } = tempo;
+    let mut not_compared = crate::uncompared::not_compared(
         &before_smf,
         &after_smf,
         &before_notes,
@@ -573,13 +590,16 @@ pub fn diff_report(before: &Take, after: &Take, tolerance: Option<u32>) -> Resul
         &matched_to,
         held_key_orders,
     );
-    let before_length = crate::take::length_ticks(&before_smf);
-    let after_length = crate::take::length_ticks(&after_smf);
+    not_compared.extend(sequences);
+    let length_ticks = if shared_timeline {
+        let before = crate::take::length_ticks(&before_smf);
+        let after = crate::take::length_ticks(&after_smf);
+        (before != after).then_some(LengthDifference { before, after })
+    } else {
+        None
+    };
     let diff = Diff {
-        length_ticks: (before_length != after_length).then_some(LengthDifference {
-            before: before_length,
-            after: after_length,
-        }),
+        length_ticks,
         tolerance_ticks,
         same_tick_only,
         added,
@@ -596,10 +616,12 @@ pub fn diff_report(before: &Take, after: &Take, tolerance: Option<u32>) -> Resul
         tempo_candidate_differences,
         bends,
         unranked_bends,
-        unranked_state_sites: state_sites(before, after, &before_notes, &after_notes)?,
+        unranked_state_sites,
         not_compared,
-        bar_lines_differ: before.bar_grid(before_ppq).ok() != after.bar_grid(after_ppq).ok(),
-        elapsed_times_differ: !before.elapsed_times()?.reads_alike(&after.elapsed_times()?),
+        bar_lines_differ: shared_timeline
+            && before.bar_grid(before_ppq).ok() != after.bar_grid(after_ppq).ok(),
+        elapsed_times_differ: shared_timeline
+            && !before.elapsed_times()?.reads_alike(&after.elapsed_times()?),
     };
     Ok(DiffReport {
         diff,
@@ -767,6 +789,7 @@ fn scalar_values<T: Copy>(
         .collect()
 }
 
+#[derive(Default)]
 struct TempoDifferences {
     differences: Vec<TempoDifference>,
     unranked: Vec<crate::UnrankedComparison<Tempo>>,
@@ -1200,6 +1223,7 @@ fn program_differences(
     Ok((differences, unranked))
 }
 
+#[derive(Default)]
 struct ControllerDifferences {
     differences: Vec<ControllerDifference>,
     unranked: Vec<UnrankedController>,

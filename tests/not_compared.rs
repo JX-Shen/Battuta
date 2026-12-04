@@ -13,12 +13,12 @@
 //! so a kind added to the type cannot go untested, and a kind `diff` starts
 //! comparing fails the same test until it leaves the type.
 //!
-//! Each example is `fixtures/expressive.mid` with one event added or changed,
+//! Each event-kind example is `fixtures/expressive.mid` with one event added or changed,
 //! as the reproductions in #62 build them. The expected counts are literals over
 //! that fixture, which `tests/common/mod.rs` describes: one time signature on
 //! track 0, one channel mode message (CC123 on track 2), twelve notes each
 //! released by a note-off, four tracks each ending at its last event, and none
-//! of the rest.
+//! of the rest. The independent sequence example uses an unchanged Format 2 Take.
 
 mod common;
 
@@ -127,6 +127,8 @@ struct Example {
 enum Count {
     /// How many events of it each Take holds.
     Events(usize, usize),
+    /// How many written state statements each Take holds on independent timelines.
+    WrittenState(usize, usize),
     /// How many matched notes differ in it.
     NotesDiffering(usize),
 }
@@ -134,7 +136,7 @@ enum Count {
 impl Count {
     fn json(&self, kind: &str) -> Value {
         match *self {
-            Count::Events(before, after) => {
+            Count::Events(before, after) | Count::WrittenState(before, after) => {
                 json!({ "kind": kind, "before": before, "after": after })
             }
             Count::NotesDiffering(notes) => json!({ "kind": kind, "notes_differing": notes }),
@@ -144,6 +146,9 @@ impl Count {
     fn said(&self) -> String {
         match *self {
             Count::Events(before, after) => format!("before {before}, after {after}"),
+            Count::WrittenState(before, after) => {
+                format!("before {before}, after {after} written Time Signature, Tempo and channel-state events")
+            }
             Count::NotesDiffering(1) => "1 matched note differs".to_string(),
             Count::NotesDiffering(notes) => format!("{notes} matched notes differ"),
         }
@@ -318,6 +323,32 @@ fn diff_json(before: &str, after: &Path) -> Value {
     .expect("diff --json is JSON")
 }
 
+fn two_independent_sequences(dir: &Path) -> PathBuf {
+    use midly::{Format, Header, Smf, Timing, TrackEvent};
+
+    let path = dir.join("independent.mid");
+    let end = TrackEvent {
+        delta: 120.into(),
+        kind: TrackEventKind::Meta(MetaMessage::EndOfTrack),
+    };
+    Smf {
+        header: Header::new(Format::Sequential, Timing::Metrical(480.into())),
+        tracks: vec![
+            vec![
+                TrackEvent {
+                    delta: 0.into(),
+                    kind: TrackEventKind::Meta(MetaMessage::Tempo(500_000.into())),
+                },
+                end,
+            ],
+            vec![end],
+        ],
+    }
+    .save(&path)
+    .unwrap();
+    path
+}
+
 #[test]
 fn serde_gives_up_every_kind_not_compared() {
     let kinds = kinds();
@@ -351,6 +382,14 @@ fn every_kind_not_compared_is_named_rather_than_no_differences() {
                 take,
                 "held-key release and strike order",
                 Count::Events(1, 1),
+            )
+        } else if kind == "independent_sequences" {
+            let same = two_independent_sequences(dir.path());
+            (
+                same.clone(),
+                same,
+                "shared state, Rank, Bars and Elapsed time for independent sequences",
+                Count::WrittenState(1, 1),
             )
         } else {
             let Example {

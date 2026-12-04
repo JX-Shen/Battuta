@@ -96,6 +96,7 @@ impl ElapsedTimes {
 impl Take {
     /// The tempo map this Take's Ticks are read against for Elapsed time.
     pub fn elapsed_times(&self) -> Result<ElapsedTimes> {
+        self.require_shared_timeline()?;
         let ppq = self.ppq()?;
         let timeline = tempo_timeline(&self.stated_tempos()?);
         let mut times = ElapsedTimes {

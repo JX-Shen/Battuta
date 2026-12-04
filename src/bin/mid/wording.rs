@@ -106,8 +106,6 @@ impl<'a> Readings<'a> {
     pub fn of(take: &battuta::Take) -> Self {
         Readings {
             bars: take.bar_positions(),
-            // Fails only where `Take::ppq` does, which every command has
-            // already met.
             elapsed: take.elapsed_times().ok(),
             track_names: TrackNames::default(),
             gave_elapsed: std::cell::Cell::new(false),
@@ -1707,7 +1705,12 @@ pub fn not_compared(track_names: TrackNames, kinds: &[battuta::NotCompared]) -> 
                     format!("{notes_differing} matched notes differ")
                 }
             };
-            format!("{} ({count})", uncompared(entry.kind))
+            let unit = if entry.kind == battuta::Uncompared::IndependentSequences {
+                " written Time Signature, Tempo and channel-state events"
+            } else {
+                ""
+            };
+            format!("{} ({count}{unit})", uncompared(entry.kind))
         })
         .collect::<Vec<_>>()
         .join(", ");
@@ -1777,6 +1780,51 @@ pub fn not_compared(track_names: TrackNames, kinds: &[battuta::NotCompared]) -> 
                     write!(disclosure, ", pitch {pitch}").expect("writing to a string cannot fail");
                 }
             }
+            NotComparedLocation::IndependentSequences {
+                before_format,
+                after_format,
+                before_tracks,
+                after_tracks,
+                before_sequences,
+                after_sequences,
+                state_statements_differ_on,
+                ..
+            } => {
+                for (side, format, tracks, sequences) in [
+                    ("before", before_format, before_tracks, before_sequences),
+                    ("after", after_format, after_tracks, after_sequences),
+                ] {
+                    let unit = if sequences.is_some() {
+                        "independent sequence"
+                    } else {
+                        "track"
+                    };
+                    let plural = if *tracks == 1 { "" } else { "s" };
+                    write!(
+                        disclosure,
+                        "\n  {side} has MIDI format {format} and {tracks} {unit}{plural}"
+                    )
+                    .expect("writing to a string cannot fail");
+                    for sequence in sequences.iter().flatten() {
+                        write!(
+                            disclosure,
+                            "\n    sequence {} {}",
+                            sequence.sequence,
+                            sequence_end(sequence.end_tick)
+                        )
+                        .expect("writing to a string cannot fail");
+                    }
+                }
+                if !state_statements_differ_on.is_empty() {
+                    let tracks = state_statements_differ_on
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    write!(disclosure, "\n  written Time Signature, Tempo or channel-state statements differ at track numbers {tracks}")
+                        .expect("writing to a string cannot fail");
+                }
+            }
             _ => {}
         }
     }
@@ -1800,6 +1848,9 @@ fn uncompared(kind: battuta::Uncompared) -> &'static str {
         Uncompared::TrackName => "track name",
         Uncompared::EndOfTrack => "end of track",
         Uncompared::Other => "other event",
+        Uncompared::IndependentSequences => {
+            "shared state, Rank, Bars and Elapsed time for independent sequences"
+        }
         _ => "unrecognised content kind",
     }
 }
@@ -2022,16 +2073,20 @@ pub fn independent_sequences(info: &battuta::Info) {
     println!("Each track is an independent sequence. No shared timeline is computed.");
 }
 
+fn sequence_end(tick: Option<u32>) -> String {
+    tick.map_or_else(
+        || "end tick unavailable".to_string(),
+        |end| format!("ends at tick {end}"),
+    )
+}
+
 pub fn sequence_ends(sequences: &[battuta::take::IndependentSequence]) {
     let rows: Vec<_> = sequences
         .iter()
         .map(|sequence| {
             vec![
                 format!("sequence {}", sequence.sequence),
-                sequence.end_tick.map_or_else(
-                    || "end tick unavailable".to_string(),
-                    |end| format!("ends at tick {end}"),
-                ),
+                sequence_end(sequence.end_tick),
             ]
         })
         .collect();

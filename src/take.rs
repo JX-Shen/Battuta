@@ -299,6 +299,14 @@ pub(crate) fn length_ticks(smf: &Smf<'_>) -> u32 {
         .unwrap_or(0)
 }
 
+pub(crate) fn format_number(format: Format) -> u8 {
+    match format {
+        Format::SingleTrack => 0,
+        Format::Parallel => 1,
+        Format::Sequential => 2,
+    }
+}
+
 fn track_length(track: &[TrackEvent<'_>]) -> u32 {
     track.iter().map(|event| event.delta.as_int()).sum()
 }
@@ -721,11 +729,7 @@ impl Take {
         let opening_signature = time_signatures.moments.first();
 
         let info = Info {
-            format: match smf.header.format {
-                Format::SingleTrack => 0,
-                Format::Parallel => 1,
-                Format::Sequential => 2,
-            },
+            format: format_number(smf.header.format),
             independent_sequences,
             tracks: smf.tracks.len(),
             ppq,
