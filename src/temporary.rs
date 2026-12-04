@@ -20,7 +20,7 @@ use crate::take::Take;
 use std::ffi::CString;
 use std::fs::File;
 use std::io;
-use std::os::fd::AsFd;
+use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -144,22 +144,18 @@ impl Drop for TemporaryFile {
     }
 }
 
-/// How many temporary files may be outstanding at once.
-///
-/// Playback holds a Take and SoundFont. Rendering also holds the unfinished WAV.
-/// The room for eight is also available to library consumers auditioning on
-/// several threads. More files would still
-/// get its files removed on the way out, just not by a signal. The number is
-/// part of what #4 promises rather than a detail behind it, which is why
-/// growing it is not the answer to a consumer that needs more.
-const SLOTS: usize = 8;
+/// How many concurrent synthesisers a consenting consumer can start (#4).
+const SYNTHESISER_SLOTS: usize = 8;
+
+/// One render can hold a Take, a SoundFont and an unfinished WAV (#132).
+const FILE_SLOTS: usize = SYNTHESISER_SLOTS * 3;
 
 /// The paths a signal handler has to remove.
 ///
 /// A fixed array of raw pointers, because a handler may not allocate, may not
 /// take a lock, and may not read a `Vec` another thread might be growing.
-static TO_REMOVE: [AtomicPtr<libc::c_char>; SLOTS] =
-    [const { AtomicPtr::new(ptr::null_mut()) }; SLOTS];
+static TO_REMOVE: [AtomicPtr<libc::c_char>; FILE_SLOTS] =
+    [const { AtomicPtr::new(ptr::null_mut()) }; FILE_SLOTS];
 
 /// Put a path where the handler can see it, if there is room.
 fn remember(path: &Path) -> Option<usize> {
@@ -285,16 +281,11 @@ pub(crate) struct Synthesiser {
 }
 
 impl Synthesiser {
-    /// Keep the synthesiser's console output on the diagnostic stream.
-    pub(crate) fn start(args: Vec<PathBuf>) -> Result<Self> {
-        let diagnostics = io::stderr()
-            .as_fd()
-            .try_clone_to_owned()
-            .map_err(Error::FluidsynthUnusable)?;
+    pub(crate) fn start(args: Vec<PathBuf>, stdout: Option<OwnedFd>) -> Result<Self> {
         Self::spawn(
             Command::new("fluidsynth")
                 .args(args)
-                .stdout(Stdio::from(diagnostics)),
+                .stdout(stdout.map_or_else(Stdio::inherit, Stdio::from)),
         )
     }
 
@@ -422,7 +413,7 @@ impl Drop for Synthesiser {
 
 const STOP_SIGNALS: [libc::c_int; 4] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGPIPE];
 static STOPPING: AtomicBool = AtomicBool::new(false);
-static CHILDREN: [AtomicI32; SLOTS] = [const { AtomicI32::new(0) }; SLOTS];
+static CHILDREN: [AtomicI32; SYNTHESISER_SLOTS] = [const { AtomicI32::new(0) }; SYNTHESISER_SLOTS];
 
 /// Block stop signals on this thread during registration or reaping, and
 /// restore the caller's mask when the operation is finished.

@@ -1999,8 +1999,18 @@ pub fn order_contradiction(contradiction: &battuta::OrderContradiction) -> Strin
 
 /// Which Rig a Take was heard or rendered through, as `play` and `render` both
 /// state it.
-pub fn rig(rig: &battuta::Rig) -> String {
-    format!("rig: {}", rig.soundfont.display())
+pub fn disclose_rig(rig: &battuta::Rig) {
+    eprintln!("rig: {}", rig.soundfont.display());
+}
+
+/// Keep the synthesiser's console output with the CLI's diagnostics (#132).
+pub fn synthesiser_stdout() -> battuta::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::AsFd;
+
+    std::io::stderr()
+        .as_fd()
+        .try_clone_to_owned()
+        .map_err(battuta::Error::FluidsynthUnusable)
 }
 
 /// That a file was rendered, and that rendering it was not hearing it.
@@ -2172,7 +2182,17 @@ pub struct WithNoteOverlaps<T> {
     pub passage_note_overlaps: Vec<battuta::passage::PassageNoteOverlap>,
 }
 
-pub fn passage_note_overlap(overlap: &battuta::passage::PassageNoteOverlap) -> String {
+pub fn disclose_note_overlaps(
+    notes: &[battuta::passage::PassageNoteOverlap],
+    disclosed: &mut Vec<battuta::passage::PassageNoteOverlap>,
+) {
+    for note in notes {
+        eprintln!("{}", passage_note_overlap(note));
+    }
+    disclosed.extend_from_slice(notes);
+}
+
+fn passage_note_overlap(overlap: &battuta::passage::PassageNoteOverlap) -> String {
     use battuta::passage::OmittedNoteEvent;
     let event = match overlap.event {
         OmittedNoteEvent::Strike => "strike",

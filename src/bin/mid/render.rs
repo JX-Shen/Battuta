@@ -82,15 +82,9 @@ pub fn run(args: Args) -> battuta::Result<()> {
         args.bars,
         args.rig,
         &args.output,
-        &mut |rig: &battuta::Rig| {
-            eprintln!("{}", crate::wording::rig(rig));
-        },
-        &mut |notes| {
-            for note in notes {
-                eprintln!("{}", crate::wording::passage_note_overlap(note));
-            }
-            overlaps.extend_from_slice(notes);
-        },
+        Some(crate::wording::synthesiser_stdout()?),
+        &mut crate::wording::disclose_rig,
+        &mut |notes| crate::wording::disclose_note_overlaps(notes, &mut overlaps),
     )?;
 
     eprintln!("{}", crate::wording::rendered(&rendering));

@@ -7,6 +7,7 @@ use crate::track::invalid_track_ends;
 use serde::Serialize;
 use std::fs::File;
 use std::io::{self, Cursor, Read};
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -207,14 +208,18 @@ pub fn play(
     rig: Option<PathBuf>,
     disclose: &mut dyn FnMut(&Rig),
 ) -> Result<Audition> {
-    play_with_note_overlaps(take, bars, rig, disclose, &mut |_| {})
+    play_with_note_overlaps(take, bars, rig, None, disclose, &mut |_| {})
 }
 
 /// Play and disclose overlapping events omitted by the passage after playback starts (#136).
+///
+/// The consumer can supply the synthesiser's stdout destination (#132).
+/// With no destination it inherits the caller's stdout.
 pub fn play_with_note_overlaps(
     take: &Path,
     bars: Option<BarRange>,
     rig: Option<PathBuf>,
+    stdout: Option<OwnedFd>,
     disclose: &mut dyn FnMut(&Rig),
     disclose_overlaps: &mut dyn FnMut(&[PassageNoteOverlap]),
 ) -> Result<Audition> {
@@ -236,7 +241,7 @@ pub fn play_with_note_overlaps(
     let snapshot_rig = Rig {
         soundfont: soundfont.path().to_path_buf(),
     };
-    let mut child = Synthesiser::start(snapshot_rig.fluidsynth_args(input.path()))?;
+    let mut child = Synthesiser::start(snapshot_rig.fluidsynth_args(input.path()), stdout)?;
 
     // Disclosed only once FluidSynth has actually started, so what the caller
     // is told is which Rig was used rather than which one would have been.

@@ -54,6 +54,47 @@ fn play_keeps_synthesiser_output_out_of_the_json_document() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("fixture-config-ready"));
 }
 
+#[test]
+fn library_rig_handoff_inherits_the_callers_stdout() {
+    const SCRATCH: &str = "BATTUTA_TEST_LIBRARY_RIG_STDOUT";
+    if let Some(scratch) = std::env::var_os(SCRATCH) {
+        let scratch = std::path::PathBuf::from(scratch);
+        let take = Path::new(FIXTURE);
+        let rig = scratch.join("chosen.sf2");
+        battuta::rig::play(take, None, Some(rig.clone()), &mut |_| {}).unwrap();
+        battuta::render::render(
+            take,
+            None,
+            Some(rig),
+            &scratch.join("rendered.wav"),
+            &mut |_| {},
+        )
+        .unwrap();
+        return;
+    }
+
+    // Observe a library consumer's OS streams in its own process.
+    let dir = tempfile::tempdir().unwrap();
+    common::fake_soundfont(&dir.path().join("chosen.sf2"));
+    let fake = common::chatty_fake_fluidsynth(dir.path());
+    std::fs::write(&fake.renders, common::wave(&[1, 2, 3, 4])).unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "library_rig_handoff_inherits_the_callers_stdout"])
+        .env(SCRATCH, dir.path())
+        .env("PATH", &fake.dir)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(
+        stdout.matches("fixture-config-ready").count(),
+        2,
+        "{stdout}"
+    );
+    assert!(!stderr.contains("fixture-config-ready"), "{stderr}");
+}
+
 /// Every audition is attributable. The disclosure goes to stderr so that it can
 /// never contaminate data being piped somewhere.
 #[test]

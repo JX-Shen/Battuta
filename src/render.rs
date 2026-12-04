@@ -18,6 +18,7 @@ use crate::rig::{check_track_count, fluidsynth_version, take_for_rig, Rig};
 use crate::temporary::{Synthesiser, TemporaryFile, TemporaryTake};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 
 /// One rendering: which Take, how much of it, through which Rig, into which
@@ -72,15 +73,19 @@ pub fn render(
     output: &Path,
     disclose: &mut dyn FnMut(&Rig),
 ) -> Result<Rendering> {
-    render_with_note_overlaps(take, bars, rig, output, disclose, &mut |_| {})
+    render_with_note_overlaps(take, bars, rig, output, None, disclose, &mut |_| {})
 }
 
 /// Render and disclose overlapping events omitted by the passage after rendering starts (#136).
+///
+/// The consumer can supply the synthesiser's stdout destination (#132).
+/// With no destination it inherits the caller's stdout.
 pub fn render_with_note_overlaps(
     take: &Path,
     bars: Option<BarRange>,
     rig: Option<PathBuf>,
     output: &Path,
+    stdout: Option<OwnedFd>,
     disclose: &mut dyn FnMut(&Rig),
     disclose_overlaps: &mut dyn FnMut(&[PassageNoteOverlap]),
 ) -> Result<Rendering> {
@@ -131,8 +136,10 @@ pub fn render_with_note_overlaps(
     };
     let wav = TemporaryFile::beside(output, ".wav").map_err(written)?;
 
-    let mut child =
-        Synthesiser::start(snapshot_rig.fluidsynth_render_args(input.path(), wav.path()))?;
+    let mut child = Synthesiser::start(
+        snapshot_rig.fluidsynth_render_args(input.path(), wav.path()),
+        stdout,
+    )?;
     disclose(&rig);
     if let Some((_, overlaps)) = passage {
         disclose_overlaps(&overlaps);
