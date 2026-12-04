@@ -9,7 +9,7 @@ use crate::controller::{FIRST_CHANNEL_MODE, RESET_ALL_CONTROLLERS};
 use crate::edit::{apply_checked, same_file, Edit, EditSet, Origins};
 use crate::error::{Error, Result};
 use crate::note::{match_notes, strike_address, Note, StackedNoteMatch};
-use crate::rank::{departures, Departure, KeyHistory, RankedEvent, RankedPairKind};
+use crate::rank::{departures, Departure, RankedPairKind};
 use crate::take::{write_atomically, Take};
 use crate::track::{invalid_track_ends, stated_by, valued, ChannelState, Statement};
 use crate::uncompared::{sysex_order_changed_at_tick, uncompared, Uncompared};
@@ -177,7 +177,7 @@ fn derive_at_same_coordinates(
         &mut edits,
     );
     let (corrections, new_orders) = rank_changes(input, target);
-    derive_channel_state(input, target, &corrections, &mut edits);
+    let replaceable_controllers = derive_channel_state(input, target, &corrections, &mut edits);
     derive_tempos(input, target, &mut edits);
 
     let verification = Verification {
@@ -188,7 +188,13 @@ fn derive_at_same_coordinates(
         after_notes: &after_notes,
         new_orders: &new_orders,
     };
-    let (edit_set, replay) = verification.replay(EditSet { edits }, differences, blocked, true)?;
+    let (edit_set, replay) = verification.replay(
+        EditSet { edits },
+        differences,
+        blocked,
+        &replaceable_controllers,
+        true,
+    )?;
     Ok((
         edit_set,
         DerivationReceipt {
@@ -213,6 +219,7 @@ impl Verification<'_, '_> {
         mut edit_set: EditSet,
         mut differences: Vec<UnreachableDifference>,
         mut blocked: BlockedNotes,
+        replaceable_controllers: &BTreeSet<ChannelAddress>,
         try_resizes: bool,
     ) -> Result<(EditSet, ReplayPrecision)> {
         let Self {
@@ -247,6 +254,7 @@ impl Verification<'_, '_> {
                                 | UnreachableKind::Uncompared(Uncompared::ReleaseVelocity)
                         ) && !planned.contains(&(track, tick, address))
                     },
+                    |_, _, _| {},
                 ));
                 differences.extend(blocked.differences);
                 return Err(replay_refusal(
@@ -290,15 +298,25 @@ impl Verification<'_, '_> {
                 .filter(|order| !order.carried(input, &re_read, &origins))
                 .map(|order| order.location()),
         );
-        let mut replay_differences =
-            event_differences(&re_read, target, |source, track, index, _, _| {
+        let mut misplaced_controllers = BTreeSet::new();
+        let mut replay_differences = event_differences(
+            &re_read,
+            target,
+            |source, track, index, _, _| {
                 if source {
                     origins[track][index]
                         .is_none_or(|original| !blocked.source.contains(&(track, original)))
                 } else {
                     !blocked.target.contains(&(track, index))
                 }
-            });
+            },
+            |track, tick, statement| {
+                let address = (track, tick, statement);
+                if replaceable_controllers.contains(&address) {
+                    misplaced_controllers.insert(address);
+                }
+            },
+        );
         replay_differences.retain(|difference| {
             difference.kind != UnreachableKind::EventOrder || !differences.contains(difference)
         });
@@ -317,6 +335,18 @@ impl Verification<'_, '_> {
         }
         if differences.is_empty() && blocked.differences.is_empty() {
             return Ok((edit_set, replay_precision(&re_read, target)));
+        }
+        if blocked.differences.is_empty() && !misplaced_controllers.is_empty() {
+            let candidate = replace_controllers(&edit_set, &misplaced_controllers);
+            if let Ok(verified) = self.replay(
+                candidate,
+                structural.clone(),
+                blocked.clone(),
+                &BTreeSet::new(),
+                try_resizes,
+            ) {
+                return Ok(verified);
+            }
         }
         let matching_locks_strikes = edit_set
             .edits
@@ -347,7 +377,13 @@ impl Verification<'_, '_> {
             }
             if !repairs.is_empty() {
                 edit_set.edits.extend(repairs);
-                match self.replay(edit_set, structural, blocked.clone(), false) {
+                match self.replay(
+                    edit_set,
+                    structural,
+                    blocked.clone(),
+                    &BTreeSet::new(),
+                    false,
+                ) {
                     Ok(verified) => return Ok(verified),
                     Err(error) => {
                         if let Error::DeriveUnreachable {
@@ -945,7 +981,8 @@ fn derive_channel_state(
     after: &Smf<'_>,
     corrections: &BTreeMap<ChannelAddress, ChannelCorrection>,
     edits: &mut Vec<Edit>,
-) {
+) -> BTreeSet<ChannelAddress> {
+    let mut replaceable = BTreeSet::new();
     for (track, (before, after)) in before.tracks.iter().zip(&after.tracks).enumerate() {
         let mut addresses = BTreeMap::<_, ChannelValues>::new();
         for (tick, event) in events_at_ticks(before) {
@@ -1075,6 +1112,10 @@ fn derive_channel_state(
             // Setting an occupied Controller keeps its Rank. Moving the
             // removed statement places it before its reader (#120).
             let correction = corrections.get(&(track, tick, statement));
+            // The matching shadowed prefixes give a sole statement in both Takes.
+            let mut changes_sole_controller = held == 1
+                && previous != Some(value)
+                && matches!(statement.state, ChannelState::Controller(_));
             if held > 0 && correction.is_some() {
                 if let ChannelState::Controller(controller) = statement.state {
                     let vacant = vacant_damper_ticks[usize::from(statement.channel)];
@@ -1116,19 +1157,19 @@ fn derive_channel_state(
                         });
                         continue;
                     }
-                    if held == 1
-                        && (rpn_selector
-                            || controller == crate::rank::PORTAMENTO
-                            || correction == Some(&ChannelCorrection::ReplaceSwitch))
-                    {
+                    if held == 1 && (rpn_selector || controller == crate::rank::PORTAMENTO) {
                         edits.push(Edit::DeleteController {
                             track: track as i64,
                             tick: i64::from(tick),
                             channel: i64::from(statement.channel),
                             controller: i64::from(controller),
                         });
+                        changes_sole_controller = false;
                     }
                 }
+            }
+            if changes_sole_controller {
+                replaceable.insert((track, tick, statement));
             }
             edits.push(set_channel_state(track, tick, statement, value));
         }
@@ -1136,6 +1177,7 @@ fn derive_channel_state(
             edits.remove(index);
         }
     }
+    replaceable
 }
 
 fn channel_statement(event: &TrackEventKind<'_>) -> Option<(Statement, u8)> {
@@ -1175,7 +1217,33 @@ type EventAddress = (UnreachableKind, u8, u8);
 enum ChannelCorrection {
     Restate,
     MoveDamper,
-    ReplaceSwitch,
+}
+
+/// Replace the sole changed statement where replay kept the wrong Rank (#143).
+fn replace_controllers(edit_set: &EditSet, addresses: &BTreeSet<ChannelAddress>) -> EditSet {
+    let mut edits = Vec::with_capacity(edit_set.edits.len() + addresses.len());
+    for edit in &edit_set.edits {
+        if let Edit::SetController {
+            track,
+            channel,
+            controller,
+            tick,
+            ..
+        } = *edit
+        {
+            let statement = Statement::controller(channel as u8, controller as u8);
+            if addresses.contains(&(track as usize, tick as u32, statement)) {
+                edits.push(Edit::DeleteController {
+                    track,
+                    channel,
+                    controller,
+                    tick,
+                });
+            }
+        }
+        edits.push(edit.clone());
+    }
+    EditSet { edits }
 }
 
 fn planned_state_addresses(edits: &[Edit]) -> BTreeSet<(usize, u32, EventAddress)> {
@@ -1246,13 +1314,8 @@ fn rank_changes(
 ) -> (BTreeMap<ChannelAddress, ChannelCorrection>, Vec<NewOrder>) {
     let mut corrections = BTreeMap::new();
     let mut refusals = Vec::new();
-    let histories = std::cell::OnceCell::new();
     for (track, (source, target)) in before.tracks.iter().zip(&after.tracks).enumerate() {
-        let mut next = [0, 0];
         for (tick, (old_events, new_events)) in event_sites(source, target, |_, _, _, _| true) {
-            let first = next;
-            next[0] += old_events.len();
-            next[1] += new_events.len();
             let (old_events, new_events) = (old_events.as_slice(), new_events.as_slice());
             if old_events == new_events {
                 continue;
@@ -1271,38 +1334,8 @@ fn rank_changes(
                     .difference(&reset_after)
                     .map(|&statement| ((track, tick, statement), ChannelCorrection::Restate)),
             );
-            let (source_positions, old) = departures(old_events);
+            let (_, old) = departures(old_events);
             let (target_positions, new) = departures(new_events);
-            for statement in changed_switches_to_place(
-                old_events,
-                new_events,
-                &source_positions,
-                &target_positions,
-                |old_pair, new_pair| {
-                    let histories = histories
-                        .get_or_init(|| [KeyHistory::read(before), KeyHistory::read(after)]);
-                    let is_ranked = |history: &KeyHistory,
-                                     events: &[TrackEventKind<'_>],
-                                     first,
-                                     pair: [usize; 2]| {
-                        let [switch, strike] =
-                            pair.map(|index| (track, first + index, events[index]));
-                        matches!(
-                            history.rank_pair_at(tick, switch, strike),
-                            Some(
-                                RankedPairKind::PortamentoAndStrike
-                                    | RankedPairKind::SostenutoAndStrike
-                            )
-                        )
-                    };
-                    is_ranked(&histories[0], old_events, first[0], old_pair)
-                        || is_ranked(&histories[1], new_events, first[1], new_pair)
-                },
-            ) {
-                corrections
-                    .entry((track, tick, statement))
-                    .or_insert(ChannelCorrection::ReplaceSwitch);
-            }
             let pairs: Vec<_> = new
                 .difference(&old)
                 .filter(|(pair, _, _)| pair.has_placement_convention())
@@ -1363,50 +1396,6 @@ fn rank_changes(
             }),
     );
     (corrections, refusals)
-}
-
-/// Find a changed sole switch whose target Rank crosses a strike (#134, #143).
-fn changed_switches_to_place(
-    before: &[TrackEventKind<'_>],
-    after: &[TrackEventKind<'_>],
-    before_positions: &HashMap<RankedEvent, usize>,
-    after_positions: &HashMap<RankedEvent, usize>,
-    mut is_ranked: impl FnMut([usize; 2], [usize; 2]) -> bool,
-) -> Vec<Statement> {
-    after_positions
-        .iter()
-        .filter_map(|(switch, &target)| {
-            let MidiMessage::Controller { controller, .. } = switch.message else {
-                return None;
-            };
-            let number = controller.as_int();
-            if !matches!(number, crate::rank::PORTAMENTO | crate::rank::SOSTENUTO) {
-                return None;
-            }
-            let origin = *before_positions.get(switch)?;
-            let statement = Statement::controller(switch.channel, number);
-            let sole = |events: &[TrackEventKind<'_>], at| {
-                events
-                    .iter()
-                    .enumerate()
-                    .all(|(index, event)| index == at || stated_by(event) != Some(statement))
-            };
-            if before[origin] == after[target] || !sole(before, origin) || !sole(after, target) {
-                return None;
-            }
-            after_positions
-                .iter()
-                .any(|(strike, &position)| {
-                    strike.channel == switch.channel
-                        && crate::rank::is_strike(&strike.message)
-                        && target < position
-                        && before_positions.get(strike).is_some_and(|&earlier| {
-                            earlier < origin && is_ranked([origin, earlier], [target, position])
-                        })
-                })
-                .then_some(statement)
-        })
-        .collect()
 }
 
 fn programs_before_gm_reset(events: &[TrackEventKind<'_>]) -> BTreeSet<Statement> {
@@ -1608,7 +1597,7 @@ fn releases_to_front<'a>(
             .collect();
         if candidate == wanted
             || (note_messages_at(&candidate) == wanted_notes
-                && differences_at(&candidate, wanted).is_empty()
+                && differences_at(&candidate, wanted, |_| {}).is_empty()
                 && has_same_rank(&candidate))
         {
             return Some(placed);
@@ -1755,6 +1744,7 @@ fn event_differences(
     before: &Smf<'_>,
     after: &Smf<'_>,
     include: impl Fn(bool, usize, usize, u32, TrackEventKind<'_>) -> bool,
+    mut controller_out_of_order: impl FnMut(usize, u32, Statement),
 ) -> Vec<UnreachableDifference> {
     let mut differences = Vec::new();
     for (track, (before, after)) in before.tracks.iter().zip(&after.tracks).enumerate() {
@@ -1764,7 +1754,9 @@ fn event_differences(
             if before == after {
                 continue;
             }
-            for kind in differences_at(&before, &after) {
+            for kind in differences_at(&before, &after, |statement| {
+                controller_out_of_order(track, tick, statement);
+            }) {
                 differences.push(UnreachableDifference::at(kind, track, tick));
             }
         }
@@ -1795,6 +1787,13 @@ fn event_differences(
             }),
     );
     for order in crate::rank::history_order_changes(before, after) {
+        if order.pair == RankedPairKind::PortamentoAndStrike {
+            controller_out_of_order(
+                order.track,
+                order.tick,
+                Statement::controller(order.channel, crate::rank::PORTAMENTO),
+            );
+        }
         let difference =
             UnreachableDifference::at(UnreachableKind::EventOrder, order.track, order.tick);
         if !differences.contains(&difference) {
@@ -1819,6 +1818,7 @@ where
 fn differences_at<'a>(
     before: &[TrackEventKind<'a>],
     after: &[TrackEventKind<'a>],
+    mut controller_out_of_order: impl FnMut(Statement),
 ) -> Vec<UnreachableKind> {
     // Cancel equal events first, including duplicate statements at a site.
     let mut counts = HashMap::<_, (usize, usize)>::new();
@@ -1860,14 +1860,25 @@ fn differences_at<'a>(
         differences.extend(channel_differences);
         let (_, before_orders) = departures(&before);
         let (_, after_orders) = departures(&after);
-        if before_orders
+        let mut changed = before_orders
             .symmetric_difference(&after_orders)
-            .any(|(pair, _, _)| {
+            .filter(|(pair, ..)| {
                 // The Controller refusal already reports this value difference.
                 *pair != RankedPairKind::ControllerResetOrder || !controller_order_reported
             })
-        {
+            .peekable();
+        if changed.peek().is_some() {
             differences.push(UnreachableKind::EventOrder);
+        }
+        for &(_, first, second) in changed {
+            for event in [first, second] {
+                if let MidiMessage::Controller { controller, .. } = event.message {
+                    controller_out_of_order(Statement::controller(
+                        event.channel,
+                        controller.as_int(),
+                    ));
+                }
+            }
         }
     }
     differences

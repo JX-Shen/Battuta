@@ -23,7 +23,7 @@ use std::sync::Arc;
 
 const DAMPER: u8 = 64;
 pub(crate) const PORTAMENTO: u8 = 65;
-pub(crate) const SOSTENUTO: u8 = 66;
+const SOSTENUTO: u8 = 66;
 const ALL_SOUND_OFF: u8 = 120;
 const ALL_NOTES_OFF: u8 = 123;
 

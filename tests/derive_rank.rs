@@ -275,6 +275,110 @@ fn a_changed_portamento_or_sostenuto_can_move_ahead_of_a_strike() {
 }
 
 #[test]
+fn a_changed_controller_can_follow_a_release_cut_or_increment() {
+    use common::{build_state_tracks, control_change, event_stream, strike};
+    use midly::{MidiMessage, TrackEventKind};
+
+    let dir = tempfile::tempdir().unwrap();
+    let struck = strike(0, 60);
+    let release = |tick| {
+        (
+            tick,
+            TrackEventKind::Midi {
+                channel: 0.into(),
+                message: MidiMessage::NoteOff {
+                    key: 60.into(),
+                    vel: 17.into(),
+                },
+            },
+        )
+    };
+    let cut = control_change(480, 123, 0);
+    let selected = vec![control_change(0, 101, 0), control_change(0, 100, 0)];
+    let edits = dir.path().join("edits.json");
+    let replay = dir.path().join("replay.mid");
+    for (controller, original, wanted, head, crossed, tail) in [
+        (66, 127, 126, vec![struck], release(480), vec![]),
+        (64, 127, 126, vec![struck], cut, vec![release(960)]),
+        (66, 127, 126, vec![struck], cut, vec![release(960)]),
+        (6, 4, 5, selected, control_change(480, 96, 0), vec![]),
+    ] {
+        let before = build_state_tracks(
+            &dir.path().join("before.mid"),
+            &[[
+                &head[..],
+                &[control_change(480, controller, original), crossed],
+                &tail,
+            ]
+            .concat()],
+        );
+        let target = build_state_tracks(
+            &dir.path().join("target.mid"),
+            &[[
+                &head[..],
+                &[crossed, control_change(480, controller, wanted)],
+                &tail,
+            ]
+            .concat()],
+        );
+        derive(&before, &target, &edits)
+            .success()
+            .stdout(predicates::str::contains("event_for_event"));
+        assert_eq!(
+            read_edits(&edits),
+            json!({"edits": [
+                {"kind":"delete_controller", "track":0, "channel":0, "controller":controller, "tick":480},
+                {"kind":"set_controller", "track":0, "channel":0, "controller":controller, "tick":480, "value":wanted}
+            ]}),
+        );
+        mid()
+            .arg("apply")
+            .args([&before, &edits])
+            .arg("-o")
+            .arg(&replay)
+            .assert()
+            .success();
+        assert_eq!(event_stream(&replay), event_stream(&target));
+    }
+}
+
+#[test]
+fn derive_refuses_to_replace_a_damper_to_create_a_new_counter_rule_order() {
+    use common::{build_state_tracks, control_change, release, strike};
+
+    let dir = tempfile::tempdir().unwrap();
+    let edits = dir.path().join("edits.json");
+    let previous = b"previous output";
+    std::fs::write(&edits, previous).unwrap();
+    let struck = strike(0, 60);
+    let later_strike = strike(480, 64);
+    let later_release = release(960, 64);
+    let release = release(480, 60);
+    let damper = control_change(480, 64, 127);
+    let before = build_state_tracks(
+        &dir.path().join("before.mid"),
+        &[vec![struck, later_strike, release, damper, later_release]],
+    );
+    let target = build_state_tracks(
+        &dir.path().join("target.mid"),
+        &[vec![
+            struck,
+            control_change(480, 64, 126),
+            later_strike,
+            release,
+            later_release,
+        ]],
+    );
+    let refusal = derive(&before, &target, &edits).failure();
+    let report: Value = serde_json::from_slice(&refusal.get_output().stdout).unwrap();
+    assert_eq!(
+        report["refusal"],
+        json!([{"kind": "event_order", "track": 0, "tick": 480}])
+    );
+    assert_eq!(std::fs::read(&edits).unwrap(), previous);
+}
+
+#[test]
 fn stacked_strikes_keep_their_note_identities() {
     let dir = tempfile::tempdir().unwrap();
     let a = dir.path().join("a.mid");
