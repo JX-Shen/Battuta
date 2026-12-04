@@ -163,7 +163,10 @@ fn assert_replays(before: &Path, after: &Path, edits: &Path, scratch: &Path) {
     let output = apply_edit(before, edits, &applied);
     assert!(output.status.success(), "{output:?}");
     assert_eq!(event_stream(&applied), event_stream(after));
+    assert_derived_replays(before, after, scratch);
+}
 
+fn assert_derived_replays(before: &Path, after: &Path, scratch: &Path) {
     let derived = scratch.join("derived.json");
     let result = derive_edit(before, after, &derived);
     assert!(result.status.success(), "{result:?}");
@@ -279,6 +282,59 @@ fn a_program_in_another_sequence_cannot_block_an_edit_to_a_strike() {
                 &tracks(&original),
             );
             assert_eq!(event_stream(&out), event_stream(&expected));
+        }
+    }
+}
+
+#[test]
+fn derive_refuses_to_exchange_independent_sequences_that_differ_only_in_tempo() {
+    let dir = tempfile::tempdir().unwrap();
+    let sequence = |tick| {
+        [
+            tempo(0, 500_000),
+            tempo(tick, 400_000),
+            strike(50, 60, 90),
+            release(70, 60),
+            meta(120, MetaMessage::EndOfTrack),
+        ]
+    };
+    let first = sequence(10);
+    let second = sequence(20);
+    for format in [Format::Sequential, Format::Parallel, Format::SingleTrack] {
+        let folder = dir.path().join(format!("{format:?}"));
+        std::fs::create_dir(&folder).unwrap();
+        let tracks = |first, second| {
+            if format == Format::SingleTrack {
+                vec![first]
+            } else {
+                vec![first, second]
+            }
+        };
+        let before = write_take(
+            folder.join("before.mid"),
+            format,
+            &tracks(first.as_slice(), second.as_slice()),
+        );
+        let after = write_take(
+            folder.join("after.mid"),
+            format,
+            &tracks(second.as_slice(), first.as_slice()),
+        );
+        if format == Format::Sequential {
+            let edits = folder.join("refused.json");
+            let result = derive_edit(&before, &after, &edits);
+            assert_eq!(result.status.code(), Some(1), "{result:?}");
+            let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+            assert_eq!(
+                report["refusal"],
+                json!([
+                    {"kind":"track_structure", "track":0, "tick":null},
+                    {"kind":"track_structure", "track":1, "tick":null},
+                ])
+            );
+            assert!(!edits.exists());
+        } else {
+            assert_derived_replays(&before, &after, &folder);
         }
     }
 }

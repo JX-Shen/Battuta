@@ -157,7 +157,7 @@ fn derive_at_same_coordinates(
     tolerance_ticks: u32,
 ) -> Result<(EditSet, DerivationReceipt)> {
     let mut differences = structural_differences(input, target);
-    let reordered = reordered_tracks(&input.tracks, &target.tracks);
+    let reordered = reordered_tracks(input, target);
     if !reordered.is_empty() {
         differences.extend(reordered);
         return Err(unreachable(differences));
@@ -411,10 +411,12 @@ fn structural_differences(before: &Smf<'_>, after: &Smf<'_>) -> Vec<UnreachableD
 
 /// A whole-track permutation changes coordinates, even if erasing and
 /// rebuilding the note contents at those track numbers would replay it (#83).
-fn reordered_tracks<'a>(
-    before: &[Vec<TrackEvent<'a>>],
-    after: &[Vec<TrackEvent<'a>>],
-) -> Vec<UnreachableDifference> {
+fn reordered_tracks(before: &Smf<'_>, after: &Smf<'_>) -> Vec<UnreachableDifference> {
+    // The Tempo relocation exception belongs only to a shared timeline (#90, #138).
+    let shared_timeline = [before, after]
+        .iter()
+        .all(|smf| smf.header.format != midly::Format::Sequential);
+    let (before, after) = (&before.tracks, &after.tracks);
     if before.len() != after.len() || before == after {
         return Vec::new();
     }
@@ -429,15 +431,16 @@ fn reordered_tracks<'a>(
     let without_tempo = |(_, kind): &(u32, TrackEventKind<'_>)| {
         !matches!(kind, TrackEventKind::Meta(MetaMessage::Tempo(_)))
     };
-    let tempo_only = |track: usize| {
-        events_at_ticks(&before[track])
-            .filter(without_tempo)
-            .eq(events_at_ticks(&after[track]).filter(without_tempo))
+    let allows_tempo_relocation = |track: usize| {
+        shared_timeline
+            && events_at_ticks(&before[track])
+                .filter(without_tempo)
+                .eq(events_at_ticks(&after[track]).filter(without_tempo))
     };
 
     let mut reordered = Vec::new();
     if whole_permutation {
-        if (0..before.len()).all(tempo_only) {
+        if (0..before.len()).all(allows_tempo_relocation) {
             // A Tempo may move between otherwise identical tracks (#90).
             return Vec::new();
         }
@@ -473,7 +476,7 @@ fn reordered_tracks<'a>(
             }
             // Exact, unique matches are injective: a path reaching a cycle
             // has to start within it. Edits on other tracks cannot hide it.
-            if here == Some(start) && !path.iter().copied().all(tempo_only) {
+            if here == Some(start) && !path.iter().copied().all(allows_tempo_relocation) {
                 reordered.extend(path);
             }
         }
