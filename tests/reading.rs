@@ -563,3 +563,36 @@ fn inspect_lists_each_written_tempo_address_inside_the_passage() {
         5
     );
 }
+
+#[test]
+fn inspect_warns_about_final_tempo_disagreements_at_a_tick() {
+    let dir = tempfile::tempdir().unwrap();
+    for (right, conflict) in [(500_000, false), (750_000, true)] {
+        let path = take(
+            dir.path(),
+            "opening-tempo.mid",
+            "tempo",
+            &[(0, 500_000), (960, 600_000), (960, 500_000)],
+            &[(960, right)],
+        );
+        let path = path.to_str().unwrap();
+        let args = ["inspect", path, "--bars", "2:2"];
+        let listing = output(&[&args[..], &["--json"]].concat());
+        let sites = listing["unranked"].as_array().unwrap();
+        assert_eq!(sites.len(), if conflict { 2 } else { 0 }, "{sites:?}");
+        let intervals = listing["unranked_tempos"].as_array().unwrap();
+        assert_eq!(intervals.len(), usize::from(conflict));
+        if conflict {
+            assert_eq!(sites[0]["tick"], 960);
+            assert_eq!(sites[0]["track"], 1);
+            assert_eq!(sites[0]["against_track"], 2);
+            assert_eq!(sites[0]["state"], "tempo");
+        }
+        let human = common::human_output(&args);
+        assert_eq!(
+            human.contains("has no order the file states"),
+            conflict,
+            "{human}"
+        );
+    }
+}

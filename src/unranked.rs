@@ -131,6 +131,7 @@ impl Take {
         let span = bars.map(|bars| self.tick_span(bars)).transpose()?;
         let smf = self.smf()?;
         let mut stated: Vec<Stated> = Vec::new();
+        let mut tempos = Vec::new();
         let mut struck: Vec<Struck> = Vec::new();
 
         for (track, events) in smf.tracks.iter().enumerate() {
@@ -141,7 +142,7 @@ impl Take {
                 // that is not a channel event at all: it rides on a meta event
                 // and governs the whole Take.
                 if let TrackEventKind::Meta(MetaMessage::Tempo(micros)) = event.kind {
-                    stated.push(Stated {
+                    tempos.push(Stated {
                         track,
                         tick,
                         state: State::Tempo,
@@ -189,6 +190,16 @@ impl Take {
                 }
             }
         }
+
+        stated.extend(
+            crate::reading::last_statements(
+                tempos
+                    .into_iter()
+                    .map(|tempo| (tempo.tick, tempo.track, tempo)),
+            )
+            .into_values()
+            .flat_map(|tracks| tracks.into_values()),
+        );
 
         let names: Vec<Arc<[String]>> = smf
             .tracks

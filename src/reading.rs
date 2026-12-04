@@ -157,16 +157,28 @@ pub(crate) struct Timeline<T> {
     pub(crate) moments: Vec<(u32, Reading<T>)>,
 }
 
+/// The last written statement at each address on each track (#137).
+pub(crate) fn last_statements<K: Ord, V>(
+    statements: impl IntoIterator<Item = (K, usize, V)>,
+) -> BTreeMap<K, BTreeMap<usize, V>> {
+    let mut by_address = BTreeMap::<_, BTreeMap<_, _>>::new();
+    for (address, track, statement) in statements {
+        by_address
+            .entry(address)
+            .or_default()
+            .insert(track, statement);
+    }
+    by_address
+}
+
 impl<T: Copy + Eq> Timeline<T> {
     /// Input retains written order within each track and Tick.
     pub(crate) fn read(statements: impl IntoIterator<Item = Candidate<T>>) -> Self {
-        let mut by_tick: BTreeMap<u32, BTreeMap<usize, Candidate<T>>> = BTreeMap::new();
-        for statement in statements {
-            by_tick
-                .entry(statement.tick)
-                .or_default()
-                .insert(statement.track, statement);
-        }
+        let by_tick = last_statements(
+            statements
+                .into_iter()
+                .map(|statement| (statement.tick, statement.track, statement)),
+        );
         let moments = by_tick
             .into_iter()
             .map(|(tick, tracks)| {
