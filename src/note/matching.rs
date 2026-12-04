@@ -229,6 +229,9 @@ fn pair_window(
     bound: u32,
     pair: &mut impl FnMut(usize, usize),
 ) {
+    if before.len() != after.len() && pair_exact_subset(before, after, pair) {
+        return;
+    }
     let start = |&(_, note): &IndexedNote<'_>| note.start;
     // When every note can match at zero Tick distance, no optimal pair
     // crosses Ticks. A dense unchanged passage need never build a graph.
@@ -260,6 +263,47 @@ fn pair_window(
     } else {
         assign(before, after, bound, pair);
     }
+}
+
+/// With unique addresses and a full subset, the least Tick and pitch
+/// distances are both zero and only one matching achieves them (#135).
+fn pair_exact_subset(
+    before: &[IndexedNote<'_>],
+    after: &[IndexedNote<'_>],
+    pair: &mut impl FnMut(usize, usize),
+) -> bool {
+    let address = |note: &Note| (note.start, note.pitch);
+    let unique = |notes: &[IndexedNote<'_>]| {
+        notes
+            .windows(2)
+            .all(|window| address(window[0].1) != address(window[1].1))
+    };
+    if !unique(before) || !unique(after) {
+        return false;
+    }
+
+    let swapped = before.len() > after.len();
+    let (smaller, larger) = if swapped {
+        (after, before)
+    } else {
+        (before, after)
+    };
+    let mut available = larger.iter().copied();
+    let mut pairs = Vec::with_capacity(smaller.len());
+    for &(from, note) in smaller {
+        let wanted = address(note);
+        let Some((to, found)) = available.find(|&(_, next)| address(next) >= wanted) else {
+            return false;
+        };
+        if address(found) != wanted {
+            return false;
+        }
+        pairs.push(if swapped { (to, from) } else { (from, to) });
+    }
+    for (from, to) in pairs {
+        pair(from, to);
+    }
+    true
 }
 
 fn assign(
