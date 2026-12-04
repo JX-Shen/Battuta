@@ -2366,3 +2366,40 @@ fn a_strike_returning_to_its_tick_keeps_a_carried_bend_relation() {
     std::fs::remove_file(output).unwrap();
     common::apply_state_case(&source(479), &moved(479, 1), &[], false);
 }
+
+#[test]
+fn a_new_strike_cannot_land_across_tracks_from_a_gm_reset() {
+    use common::{build_state_tracks, release, strike};
+    use midly::TrackEventKind;
+
+    let dir = tempfile::tempdir().unwrap();
+    for payload in [
+        &[0x7e, 0x7f, 0x09, 0x01, 0xf7][..],
+        &[0x7e, 0x7f, 0x09, 0x03, 0xf7][..],
+    ] {
+        for (same_track, reset_tick, succeeds) in
+            [(false, 960, false), (false, 959, true), (true, 960, true)]
+        {
+            let track = usize::from(!same_track);
+            let example = |start, end| {
+                let mut tracks = vec![vec![(reset_tick, TrackEventKind::SysEx(payload))]];
+                if track == 1 {
+                    tracks.push(Vec::new());
+                }
+                tracks[track].extend([strike(start, 60), release(end, 60)]);
+                tracks
+            };
+            let source = build_state_tracks(&dir.path().join("gm.mid"), &example(1080, 1560));
+            let request = format!(
+                r#"{{"kind":"move_note","id":"t{track}:c0:p60:s1080:n0","delta_ticks":-120}}"#
+            );
+            let result = common::apply_state_case(&source, &request, &[], succeeds);
+            if succeeds {
+                let expected =
+                    build_state_tracks(&dir.path().join("expected.mid"), &example(960, 1440));
+                assert_eq!(event_stream(&result), event_stream(&expected));
+                std::fs::remove_file(result).unwrap();
+            }
+        }
+    }
+}

@@ -718,6 +718,11 @@ fn commute(first: MidiMessage, second: MidiMessage) -> bool {
     })
 }
 
+/// General MIDI System On (Level 1 or Level 2) in a complete SysEx message.
+pub(crate) fn gm_system_on(payload: &[u8]) -> bool {
+    matches!(payload, [0x7e, device, 0x09, 0x01 | 0x03, 0xf7] if *device <= 0x7f)
+}
+
 /// Real-time Scale/Octave Tuning messages that disagree on a shared target
 /// do not commute. Uses CA-021/RP-020 and complete SMF SysEx payloads,
 /// including EOX (#113).

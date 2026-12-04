@@ -867,6 +867,22 @@ fn stay_rankable(
         }
     }
 
+    let gm_reset_ticks: Vec<BTreeSet<_>> = source
+        .tracks
+        .iter()
+        .map(|events| {
+            let mut tick = 0;
+            events
+                .iter()
+                .filter_map(|event| {
+                    tick += event.delta.as_int();
+                    matches!(event.kind, TrackEventKind::SysEx(payload)
+                    if crate::rank::gm_system_on(payload))
+                    .then_some(tick)
+                })
+                .collect()
+        })
+        .collect();
     let reports_against_strike = |stating, sounding, tick, statement| {
         causal_strikes
             .get(&(stating, sounding, tick, statement))
@@ -1010,6 +1026,12 @@ fn stay_rankable(
                     && elsewhere.states_bend_at(note.channel, note.tick)
                 {
                     report("bend".to_string())?;
+                }
+                if source.header.format == Format::Parallel
+                    && note.source_tick != Some(note.tick)
+                    && gm_reset_ticks[other].contains(&note.tick)
+                {
+                    report("General MIDI System On".to_string())?;
                 }
             }
         }
