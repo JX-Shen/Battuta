@@ -230,9 +230,6 @@ pub(crate) struct Rewrite<'a> {
     slots: Vec<Slot<'a>>,
     /// How many writes this rewrite has made, which numbers the next one.
     writes: usize,
-    /// How many events the track arrived with. A slot below this is one of
-    /// them, at its own index; a slot at or above it was put there by an Edit.
-    arrived: usize,
 }
 
 impl<'a> Rewrite<'a> {
@@ -254,12 +251,7 @@ impl<'a> Rewrite<'a> {
                 placed: None,
             });
         }
-        let arrived = slots.len();
-        Rewrite {
-            slots,
-            writes: 0,
-            arrived,
-        }
+        Rewrite { slots, writes: 0 }
     }
 
     /// Put a new event into the track. It goes on the end of the list, where it
@@ -1059,14 +1051,10 @@ impl<'a> Rewrite<'a> {
     /// so it is gathered up and re-appended after the last surviving event,
     /// wherever an Edit has left that.
     ///
-    /// Beside the events, the index each one arrived at in the input track —
-    /// `None` for an event an Edit added, and for the end-of-track, which is
-    /// re-appended rather than carried. `apply` drops it; `combine` reads it to
-    /// know which event of the common Take each event of an Alternative is, and
-    /// so the order the Alternative wrote them in. Read off the slots as they
-    /// are sorted, so it is this rewrite's own account and not a second one.
-    pub(crate) fn finish(mut self) -> Result<(Vec<TrackEvent<'a>>, Vec<Option<usize>>)> {
-        let arrived = self.arrived;
+    /// Return the written slot index for each event before End-of-Track.
+    /// Apply reads back release ownership from those slots and derives the
+    /// source trace from them (#133).
+    pub(crate) fn finish(mut self) -> Result<(Vec<TrackEvent<'a>>, Vec<usize>)> {
         let mut end = 0u32;
         let mut slots: Vec<(usize, Slot<'a>)> = std::mem::take(&mut self.slots)
             .into_iter()
@@ -1085,18 +1073,14 @@ impl<'a> Rewrite<'a> {
         slots.sort_by_key(|(_, slot)| (slot.tick, slot.rank));
         let end = end.max(slots.last().map_or(0, |(_, slot)| slot.tick));
 
-        let origins = slots
-            .iter()
-            .map(|&(index, _)| (index < arrived).then_some(index))
-            .chain([None])
-            .collect();
+        let indices = slots.iter().map(|&(index, _)| index).collect();
         let events = with_delta_times(
             slots
                 .into_iter()
                 .map(|(_, slot)| (slot.tick, slot.kind))
                 .chain([(end, TrackEventKind::Meta(MetaMessage::EndOfTrack))]),
         )?;
-        Ok((events, origins))
+        Ok((events, indices))
     }
 }
 

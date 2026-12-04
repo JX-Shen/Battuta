@@ -1,6 +1,6 @@
 use crate::controller::{FIRST_CHANNEL_MODE, RESET_ALL_CONTROLLERS};
 use crate::error::{Error, Result};
-use crate::note::{Note, NoteId};
+use crate::note::{Note, NoteId, NoteRelease};
 use crate::reading::{Candidate, Reading, Timeline};
 use crate::take::Take;
 use crate::track::{invalid_track_ends, ChannelState, Placement, Rewrite, Stated, Statement};
@@ -472,6 +472,8 @@ pub(crate) fn apply_checked(
             track: note.track,
             on: note.on_event,
             off: note.off_event,
+            release: note.release(),
+            source: Some((note.pitch, note.start + note.duration)),
         })
         .collect();
 
@@ -507,12 +509,21 @@ pub(crate) fn apply_checked(
         track.stay_placed(number, conflict)?;
     }
 
-    let mut origins = Vec::with_capacity(tracks.len());
+    let mut origins: Origins = Vec::with_capacity(tracks.len());
+    let mut slots = Vec::with_capacity(tracks.len());
     smf.tracks = tracks
         .into_iter()
-        .map(|track| {
-            let (events, origin) = track.finish()?;
-            origins.push(origin);
+        .zip(&smf.tracks)
+        .map(|(track, source)| {
+            let (events, indices) = track.finish()?;
+            origins.push(
+                indices
+                    .iter()
+                    .map(|&index| (index < source.len()).then_some(index))
+                    .chain([None])
+                    .collect(),
+            );
+            slots.push(indices);
             Ok(events)
         })
         .collect::<Result<_>>()?;
@@ -521,20 +532,36 @@ pub(crate) fn apply_checked(
         tempos_stay_rankable(take, &result, conflict)?;
     }
     let found = result.notes()?;
-    let by_id: BTreeMap<_, _> = found
-        .iter()
-        .map(|note| (&note.id, note.start + note.duration))
-        .collect();
-    // Read every release in the finished Take, including carried releases
-    // that ended no note in the input (#77).
-    for (id, expected) in expected {
-        match by_id.get(&id) {
-            None => conflict(Error::NoteEventsLost(id.to_string()))?,
-            Some(&actual) if actual != expected => conflict(Error::NoteReleaseChanged {
-                id: id.to_string(),
-                expected,
-                actual,
-            })?,
+    let by_id: BTreeMap<_, _> = found.iter().map(|note| (&note.id, note)).collect();
+    let by_release: BTreeMap<_, _> = expected.iter().map(|note| (note.off, note)).collect();
+    for wanted in &expected {
+        match by_id.get(&wanted.id) {
+            None => conflict(Error::NoteEventsLost(wanted.id.to_string()))?,
+            Some(actual) if actual.start + actual.duration != wanted.tick => {
+                conflict(Error::NoteReleaseChanged {
+                    id: wanted.id.to_string(),
+                    expected: wanted.tick,
+                    actual: actual.start + actual.duration,
+                })?;
+            }
+            Some(actual)
+                if wanted
+                    .release
+                    .is_some_and(|release| release != actual.release()) =>
+            {
+                let slot = slots[actual.track][actual.off_event];
+                let other = by_release.get(&(actual.track, slot)).copied();
+                // Preserve the release exchange within a same-Tick strike
+                // stack that #120's Groove replay reads back.
+                if other.is_some_and(|note| note.start == wanted.start) {
+                    continue;
+                }
+                conflict(Error::NoteReleaseMessageChanged {
+                    id: wanted.id.clone(),
+                    other: other.map(|note| note.id.clone()),
+                    tick: wanted.tick,
+                })?;
+            }
             _ => {}
         }
     }
@@ -607,6 +634,9 @@ struct NoteSlots {
     track: usize,
     on: usize,
     off: usize,
+    release: NoteRelease,
+    /// The original pitch and release Tick, when the Take already held the note.
+    source: Option<(u8, u32)>,
 }
 
 /// What a note-off can name, and so the group inside which two notes can be
@@ -621,17 +651,26 @@ struct Addressed {
 /// One note as this check sees it: where its strike lands among the events of
 /// its Tick, and the Tick its release falls on.
 ///
-/// The strike carries its rank because two notes struck together still begin in
-/// an order. The release carries only its Tick, because two released together
-/// hand back the same length whichever of them a reader takes first.
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
+/// The strike carries its rank because two notes struck together still begin
+/// in an order. The release carries its slot and complete message (#133).
 struct Sounding {
     strike: (u32, i64),
     released: u32,
+    off: usize,
+    release: NoteRelease,
+    source: Option<(u8, u32)>,
 }
 
-/// Refuse inverted note endings and return expected identities and release
-/// Ticks for checking the finished Take (#77).
+struct ExpectedNote {
+    id: NoteId,
+    start: u32,
+    tick: u32,
+    off: (usize, usize),
+    release: Option<NoteRelease>,
+}
+
+/// Check note order and collect the expected releases. The reread checks
+/// every release Tick and the messages at newly shared addresses (#77, #133).
 ///
 /// A note-off names a channel and a pitch, never the note-on it ends, so a
 /// reader hands the first release to the earliest note of that channel and pitch
@@ -648,7 +687,7 @@ fn stay_distinct(
     tracks: &[Rewrite],
     sounding: &[NoteSlots],
     conflict: &mut impl FnMut(Error) -> Result<()>,
-) -> Result<Vec<(NoteId, u32)>> {
+) -> Result<Vec<ExpectedNote>> {
     let mut grouped: BTreeMap<Addressed, Vec<Sounding>> = BTreeMap::new();
     for note in sounding {
         let track = &tracks[note.track];
@@ -668,12 +707,34 @@ fn stay_distinct(
             .push(Sounding {
                 strike: track.place(note.on),
                 released: track.tick(note.off),
+                off: note.off,
+                release: note.release,
+                source: note.source,
             });
     }
 
     let mut expected = Vec::new();
     for (addressed, mut notes) in grouped {
-        notes.sort();
+        notes.sort_by_key(|note| note.strike);
+        let carried_ends: BTreeSet<_> = notes
+            .iter()
+            .filter(|note| note.source == Some((addressed.pitch, note.released)))
+            .map(|note| note.released)
+            .collect();
+        // A newly keyed note or a release arriving beside a carried release
+        // can shift the messages read by several of its neighbours (#133).
+        let introduced_ends: BTreeSet<_> = notes
+            .iter()
+            .filter_map(|note| {
+                let check = match note.source {
+                    Some((pitch, tick)) if pitch == addressed.pitch => {
+                        tick != note.released && carried_ends.contains(&note.released)
+                    }
+                    _ => true,
+                };
+                check.then_some(note.released)
+            })
+            .collect();
         // Struck in this order, they have to be released in it too: a reader
         // hands the first release to the earliest note still sounding, so one
         // that began first and ends last would be handed the shorter length.
@@ -708,16 +769,20 @@ fn stay_distinct(
                 occurrence = 0;
                 previous = Some(note.strike.0);
             }
-            expected.push((
-                NoteId::new(
+            expected.push(ExpectedNote {
+                id: NoteId::new(
                     addressed.track,
                     addressed.channel,
                     addressed.pitch,
                     note.strike.0,
                     occurrence,
                 ),
-                releases.next().unwrap_or(note.released),
-            ));
+                start: note.strike.0,
+                tick: releases.next().unwrap_or(note.released),
+                off: (addressed.track, note.off),
+                release: (!inverted && introduced_ends.contains(&note.released))
+                    .then_some(note.release),
+            });
         }
     }
     Ok(expected)
@@ -1239,6 +1304,8 @@ fn add(tracks: &mut [Rewrite], new: NewNote) -> Result<NoteSlots> {
     let track = &mut tracks[index];
     Ok(NoteSlots {
         track: index,
+        release: NoteRelease::NoteOff { velocity: 0 },
+        source: None,
         on: track.push(
             start,
             on_channel(MidiMessage::NoteOn {

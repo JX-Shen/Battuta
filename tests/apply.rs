@@ -1630,10 +1630,7 @@ fn a_resize_does_not_renumber_the_notes_stacked_with_it() {
     );
 }
 
-/// A release re-placed onto a Tick that already holds a release of the same
-/// pitch. Both notes are released there whichever of the two a reader takes
-/// first, so each keeps the length its own strike gives it — which is why
-/// `Sounding` compares releases by Tick alone.
+/// The two notes may end together when their release messages agree.
 #[test]
 fn a_release_shrunk_onto_another_release_keeps_both_lengths() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -2402,4 +2399,139 @@ fn a_new_strike_cannot_land_across_tracks_from_a_gm_reset() {
             }
         }
     }
+}
+
+#[test]
+fn an_added_note_cannot_reassign_an_existing_release_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let add = r#"{"kind":"add_note","track":0,"channel":0,"pitch":60,"start":5,"duration":15,"velocity":90}"#;
+    for (status, velocity, refuses) in [(0x80, 17, true), (0x90, 0, true), (0x80, 0, false)] {
+        let input = common::build_note_event_take(
+            &dir.path().join("source.mid"),
+            &[vec![(0, 0x90, 60, 80), (20, status, 60, velocity)]],
+        );
+        let edits = edit_set(dir.path(), "add", add);
+        let output = dir.path().join("output.mid");
+        let mut command = mid();
+        command
+            .arg("apply")
+            .args([&input, &edits])
+            .arg("-o")
+            .arg(&output);
+        if refuses {
+            std::fs::write(&output, b"previous Take").unwrap();
+            command
+                .assert()
+                .failure()
+                .stderr(predicates::str::contains("t0:c0:p60:s0:n0"))
+                .stderr(predicates::str::contains("t0:c0:p60:s5:n0"))
+                .stderr(predicates::str::contains("tick 20"))
+                .stderr(predicates::str::contains("release message"));
+            assert_eq!(std::fs::read(&output).unwrap(), b"previous Take");
+        } else {
+            command.assert().success();
+            let expected = common::build_note_event_take(
+                &dir.path().join("expected.mid"),
+                &[vec![
+                    (0, 0x90, 60, 80),
+                    (5, 0x90, 60, 90),
+                    (20, 0x80, 60, 0),
+                    (20, 0x80, 60, 0),
+                ]],
+            );
+            assert_eq!(event_stream(&output), event_stream(&expected));
+        }
+    }
+}
+
+#[test]
+fn transposing_onto_a_shared_key_keeps_the_release_message_on_its_note() {
+    use common::{build_state_tracks, control_change, strike};
+    use midly::{
+        num::{u4, u7},
+        MidiMessage, TrackEventKind,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let release = |pitch, velocity| {
+        (
+            480,
+            TrackEventKind::Midi {
+                channel: u4::new(0),
+                message: MidiMessage::NoteOff {
+                    key: u7::new(pitch),
+                    vel: u7::new(velocity),
+                },
+            },
+        )
+    };
+    let events = |pitch| {
+        vec![
+            strike(120, 87),
+            strike(240, pitch),
+            release(87, 17),
+            control_change(480, 64, 127),
+            release(pitch, 99),
+        ]
+    };
+    let input = build_state_tracks(&dir.path().join("source.mid"), &[events(86)]);
+    let expected = build_state_tracks(&dir.path().join("expected.mid"), &[events(87)]);
+    let edits = edit_set(
+        dir.path(),
+        "transpose",
+        r#"{"kind":"transpose_note","id":"t0:c0:p86:s240:n0","semitones":1}"#,
+    );
+    let output = dir.path().join("output.mid");
+    let outcome = mid()
+        .arg("apply")
+        .args([&input, &edits])
+        .arg("-o")
+        .arg(&output)
+        .output()
+        .unwrap();
+    if outcome.status.success() {
+        assert_eq!(event_stream(&output), event_stream(&expected));
+    } else {
+        let error = String::from_utf8(outcome.stderr).unwrap();
+        for fact in [
+            "t0:c0:p87:s120:n0",
+            "t0:c0:p87:s240:n0",
+            "tick 480",
+            "release message",
+        ] {
+            assert!(error.contains(fact), "{error}");
+        }
+        assert!(!output.exists());
+    }
+}
+
+#[test]
+fn resizing_a_release_onto_a_carried_release_cannot_exchange_their_messages() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = common::build_note_event_take(
+        &dir.path().join("source.mid"),
+        &[vec![
+            (0, 0x90, 60, 80),
+            (5, 0x90, 60, 90),
+            (20, 0x80, 60, 17),
+            (30, 0x80, 60, 99),
+        ]],
+    );
+    let edits = edit_set(
+        dir.path(),
+        "resize",
+        r#"{"kind":"resize_note","id":"t0:c0:p60:s5:n0","delta_ticks":-10}"#,
+    );
+    let output = dir.path().join("output.mid");
+    mid()
+        .arg("apply")
+        .args([&input, &edits])
+        .arg("-o")
+        .arg(&output)
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("t0:c0:p60:s0:n0"))
+        .stderr(predicates::str::contains("t0:c0:p60:s5:n0"))
+        .stderr(predicates::str::contains("tick 20"))
+        .stderr(predicates::str::contains("release message"));
+    assert!(!output.exists());
 }

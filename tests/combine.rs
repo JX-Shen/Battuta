@@ -2901,3 +2901,33 @@ fn both_sides_agreeing_on_written_release_messages_preserves_the_order() {
         .collect();
     assert_eq!(releases, [(60, 17), (64, 51), (60, 17)]);
 }
+
+#[test]
+fn final_order_keeps_a_carried_release_when_an_alternative_resizes_onto_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let common = synth(
+        &dir.path().join("common.mid"),
+        &[(0, 20, 60, 80, 17), (5, 30, 60, 90, 99)],
+        &[],
+        1000,
+    );
+    let first = "t0:c0:p60:s0:n0";
+    let second = "t0:c0:p60:s5:n0";
+    let left = side(
+        dir.path(),
+        "left",
+        &common,
+        &[resize(second, -10), resize(first, 1), resize(first, -1)],
+    );
+    let right = side(dir.path(), "right", &common, &[]);
+    let exact = synth(
+        &dir.path().join("expected.mid"),
+        &[(0, 20, 60, 80, 17), (5, 20, 60, 90, 99)],
+        &[],
+        1000,
+    );
+    let output = dir.path().join("output.mid");
+    let outcome = combine(&common, [&left, &right], &output);
+    assert!(outcome.success, "{}", outcome.stderr);
+    assert!(events_equal(&output, &exact));
+}

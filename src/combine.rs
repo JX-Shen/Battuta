@@ -12,7 +12,9 @@
 //! adds an event, so every event of the combined Take is an event of the common
 //! Take, and each is followed by the index it arrived at.
 
-use crate::edit::{apply_traced, same_file, shared_release_conflicts, Edit, EditSet, Origins};
+use crate::edit::{
+    apply_checked, apply_traced, same_file, shared_release_conflicts, Edit, EditSet, Origins,
+};
 use crate::error::{Error, Result};
 use crate::note::{Note, NoteId};
 use crate::rank::{KeyHistory, RankedPairKind};
@@ -289,9 +291,19 @@ fn combine_reporting(
         return Err(Error::Conflicts(conflicts));
     }
 
-    // One coordinated Edit Set, through the path every Take goes through.
-    let (built, origins) =
-        apply_traced(common, &EditSet { edits: coordinated }, &[]).map_err(core_invalid)?;
+    // Replay checked the common Take and both Alternatives above. The
+    // coordinated pass constructs the events before their final order is
+    // known. Read back their release messages after that order is set (#133).
+    let (built, origins) = apply_checked(
+        common,
+        &EditSet { edits: coordinated },
+        &[],
+        &mut |error| match error {
+            Error::NoteReleaseMessageChanged { .. } => Ok(()),
+            error => Err(error),
+        },
+    )
+    .map_err(core_invalid)?;
 
     let release_of: HashMap<usize, At> = notes
         .iter()

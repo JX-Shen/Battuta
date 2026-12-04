@@ -241,6 +241,16 @@ pub enum Error {
         actual: u32,
     },
 
+    #[error(
+        "at tick {tick}, note {id} would read back with a different release message{description}. Nothing has been written.",
+        description = .other.as_ref().map(|note| format!(", taking the release for {note}")).unwrap_or_default()
+    )]
+    NoteReleaseMessageChanged {
+        id: crate::NoteId,
+        other: Option<crate::NoteId>,
+        tick: u32,
+    },
+
     #[error("track {track} is not in the Take; it has {tracks} tracks, numbered from 0")]
     NoSuchTrack { track: i64, tracks: usize },
 
