@@ -31,6 +31,7 @@ impl Take {
     /// including notes held by the damper or sostenuto (#100, #124). If the
     /// range ends at the Take's final Tick, those closing events travel too (#113).
     pub fn passage(&self, bars: BarRange) -> Result<Take> {
+        self.require_complete()?;
         let (span, take_end) = self.tick_span_and_length(bars)?;
         let mut smf = self.smf()?;
 

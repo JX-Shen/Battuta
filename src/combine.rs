@@ -157,6 +157,7 @@ fn combine_reporting(
     if sides.len() != 2 {
         return Err(Error::CombineNeedsTwoSides(sides.len()));
     }
+    common.require_complete()?;
     let notes = common.notes()?;
     let common_smf = common.smf()?;
 
@@ -164,6 +165,7 @@ fn combine_reporting(
     let mut traces = Vec::with_capacity(sides.len());
     for (side, (take, edit_set)) in sides.iter().enumerate() {
         let verification = (|| {
+            take.require_complete()?;
             let (replayed, origins) = apply_traced(common, edit_set, &[]).map_err(|source| {
                 Error::SourceReplayFailed {
                     side,

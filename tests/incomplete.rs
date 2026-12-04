@@ -236,6 +236,50 @@ fn derive_refuses_truncation_in_either_input_before_writing() {
 }
 
 #[test]
+fn combine_refuses_an_incomplete_alternative_even_when_the_readable_events_match() {
+    let dir = tempfile::tempdir().unwrap();
+    let cases = cases(dir.path());
+    let common = battuta::Take::read(&cases[0].path).unwrap();
+    let incomplete = &cases[2].path;
+    let edits = battuta::EditSet::read(&common::empty_edit_set(dir.path())).unwrap();
+    let clean = (common.clone(), edits.clone());
+    let broken = (battuta::Take::read(incomplete).unwrap(), edits);
+    let control = battuta::combine(&common, &[clean.clone(), clean.clone()]).unwrap();
+    assert!(control.unchanged);
+
+    for sides in [[broken.clone(), clean.clone()], [clean, broken]] {
+        match battuta::combine(&common, &sides).unwrap_err() {
+            battuta::Error::TruncatedTake { path, truncated } => {
+                assert_eq!(&path, incomplete);
+                let missing = truncated.missing_tracks.unwrap();
+                assert_eq!((missing.first, missing.last), (1, 1));
+            }
+            error => panic!("expected a missing track, got {error}"),
+        }
+    }
+}
+
+#[test]
+fn passage_requires_the_complete_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = std::fs::read("fixtures/orchestrated.mid").unwrap();
+    let incomplete = take(dir.path(), "missing-track.mid", &bytes[..149]);
+    let bars = "2:2".parse().unwrap();
+    let control = battuta::Take::read(Path::new("fixtures/orchestrated.mid")).unwrap();
+    assert!(!control.passage(bars).unwrap().notes().unwrap().is_empty());
+
+    let partial = battuta::Take::read(&incomplete).unwrap();
+    match partial.passage(bars).unwrap_err() {
+        battuta::Error::TruncatedTake { path, truncated } => {
+            assert_eq!(path, incomplete);
+            let missing = truncated.missing_tracks.unwrap();
+            assert_eq!((missing.first, missing.last), (3, 3));
+        }
+        error => panic!("expected a missing track, got {error}"),
+    }
+}
+
+#[test]
 fn combine_reports_truncation_as_an_input_read_failure() {
     let dir = tempfile::tempdir().unwrap();
     let cases = cases(dir.path());
