@@ -63,7 +63,7 @@ pub struct Args {
 #[derive(serde::Serialize)]
 struct InfoJson<'a> {
     #[serde(flatten)]
-    info: &'a battuta::Info,
+    report: &'a battuta::take::InfoReport,
     #[serde(skip_serializing_if = "Option::is_none")]
     tempo_at: Option<&'a battuta::take::TempoAt>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -72,7 +72,10 @@ struct InfoJson<'a> {
 
 pub fn run(args: Args) -> battuta::Result<()> {
     let take = battuta::Take::read(&args.take)?;
-    let info = take.info()?;
+    let report = take.info_report()?;
+    let info = &report.info;
+    let track_name_bytes = take.track_name_bytes()?;
+    let track_names = crate::wording::TrackNames::in_take(&track_name_bytes);
     let tempo_at = match (info.independent_sequences, args.at) {
         (false, Some(tick)) => Some(take.tempo_at(tick)?),
         _ => None,
@@ -81,8 +84,8 @@ pub fn run(args: Args) -> battuta::Result<()> {
     if args.json {
         println!(
             "{}",
-            crate::json(&InfoJson {
-                info: &info,
+            track_names.json(&InfoJson {
+                report: &report,
                 tempo_at: tempo_at.as_ref(),
                 timeline: info
                     .independent_sequences
@@ -97,7 +100,7 @@ pub fn run(args: Args) -> battuta::Result<()> {
     }
 
     if info.independent_sequences {
-        crate::wording::independent_sequences(&info);
+        crate::wording::independent_sequences(info);
         return Ok(());
     }
 
@@ -108,14 +111,19 @@ pub fn run(args: Args) -> battuta::Result<()> {
     let signature_conflict = |conflict: &battuta::UnrankedSpan<battuta::TimeSignature>| {
         format!(
             "indeterminate ({})",
-            crate::wording::state_candidates(&conflict.candidates, ToString::to_string)
+            crate::wording::state_candidates(
+                track_names.before,
+                &conflict.candidates,
+                ToString::to_string
+            )
         )
     };
     let opening_signature = info
         .time_signature
         .map(|signature| signature.to_string())
         .or_else(|| {
-            info.time_signature_conflicts
+            report
+                .time_signature_conflicts
                 .first()
                 .filter(|conflict| Some(conflict.from) == info.time_signature_stated_from)
                 .map(signature_conflict)
@@ -133,7 +141,7 @@ pub fn run(args: Args) -> battuta::Result<()> {
             stated_course(
                 crate::wording::state_reading(
                     // The tempo's candidates are placed by Tick alone.
-                    &crate::wording::Readings::none(),
+                    &crate::wording::Readings::none(track_names),
                     tempo,
                     crate::wording::tempo_value,
                     crate::wording::tempo_value,
@@ -166,7 +174,7 @@ pub fn run(args: Args) -> battuta::Result<()> {
             },
         ],
     ]);
-    for conflict in info
+    for conflict in report
         .time_signature_conflicts
         .iter()
         .filter(|item| Some(item.from) != info.time_signature_stated_from)
@@ -178,7 +186,7 @@ pub fn run(args: Args) -> battuta::Result<()> {
         );
     }
     if let Some(tempo_at) = tempo_at {
-        println!("{}", crate::wording::tempo_at(&tempo_at));
+        println!("{}", crate::wording::tempo_at(track_names, &tempo_at));
     }
     Ok(())
 }

@@ -71,8 +71,6 @@ pub struct Diff {
     pub tempo_candidate_differences: Vec<TempoCandidateDifference>,
     pub unranked_programs: Vec<UnrankedProgram>,
     pub unranked_controllers: Vec<UnrankedController>,
-    /// Controller comparisons involving at least one candidate set (#137).
-    pub controller_candidate_differences: Vec<ControllerCandidateDifference>,
     /// Channel-state/strike relations, distinct from continuing value conflicts — #42.
     pub unranked_state_sites: Vec<UnrankedStateSite>,
 
@@ -177,18 +175,10 @@ pub struct UnrankedAcross {
     pub controller: Option<u8>,
     pub track: usize,
     pub before_track_names: Arc<[String]>,
-    #[serde(skip_serializing_if = "<[_]>::is_empty")]
-    pub before_track_name_bytes: Arc<[crate::TrackNameBytes]>,
     pub after_track_names: Arc<[String]>,
-    #[serde(skip_serializing_if = "<[_]>::is_empty")]
-    pub after_track_name_bytes: Arc<[crate::TrackNameBytes]>,
     pub against_track: usize,
     pub before_against_track_names: Arc<[String]>,
-    #[serde(skip_serializing_if = "<[_]>::is_empty")]
-    pub before_against_track_name_bytes: Arc<[crate::TrackNameBytes]>,
     pub after_against_track_names: Arc<[String]>,
-    #[serde(skip_serializing_if = "<[_]>::is_empty")]
-    pub after_against_track_name_bytes: Arc<[crate::TrackNameBytes]>,
     pub against: crate::Against,
     pub state: crate::State,
 }
@@ -196,33 +186,18 @@ pub struct UnrankedAcross {
 impl UnrankedAcross {
     /// The site as the before Take reads it.
     pub fn as_before(&self) -> crate::Unranked {
-        self.as_named(
-            (&self.before_track_names, &self.before_track_name_bytes),
-            (
-                &self.before_against_track_names,
-                &self.before_against_track_name_bytes,
-            ),
-        )
+        self.as_named(&self.before_track_names, &self.before_against_track_names)
     }
 
     /// The site as the after Take reads it.
     pub fn as_after(&self) -> crate::Unranked {
-        self.as_named(
-            (&self.after_track_names, &self.after_track_name_bytes),
-            (
-                &self.after_against_track_names,
-                &self.after_against_track_name_bytes,
-            ),
-        )
+        self.as_named(&self.after_track_names, &self.after_against_track_names)
     }
 
     fn as_named(
         &self,
-        (track_names, track_name_bytes): (&Arc<[String]>, &Arc<[crate::TrackNameBytes]>),
-        (against_track_names, against_track_name_bytes): (
-            &Arc<[String]>,
-            &Arc<[crate::TrackNameBytes]>,
-        ),
+        track_names: &Arc<[String]>,
+        against_track_names: &Arc<[String]>,
     ) -> crate::Unranked {
         crate::Unranked {
             tick: self.tick,
@@ -230,10 +205,8 @@ impl UnrankedAcross {
             controller: self.controller,
             track: self.track,
             track_names: track_names.clone(),
-            track_name_bytes: track_name_bytes.clone(),
             against_track: self.against_track,
             against_track_names: against_track_names.clone(),
-            against_track_name_bytes: against_track_name_bytes.clone(),
             against: self.against,
             state: self.state,
         }
@@ -430,7 +403,8 @@ impl Diff {
             || !self.unranked_state_sites.is_empty()
     }
 
-    /// Whether no determinate differences were found. See has_unranked — #42.
+    /// Whether this summary has no determinate differences. See [`DiffReport`]
+    /// for Controller candidate comparisons and [`Self::has_unranked`] for #42.
     ///
     /// The orchestration and the controller data count. A Take whose horn part
     /// was a violin part has
@@ -446,10 +420,6 @@ impl Diff {
             && self.changed.is_empty()
             && self.programs.is_empty()
             && self.controllers.is_empty()
-            && !self
-                .controller_candidate_differences
-                .iter()
-                .any(|difference| difference.definite)
             && self.rank_disagreements.is_empty()
             && !self.not_compared.iter().any(|entry| {
                 entry.locations.iter().any(|location| {
@@ -478,16 +448,30 @@ impl Diff {
 /// `--tolerance`.
 const DEFAULT_TOLERANCE_DIVISOR: u32 = 4;
 
-/// A comparison and its note-matching disclosures.
+/// A comparison with Controller candidate comparisons and note-matching disclosures.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct DiffReport {
     #[serde(flatten)]
     pub diff: Diff,
+    /// Controller comparisons involving at least one candidate set (#137).
+    pub controller_candidate_differences: Vec<ControllerCandidateDifference>,
     /// Sites with more than one voice assignment at the same total pitch
     /// distance, even where note attributes resolve the choice (#121).
     pub ambiguous_note_matches: Vec<AmbiguousNoteMatch>,
     pub stacked_note_matches: Vec<StackedNoteMatch>,
+}
+
+impl DiffReport {
+    /// Whether the report finds no determinate difference, including between
+    /// Controller readings with disjoint candidate sets (#137).
+    pub fn is_empty(&self) -> bool {
+        self.diff.is_empty()
+            && !self
+                .controller_candidate_differences
+                .iter()
+                .any(|difference| difference.definite)
+    }
 }
 
 /// Compare two Takes: what was added, what was removed, and what stayed but
@@ -496,7 +480,7 @@ pub fn diff(before: &Take, after: &Take, tolerance: Option<u32>) -> Result<Diff>
     diff_report(before, after, tolerance).map(|report| report.diff)
 }
 
-/// Compare two Takes and disclose where the correspondence uses a tie-break.
+/// Compare two Takes with Controller candidates and note matching tie-breaks.
 ///
 /// Notes are matched on the same track and channel within the Tick tolerance.
 /// The assignment pairs as many notes as possible, then minimises total Tick
@@ -601,7 +585,6 @@ pub fn diff_report(before: &Take, after: &Take, tolerance: Option<u32>) -> Resul
         unranked_programs,
         controllers,
         unranked_controllers,
-        controller_candidate_differences,
         rank_disagreements,
         unranked_sites,
         tempos,
@@ -616,6 +599,7 @@ pub fn diff_report(before: &Take, after: &Take, tolerance: Option<u32>) -> Resul
     };
     Ok(DiffReport {
         diff,
+        controller_candidate_differences,
         ambiguous_note_matches,
         stacked_note_matches,
     })
@@ -1081,10 +1065,8 @@ fn state_sites(
                             // is matched across them by its tracks' numbers.
                             track: source_track,
                             track_names: Arc::default(),
-                            track_name_bytes: Arc::default(),
                             against_track: track,
                             against_track_names: Arc::default(),
-                            against_track_name_bytes: Arc::default(),
                             against: crate::Against::Notes,
                             state,
                         });
@@ -1138,15 +1120,11 @@ fn state_sites(
                     channel: site.channel,
                     controller: site.controller,
                     track: site.track,
-                    before_track_names: before_names.text,
-                    before_track_name_bytes: before_names.bytes,
-                    after_track_names: after_names.text,
-                    after_track_name_bytes: after_names.bytes,
+                    before_track_names: before_names,
+                    after_track_names: after_names,
                     against_track: site.against_track,
-                    before_against_track_names: before_against.text,
-                    before_against_track_name_bytes: before_against.bytes,
-                    after_against_track_names: after_against.text,
-                    after_against_track_name_bytes: after_against.bytes,
+                    before_against_track_names: before_against,
+                    after_against_track_names: after_against,
                     against: site.against,
                     state: site.state,
                 },

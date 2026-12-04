@@ -176,7 +176,7 @@ struct Listing<'a> {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     held_in_indeterminate: Vec<battuta::NoteId>,
     truncated: Option<&'a battuta::take::Truncated>,
-    first_tick_events: Vec<battuta::TrackChannelEvents>,
+    first_tick_events: Vec<battuta::channel_event::TrackChannelEventsReport>,
 }
 
 #[derive(serde::Serialize)]
@@ -193,7 +193,7 @@ pub fn run(args: Args) -> battuta::Result<()> {
         .map(|bars| take.tick_span(bars))
         .transpose()?
         .map_or(0, |span| span.start);
-    let first_tick_events = take.channel_events_at(start)?;
+    let first_tick_events = take.channel_events_report_at(start)?;
     let notes = take.notes_in(args.bars)?;
     let held = take.held_voices(args.bars)?;
     let programs = take.programs_in(args.bars)?;
@@ -207,11 +207,13 @@ pub fn run(args: Args) -> battuta::Result<()> {
         .bars
         .map(|_| take.channel_pressure_at(start))
         .transpose()?;
+    let track_name_bytes = take.track_name_bytes()?;
+    let track_names = crate::wording::TrackNames::in_take(&track_name_bytes);
 
     if args.json {
         println!(
             "{}",
-            crate::json(&Listing {
+            track_names.json(&Listing {
                 programs: programs.programs,
                 stated_programs: programs.stated,
                 controllers: controllers.controllers,
@@ -245,11 +247,11 @@ pub fn run(args: Args) -> battuta::Result<()> {
 
     // Read once for the whole listing rather than per row: every Tick of a Take
     // is placed against the same Bar lines and the same tempos.
-    let readings = crate::wording::Readings::of(&take);
+    let readings = crate::wording::Readings::of(&take).with_track_names(track_names);
     let readings = &readings;
 
     if let Some(tempo_at) = tempo_at {
-        println!("{}\n", crate::wording::tempo_at(&tempo_at));
+        println!("{}\n", crate::wording::tempo_at(track_names, &tempo_at));
     }
     for interval in &unranked_tempos {
         crate::wording::table(&[crate::wording::indeterminate_span(
@@ -407,6 +409,7 @@ pub fn run(args: Args) -> battuta::Result<()> {
             for span in &held.unranked {
                 let mut row = crate::wording::unranked_bend(
                     readings,
+                    track_names.before,
                     held.channel,
                     span.from,
                     span.until,
@@ -414,7 +417,7 @@ pub fn run(args: Args) -> battuta::Result<()> {
                 );
                 row[3] = format!(
                     "indeterminate: {}",
-                    crate::wording::bend_candidates(&span.candidates)
+                    crate::wording::bend_candidates(track_names.before, &span.candidates)
                 );
                 crate::wording::table(&[row]);
             }
@@ -453,7 +456,10 @@ pub fn run(args: Args) -> battuta::Result<()> {
     // every time is one a reader learns to skip.
     if !unranked.is_empty() {
         for row in &unranked {
-            println!("{}", crate::wording::unranked(readings, row));
+            println!(
+                "{}",
+                crate::wording::unranked(readings, track_names.before, row)
+            );
         }
         println!();
     }
@@ -502,7 +508,7 @@ pub fn run(args: Args) -> battuta::Result<()> {
     if !stated_tempos.is_empty() {
         let rows: Vec<_> = stated_tempos
             .iter()
-            .map(crate::wording::stated_tempo)
+            .map(|statement| crate::wording::stated_tempo(track_names.before, statement))
             .collect();
         println!();
         crate::wording::table(&rows);

@@ -67,8 +67,6 @@ pub struct StatedController {
     /// The names that track states, in written order; empty where it states
     /// none. See #61.
     pub track_names: Arc<[String]>,
-    #[serde(skip_serializing_if = "<[_]>::is_empty")]
-    pub track_name_bytes: Arc<[crate::TrackNameBytes]>,
     pub channel: u8,
     pub controller: u8,
     pub tick: u32,
@@ -127,7 +125,7 @@ pub(crate) struct ControllerEvent {
 pub(crate) struct ResetEvent {
     track: usize,
     /// The names that track states, as a candidate carries them — #61.
-    names: crate::take::TrackNames,
+    track_names: Arc<[String]>,
     channel: u8,
     tick: u32,
     event: usize,
@@ -157,7 +155,6 @@ pub(crate) fn said(
                 Candidate {
                     track: stated.track,
                     track_names: stated.track_names.clone(),
-                    track_name_bytes: stated.track_name_bytes.clone(),
                     tick: stated.tick,
                     value: Some(stated.value),
                 },
@@ -176,8 +173,7 @@ pub(crate) fn said(
                             reset.event,
                             Candidate {
                                 track: reset.track,
-                                track_names: reset.names.text.clone(),
-                                track_name_bytes: reset.names.bytes.clone(),
+                                track_names: reset.track_names.clone(),
                                 tick: reset.tick,
                                 value: None,
                             },
@@ -263,7 +259,7 @@ impl Take {
                     if controller.as_int() == RESET_ALL_CONTROLLERS {
                         found.push(ResetEvent {
                             track,
-                            names: names.clone(),
+                            track_names: names.clone(),
                             channel: channel.as_int(),
                             tick,
                             event: index,
@@ -299,8 +295,7 @@ impl Take {
                     found.push(ControllerEvent {
                         stated: StatedController {
                             track,
-                            track_names: name.text.clone(),
-                            track_name_bytes: name.bytes.clone(),
+                            track_names: name.clone(),
                             channel: channel.as_int(),
                             controller: controller.as_int(),
                             tick,

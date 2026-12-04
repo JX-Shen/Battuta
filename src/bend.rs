@@ -50,7 +50,6 @@ pub(crate) fn timeline(stated: &[StatedBend], channel: u8) -> Timeline<i16> {
             .map(|statement| Candidate {
                 track: statement.track,
                 track_names: statement.track_names.clone(),
-                track_name_bytes: statement.track_name_bytes.clone(),
                 tick: statement.tick,
                 value: statement.value,
             }),
@@ -77,8 +76,6 @@ pub struct StatedBend {
     /// The names that track states, in written order; empty where it states
     /// none. See #61.
     pub track_names: Arc<[String]>,
-    #[serde(skip_serializing_if = "<[_]>::is_empty")]
-    pub track_name_bytes: Arc<[crate::TrackNameBytes]>,
     pub channel: u8,
     pub tick: u32,
 
@@ -139,8 +136,7 @@ impl Take {
                 };
                 found.push(StatedBend {
                     track,
-                    track_names: name.text.clone(),
-                    track_name_bytes: name.bytes.clone(),
+                    track_names: name.clone(),
                     channel: channel.as_int(),
                     tick,
                     value,

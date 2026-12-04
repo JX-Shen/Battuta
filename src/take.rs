@@ -93,8 +93,6 @@ pub struct Info {
     /// How many times a different time signature is stated after
     /// `time_signature`; restating the one in force is not a change — #65.
     pub time_signature_changes: usize,
-    /// Where simultaneous final Time Signatures disagree (#137).
-    pub time_signature_conflicts: Vec<UnrankedSpan<TimeSignature>>,
     /// The largest tick any track reaches, end-of-track included.
     pub length_ticks: u32,
     /// The same length in Bars, when the Take states one time signature
@@ -190,8 +188,6 @@ pub struct StatedTempo {
     /// The names that track states, in written order; empty where it states
     /// none. See #61.
     pub track_names: Arc<[String]>,
-    #[serde(skip_serializing_if = "<[_]>::is_empty")]
-    pub track_name_bytes: Arc<[TrackNameBytes]>,
     pub tick: u32,
     pub tempo: Tempo,
 }
@@ -200,6 +196,15 @@ pub struct StatedTempo {
 pub struct TimeSignature {
     pub numerator: u8,
     pub denominator: u8,
+}
+
+/// The Take's summary and the sources of its Time Signature conflicts (#137).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct InfoReport {
+    #[serde(flatten)]
+    pub info: Info,
+    pub time_signature_conflicts: Vec<UnrankedSpan<TimeSignature>>,
 }
 
 impl std::fmt::Display for TimeSignature {
@@ -228,45 +233,51 @@ pub struct TrackNameBytes {
     pub bytes: Vec<u8>,
 }
 
-#[derive(Debug, Clone, Default)]
-pub(crate) struct TrackNames {
-    pub(crate) text: Arc<[String]>,
-    pub(crate) bytes: Arc<[TrackNameBytes]>,
+/// The names a track states, in written order (#61).
+pub(crate) fn track_names(events: &[midly::TrackEvent]) -> Arc<[String]> {
+    written_track_names(events)
+        .map(|name| String::from_utf8_lossy(name).into_owned())
+        .collect()
 }
 
-/// Every Track Name in written order, retaining any bytes lost in decoding (#61, #137).
-pub(crate) fn track_names(events: &[midly::TrackEvent]) -> TrackNames {
-    let mut text = Vec::new();
-    let mut bytes = Vec::new();
-    for event in events {
-        let TrackEventKind::Meta(MetaMessage::TrackName(name)) = event.kind else {
-            continue;
-        };
-        let decoded = String::from_utf8_lossy(name);
-        if matches!(decoded, std::borrow::Cow::Owned(_)) {
-            bytes.push(TrackNameBytes {
-                name_index: text.len(),
-                bytes: name.to_vec(),
-            });
-        }
-        text.push(decoded.into_owned());
-    }
-    TrackNames {
-        text: text.into(),
-        bytes: bytes.into(),
-    }
+fn written_track_names<'events, 'bytes>(
+    events: &'events [TrackEvent<'bytes>],
+) -> impl Iterator<Item = &'bytes [u8]> + 'events {
+    events.iter().filter_map(|event| match event.kind {
+        TrackEventKind::Meta(MetaMessage::TrackName(name)) => Some(name),
+        _ => None,
+    })
 }
 
 impl Take {
     /// The names one track of this Take states — `track_names` of it, and
     /// empty for a track the Take does not have.
-    pub(crate) fn names_of(&self, track: usize) -> Result<TrackNames> {
+    pub(crate) fn names_of(&self, track: usize) -> Result<Arc<[String]>> {
         Ok(self
             .smf()?
             .tracks
             .get(track)
             .map(|events| track_names(events))
             .unwrap_or_default())
+    }
+
+    /// Original bytes for each track's lossy names, indexed by track number (#137).
+    pub fn track_name_bytes(&self) -> Result<Vec<Vec<TrackNameBytes>>> {
+        Ok(self
+            .smf()?
+            .tracks
+            .iter()
+            .map(|events| {
+                written_track_names(events)
+                    .enumerate()
+                    .filter(|(_, name)| std::str::from_utf8(name).is_err())
+                    .map(|(name_index, name)| TrackNameBytes {
+                        name_index,
+                        bytes: name.to_vec(),
+                    })
+                    .collect()
+            })
+            .collect())
     }
 }
 
@@ -282,7 +293,6 @@ pub(crate) fn tempo_timeline(stated: &[StatedTempo]) -> Timeline<u32> {
     Timeline::read(stated.iter().map(|statement| Candidate {
         track: statement.track,
         track_names: statement.track_names.clone(),
-        track_name_bytes: statement.track_name_bytes.clone(),
         tick: statement.tick,
         value: statement.tempo.micros_per_quarter,
     }))
@@ -571,8 +581,7 @@ impl Take {
                 if let TrackEventKind::Meta(MetaMessage::Tempo(micros)) = event.kind {
                     found.push(StatedTempo {
                         track,
-                        track_names: name.text.clone(),
-                        track_name_bytes: name.bytes.clone(),
+                        track_names: name.clone(),
                         tick,
                         tempo: Tempo::from_micros_per_quarter(micros.as_int()),
                     });
@@ -632,6 +641,11 @@ impl Take {
     }
 
     pub fn info(&self) -> Result<Info> {
+        self.info_report().map(|report| report.info)
+    }
+
+    /// Summarise the Take and include the candidates at Time Signature conflicts.
+    pub fn info_report(&self) -> Result<InfoReport> {
         let ppq = self.ppq()?;
         let smf = self.smf()?;
 
@@ -667,7 +681,7 @@ impl Take {
         let time_signatures = Timeline::read(time_signatures);
         let opening_signature = time_signatures.moments.first();
 
-        Ok(Info {
+        let info = Info {
             format: match smf.header.format {
                 Format::SingleTrack => 0,
                 Format::Parallel => 1,
@@ -687,13 +701,16 @@ impl Take {
                 .and_then(|(_, reading)| reading.determinate().flatten()),
             time_signature_stated_from: opening_signature.map(|(tick, _)| *tick),
             time_signature_changes: time_signatures.changes(),
-            time_signature_conflicts: time_signatures.unranked(0, None),
             length_ticks,
             // A reason a Bar length cannot be derived is not a refusal here:
             // `info` describes a Take rather than diagnosing it.
             length_bars,
             no_bars,
             truncated: self.truncated.clone(),
+        };
+        Ok(InfoReport {
+            info,
+            time_signature_conflicts: time_signatures.unranked(0, None),
         })
     }
 
@@ -726,8 +743,7 @@ impl Take {
                 };
                 stated.push(Candidate {
                     track,
-                    track_names: names.text.clone(),
-                    track_name_bytes: names.bytes.clone(),
+                    track_names: names.clone(),
                     tick,
                     value: TimeSignature {
                         numerator: num,
@@ -833,8 +849,7 @@ impl Take {
                     id: NoteId::new(p.track, p.channel, p.pitch, p.start, *occurrence),
                     occurrence: *occurrence,
                     track: p.track,
-                    track_names: names[p.track].text.clone(),
-                    track_name_bytes: names[p.track].bytes.clone(),
+                    track_names: names[p.track].clone(),
                     channel: p.channel,
                     pitch: p.pitch,
                     start: p.start,

@@ -223,6 +223,10 @@ pub fn run(args: Args) -> battuta::Result<()> {
     let after = battuta::Take::read(&args.after)?;
     let report = battuta::diff::diff_report(&before, &after, args.tolerance)?;
     let diff = &report.diff;
+    let track_names = crate::wording::TrackNames {
+        before: &before.track_name_bytes()?,
+        after: &after.track_name_bytes()?,
+    };
 
     // The library decides *that* the tolerance is part of the answer — it is a
     // field of the `Diff` — and this decides what it says and where it goes.
@@ -232,14 +236,14 @@ pub fn run(args: Args) -> battuta::Result<()> {
     eprintln!("{}", crate::wording::diff_tolerance(diff));
 
     if args.json {
-        println!("{}", crate::json(&report));
+        println!("{}", track_names.json(&report));
         return Ok(());
     }
 
     // Every position on both sides is read against the before Take's Bar
     // lines, and where the after Take's differ that is said once, before any
     // row it frames: #64.
-    let readings = crate::wording::Readings::of(&before);
+    let readings = crate::wording::Readings::of(&before).with_track_names(track_names);
     let readings = &readings;
     // Asked once the rows are worded, because the Elapsed time line is said
     // only where some row carries one — #73.
@@ -254,12 +258,12 @@ pub fn run(args: Args) -> battuta::Result<()> {
 
     // The kinds this diff did not compare and the two Takes differ in, which
     // follow whatever else is printed: #62.
-    let not_compared =
-        (!diff.not_compared.is_empty()).then(|| crate::wording::not_compared(&diff.not_compared));
+    let not_compared = (!diff.not_compared.is_empty())
+        .then(|| crate::wording::not_compared(track_names, &diff.not_compared));
 
-    if diff.is_empty() {
+    if report.is_empty() {
         let sites = unranked_rows(readings, &diff.unranked_sites);
-        let states = unranked_state_rows(readings, diff);
+        let states = unranked_state_rows(readings, &report);
         if !sites.is_empty() || !states.is_empty() {
             for line in frame() {
                 println!("{line}");
@@ -333,14 +337,14 @@ pub fn run(args: Args) -> battuta::Result<()> {
             crate::wording::at(readings, difference.tick),
             crate::wording::channel(difference.channel),
             difference.pair.named().to_string(),
-            crate::wording::rank_difference(difference),
+            crate::wording::rank_difference(track_names, difference),
         ]);
     }
     for note in &diff.added {
-        rows.push(described("added", readings, note));
+        rows.push(described("added", readings, track_names.after, note));
     }
     for note in &diff.removed {
-        rows.push(described("removed", readings, note));
+        rows.push(described("removed", readings, track_names.before, note));
     }
     // How many notes share each address, so that a row describing one of a
     // collision can say which. Read from the before Take, because that is the
@@ -352,6 +356,7 @@ pub fn run(args: Args) -> battuta::Result<()> {
         // Take, and each clause says where its field went.
         row.extend(crate::wording::names(
             readings,
+            track_names.before,
             &change.before,
             crowding_at(&crowding, &change.before),
         ));
@@ -361,7 +366,7 @@ pub fn run(args: Args) -> battuta::Result<()> {
     // Last, and after the differences rather than among them, because they are
     // not differences.
     rows.extend(unranked_rows(readings, &diff.unranked_sites));
-    rows.extend(unranked_state_rows(readings, diff));
+    rows.extend(unranked_state_rows(readings, &report));
     for line in frame() {
         println!("{line}");
     }
@@ -387,8 +392,10 @@ fn show_note_matches(report: &battuta::diff::DiffReport) {
 
 fn unranked_state_rows(
     readings: &crate::wording::Readings,
-    diff: &battuta::Diff,
+    report: &battuta::diff::DiffReport,
 ) -> Vec<Vec<String>> {
+    let diff = &report.diff;
+    let track_names = readings.track_names;
     let mut rows = Vec::new();
     for interval in &diff.unranked_tempos {
         let mut uncovered = interval.clone();
@@ -419,18 +426,22 @@ fn unranked_state_rows(
             |value| value.to_string(),
         ));
     }
-    for item in &diff.controller_candidate_differences {
+    for item in &report.controller_candidate_differences {
         rows.push(crate::wording::controller_candidate_difference(
             readings, item,
         ));
     }
     for interval in &diff.unranked_bends {
-        for (name, candidates) in [("before", &interval.before), ("after", &interval.after)] {
+        for (name, names, candidates) in [
+            ("before", track_names.before, &interval.before),
+            ("after", track_names.after, &interval.after),
+        ] {
             if candidates.is_empty() {
                 continue;
             }
             let mut row = crate::wording::unranked_bend(
                 readings,
+                names,
                 interval.channel,
                 interval.from,
                 interval.until,
@@ -442,14 +453,24 @@ fn unranked_state_rows(
     }
     for site in &diff.unranked_state_sites {
         // Each side's row names the tracks as that Take names them (#61).
-        for (name, present, read) in [
-            ("before", site.in_before, site.site.as_before()),
-            ("after", site.in_after, site.site.as_after()),
+        for (name, names, present, read) in [
+            (
+                "before",
+                track_names.before,
+                site.in_before,
+                site.site.as_before(),
+            ),
+            (
+                "after",
+                track_names.after,
+                site.in_after,
+                site.site.as_after(),
+            ),
         ] {
             if present {
                 rows.push(vec![
                     name.to_string(),
-                    crate::wording::unranked(readings, &read),
+                    crate::wording::unranked(readings, names, &read),
                 ]);
             }
         }
@@ -505,9 +526,14 @@ fn crowding_at(counted: &HashMap<(usize, u8, u8, u32), usize>, note: &battuta::N
 
 /// A note that arrived or left, described the way `inspect` lists one — the
 /// same cells in the same order, behind what became of it.
-fn described(verb: &str, readings: &crate::wording::Readings, note: &battuta::Note) -> Vec<String> {
+fn described(
+    verb: &str,
+    readings: &crate::wording::Readings,
+    track_names: &crate::wording::TrackNameBytes,
+    note: &battuta::Note,
+) -> Vec<String> {
     let mut row = vec![verb.to_string()];
-    row.extend(crate::wording::note(readings, note));
+    row.extend(crate::wording::note(readings, track_names, note));
     row
 }
 

@@ -41,8 +41,6 @@ pub struct Note {
     /// none. Not part of the identity: a name is what the track calls itself,
     /// and the track is still the same track when it states another. See #61.
     pub track_names: Arc<[String]>,
-    #[serde(skip_serializing_if = "<[_]>::is_empty")]
-    pub track_name_bytes: Arc<[crate::TrackNameBytes]>,
     pub channel: u8,
     pub pitch: u8,
     pub start: u32,

@@ -48,15 +48,11 @@ pub struct Unranked {
     /// The names that track states, in written order; empty where it states
     /// none. Appended beside the number, and nothing moved. See #61.
     pub track_names: Arc<[String]>,
-    #[serde(skip_serializing_if = "<[_]>::is_empty")]
-    pub track_name_bytes: Arc<[crate::TrackNameBytes]>,
     /// The track carrying what it is unordered against.
     pub against_track: usize,
     /// The names that track states, in written order; empty where it states
     /// none. See #61.
     pub against_track_names: Arc<[String]>,
-    #[serde(skip_serializing_if = "<[_]>::is_empty")]
-    pub against_track_name_bytes: Arc<[crate::TrackNameBytes]>,
     pub against: Against,
     /// Which state this is. Appended, and nothing above it moved: a consumer
     /// reading the rows #26 shipped finds every field where it left it. See
@@ -218,11 +214,9 @@ impl Take {
                     channel: state.channel,
                     controller: state.controller,
                     track: state.track,
-                    track_names: names[state.track].text.clone(),
-                    track_name_bytes: names[state.track].bytes.clone(),
+                    track_names: names[state.track].clone(),
                     against_track,
-                    against_track_names: names[against_track].text.clone(),
-                    against_track_name_bytes: names[against_track].bytes.clone(),
+                    against_track_names: names[against_track].clone(),
                     against,
                     state: state.state,
                 };
@@ -283,11 +277,9 @@ impl Take {
                         channel: Some(channel),
                         controller,
                         track: first.0,
-                        track_names: names[first.0].text.clone(),
-                        track_name_bytes: names[first.0].bytes.clone(),
+                        track_names: names[first.0].clone(),
                         against_track: second.0,
-                        against_track_names: names[second.0].text.clone(),
-                        against_track_name_bytes: names[second.0].bytes.clone(),
+                        against_track_names: names[second.0].clone(),
                         against: Against::RankedPair(pair),
                         state,
                     };
