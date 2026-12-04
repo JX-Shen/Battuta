@@ -96,6 +96,18 @@ that `mid inspect` can still list the Take a human most needs to look at, and
 nothing caps how long an Edit Set may be in order to keep it readable — the diff
 is what makes a long one auditable.
 
+**Judge by the music, not by the machinery.** Where a behaviour can be held
+strictly or loosely, decide by what a musician hears and means, not by what is
+easiest to check. What the file states still draws the line between Piece and
+Rig, and a false statement is still refused. Musical judgement decides how hard
+to hold everything else: when an edit's consequence is real but not a lie, let
+it land and let the diff say what happened. A refusal that guards a fact the ear
+cannot reach, or a grid that contradicts the score the author saw, protects the
+tool rather than the work. This is the naming rule's *music-domain meaning
+wins*, applied to judgement. It is not the agent's taste: the human still owns
+that, and this clause only sets the default the tool holds when nobody has
+asked.
+
 **Artifact-first, conversation-second.** The conversation orbits a real,
 evolving MIDI artifact — the chat log is not the work. The right interaction is
 "we are looking at bars 5–8, we just changed the left hand, this is the current
