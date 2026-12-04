@@ -107,9 +107,9 @@ pub struct Info {
     pub length_ticks: u32,
     /// Bars covering the written length and every strike. Absent when the Take
     /// has no derivable Bar grid or the count exceeds `u32` (#136).
+    /// [`InfoReport::exact_length_bars`] carries the count in the latter case.
     pub length_bars: Option<u32>,
-    /// Why `length_bars` is absent, absent where it is not. Not in `--json`,
-    /// whose fields above already say it.
+    /// Why the Bar grid cannot be derived, when the time signature prevents it.
     #[serde(skip)]
     pub no_bars: Option<NoBars>,
     /// The file ends before its declarations, or `None` when it does not.

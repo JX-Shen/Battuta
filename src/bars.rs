@@ -11,6 +11,8 @@ use midly::{MetaMessage, Smf, TrackEventKind};
 use std::str::FromStr;
 
 const BAR_GRID_BB: u8 = 8;
+// With one Tick per Bar, the last Tick can open Bar 4294967296 (#136).
+const MAX_BAR: u64 = u32::MAX as u64 + 1;
 
 /// A Time Signature whose count of notated thirty-seconds differs from the Bar grid (#140).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -33,8 +35,8 @@ pub struct BarGridAssumption {
 /// five through eight — the four Bars a musician would point at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BarRange {
-    first: u32,
-    last: u32,
+    first: u64,
+    last: u64,
 }
 
 /// The Ticks a Bar range covers, as a half-open span: `[start, end)`.
@@ -84,14 +86,20 @@ impl FromStr for BarRange {
     fn from_str(text: &str) -> Result<BarRange> {
         let malformed = || Error::BarRangeMalformed(text.to_string());
         let (first, last) = text.split_once(':').ok_or_else(malformed)?;
-        let first: u32 = first.trim().parse().map_err(|_| malformed())?;
-        let last: u32 = last.trim().parse().map_err(|_| malformed())?;
+        let first: u64 = first.trim().parse().map_err(|_| malformed())?;
+        let last: u64 = last.trim().parse().map_err(|_| malformed())?;
 
+        if first > MAX_BAR || last > MAX_BAR {
+            return Err(malformed());
+        }
         if first == 0 || last == 0 {
             return Err(Error::BarZero);
         }
         if first > last {
-            return Err(Error::BarRangeInverted { first, last });
+            return Err(match (first.try_into(), last.try_into()) {
+                (Ok(first), Ok(last)) => Error::BarRangeInverted { first, last },
+                _ => malformed(),
+            });
         }
         Ok(BarRange { first, last })
     }
@@ -215,19 +223,27 @@ impl Take {
         let bar_ticks = self.bar_ticks(self.ppq()?)?;
         let smf = self.smf()?;
         let length = length_ticks(&smf);
-        let bar_count = bar_count(&smf, length, bar_ticks);
-        if u64::from(bars.last) > bar_count {
-            return Err(Error::BarRangeBeyondTake {
-                path: self.described_path(),
-                last: bars.last,
-                bars: bar_count as u32,
+        let count = bar_count(&smf, length, bar_ticks);
+        if bars.last > count {
+            let path = self.described_path();
+            return Err(match (bars.last.try_into(), count.try_into()) {
+                (Ok(last), Ok(bars)) => Error::BarRangeBeyondTake { path, last, bars },
+                _ => Error::BarRangeBeyondTakeWide {
+                    path,
+                    last: bars.last,
+                    bars: count,
+                },
             });
         }
         // Admission ensures the first selected Bar begins inside the Take.
+        let bar_ticks = u64::from(bar_ticks);
+        let start = ((bars.first - 1) * bar_ticks)
+            .try_into()
+            .expect("an admitted Bar starts at a representable Tick");
         Ok((
             BarSpan {
-                start: (bars.first - 1) * bar_ticks,
-                end: u64::from(bars.last) * u64::from(bar_ticks),
+                start,
+                end: bars.last * bar_ticks,
             },
             length,
         ))

@@ -197,6 +197,10 @@ pub enum Error {
     #[error("{path} is {bars} Bars long, so there is no Bar {last} to select")]
     BarRangeBeyondTake { path: PathBuf, last: u32, bars: u32 },
 
+    /// The requested Bar index exceeds the width of `BarRangeBeyondTake` (#136).
+    #[error("{path} is {bars} Bars long, so there is no Bar {last} to select")]
+    BarRangeBeyondTakeWide { path: PathBuf, last: u64, bars: u64 },
+
     #[error("cannot read the Edit Set {path}: {source}")]
     EditSetUnreadable {
         path: PathBuf,

@@ -712,12 +712,14 @@ fn play_passage(path: &std::path::Path, bars: &str, dir: &std::path::Path) -> Ve
     let output = mid()
         .arg("play")
         .arg(path)
-        .args(["--bars", bars, "--rig"])
+        .args(["--json", "--bars", bars, "--rig"])
         .arg(rig)
         .env("PATH", &fake.dir)
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
+    let audition: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(audition["bars"], bars);
     std::fs::read(&fake.handed).unwrap()
 }
 
@@ -1571,6 +1573,77 @@ fn the_last_tick_is_selected_inside_its_bar_and_the_handoff_keeps_the_whole_bar(
             common::strike(255, 60),
             common::release(255, 60),
             (1920, END_OF_TRACK),
+        ]
+    );
+}
+
+#[test]
+fn the_largest_tick_can_start_bar_4294967296() {
+    const LAST_BAR: &str = "4294967296:4294967296";
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("one-tick-bars.mid");
+    let signature = (
+        0,
+        TrackEventKind::Meta(MetaMessage::TimeSignature(1, 2, 24, 8)),
+    );
+    let mut events = vec![signature];
+    for gap in 1..=16 {
+        events.push((
+            gap * 0x0fff_ffff,
+            TrackEventKind::Meta(MetaMessage::Text(b"")),
+        ));
+    }
+    events.push(common::control_change(u32::MAX, 11, 80));
+    write_source(
+        &path,
+        1,
+        vec![[&events[..], &[(u32::MAX, END_OF_TRACK)]].concat()],
+    );
+    let report = common::info_json(&path);
+    assert_eq!(report["length_bars"], u32::MAX);
+    assert!(report.get("exact_length_bars").is_none());
+    mid()
+        .arg("inspect")
+        .arg(&path)
+        .args(["--bars", LAST_BAR])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "4294967295 Bars long, so there is no Bar 4294967296 to select",
+        ));
+
+    events.extend([
+        common::strike(u32::MAX, 60),
+        common::release(u32::MAX, 60),
+        (u32::MAX, END_OF_TRACK),
+    ]);
+    write_source(&path, 1, vec![events]);
+    let report = common::info_json(&path);
+    assert_eq!(report["length_ticks"], u32::MAX);
+    assert!(report["length_bars"].is_null());
+    assert_eq!(report["exact_length_bars"], 4_294_967_296u64);
+    let name = path.to_str().unwrap();
+    let summary = common::human_output(&["info", name]);
+    assert!(
+        summary.contains("4294967295 ticks (4294967296 bars)"),
+        "{summary}"
+    );
+    let listing = common::human_output(&["inspect", name, "--bars", LAST_BAR, "--json"]);
+    let listing: serde_json::Value = serde_json::from_str(&listing).unwrap();
+    assert_eq!(listing["notes"].as_array().unwrap().len(), 1);
+    assert_eq!(listing["notes"][0]["start"], u32::MAX);
+    assert_eq!(listing["stated_controllers"][0]["tick"], u32::MAX);
+
+    let bytes = play_passage(&path, LAST_BAR, dir.path());
+    let smf = midly::Smf::parse(&bytes).unwrap();
+    assert_eq!(
+        events_at_ticks(&smf.tracks[0]),
+        [
+            signature,
+            common::control_change(0, 11, 80),
+            common::strike(0, 60),
+            common::release(0, 60),
+            (1, END_OF_TRACK),
         ]
     );
 }
