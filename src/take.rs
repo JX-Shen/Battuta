@@ -657,7 +657,9 @@ impl Take {
     }
 
     /// Read the tempo in force at a Tick, including beyond the last event (#92).
+    /// Requires a shared timeline (#138).
     pub fn tempo_at(&self, tick: u32) -> Result<TempoAt> {
+        self.require_shared_timeline()?;
         let tempos = tempo_timeline(&self.stated_tempos()?);
         let (stated_from, reading) = match tempos.moment_at(tick) {
             Some((stated_from, reading)) => (
@@ -674,10 +676,12 @@ impl Take {
     }
 
     /// Continuing Tempo conflicts intersecting a window, including inherited ones — #42.
+    /// Requires a shared timeline (#138).
     pub fn unranked_tempos(
         &self,
         bars: Option<crate::BarRange>,
     ) -> Result<Vec<UnrankedSpan<Tempo>>> {
+        self.require_shared_timeline()?;
         let span = bars.map(|bars| self.bar_span(bars)).transpose()?;
         Ok(tempo_timeline(&self.stated_tempos()?)
             .unranked(

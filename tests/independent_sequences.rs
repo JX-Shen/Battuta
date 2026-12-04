@@ -2,8 +2,8 @@
 
 mod common;
 
-use battuta::{Error, Take};
-use common::{control_change, event_stream, mid, program_change, tempo};
+use battuta::{Against, Candidate, Error, Reading, State, Take};
+use common::{control_change, event_stream, mid, pitch_bend, program_change, tempo};
 use midly::{Format, Header, MetaMessage, MidiMessage, Smf, Timing, TrackEvent, TrackEventKind};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -31,6 +31,15 @@ fn write_take(path: PathBuf, format: Format, tracks: &[&[Event]]) -> PathBuf {
     .save(&path)
     .unwrap();
     path
+}
+
+#[track_caller]
+fn assert_no_shared_timeline<T>(result: battuta::Result<T>, path: &Path) {
+    let error = result.err();
+    assert!(
+        matches!(&error, Some(Error::NoSharedTimeline { path: actual }) if actual == path),
+        "{error:?}"
+    );
 }
 
 fn meta(tick: u32, message: MetaMessage<'static>) -> Event {
@@ -391,13 +400,16 @@ fn info_names_the_absolute_end_of_each_independent_sequence() {
     }
 }
 
-fn different_clocks() -> ([Event; 6], [Event; 7]) {
+fn different_clocks() -> ([Event; 9], [Event; 10]) {
     (
         [
             tempo(0, 500_000),
             program_change(0, 7),
             control_change(0, 11, 30),
+            pitch_bend(0, -128),
+            midi(0, MidiMessage::ChannelAftertouch { vel: 18.into() }),
             strike(960, 60, 90),
+            tempo(1000, 400_000),
             release(1020, 60),
             meta(1020, MetaMessage::EndOfTrack),
         ],
@@ -405,8 +417,11 @@ fn different_clocks() -> ([Event; 6], [Event; 7]) {
             tempo(0, 500_000),
             program_change(0, 2),
             control_change(0, 11, 90),
+            pitch_bend(0, 256),
+            midi(0, MidiMessage::ChannelAftertouch { vel: 84.into() }),
             tempo(480, 1_000_000),
             strike(960, 64, 90),
+            tempo(1000, 750_000),
             release(1020, 64),
             meta(1080, MetaMessage::EndOfTrack),
         ],
@@ -523,32 +538,176 @@ fn the_library_state_report_keeps_independent_sequences_local() {
 }
 
 #[test]
-fn elapsed_time_needs_one_shared_timeline() {
+fn tempo_and_elapsed_readings_need_one_shared_timeline() {
     use std::time::Duration;
 
     let dir = tempfile::tempdir().unwrap();
     let (first, second) = different_clocks();
-    let path = write_take(
-        dir.path().join("sequences.mid"),
-        Format::Sequential,
-        &[&first, &second],
-    );
-    assert!(matches!(
-        Take::read(&path).unwrap().elapsed_times(),
-        Err(Error::NoSharedTimeline { .. })
-    ));
-    for (format, tracks, millis) in [
+    let tracks = [first.as_slice(), second.as_slice()];
+    for sequences in [tracks.as_slice(), &tracks[..1]] {
+        let path = write_take(
+            dir.path().join("sequences.mid"),
+            Format::Sequential,
+            sequences,
+        );
+        let take = Take::read(&path).unwrap();
+        assert_no_shared_timeline(take.tempo_at(960), &path);
+        assert_no_shared_timeline(take.unranked_tempos(None), &path);
+        assert_no_shared_timeline(take.elapsed_times(), &path);
+    }
+    for (format, tracks, (millis, source_tick, micros, bpm)) in [
         (
             Format::Parallel,
-            vec![first.as_slice(), second.as_slice()],
-            1500,
+            tracks.as_slice(),
+            (1500, 480, 1_000_000, 60.0),
         ),
-        (Format::SingleTrack, vec![first.as_slice()], 1000),
-        (Format::SingleTrack, vec![second.as_slice()], 1500),
+        (Format::SingleTrack, &tracks[..1], (1000, 0, 500_000, 120.0)),
+        (
+            Format::SingleTrack,
+            &tracks[1..],
+            (1500, 480, 1_000_000, 60.0),
+        ),
     ] {
-        let path = write_take(dir.path().join("shared.mid"), format, &tracks);
-        let elapsed = Take::read(&path).unwrap().elapsed_times().unwrap();
+        let path = write_take(dir.path().join("shared.mid"), format, tracks);
+        let take = Take::read(&path).unwrap();
+        let elapsed = take.elapsed_times().unwrap();
         assert_eq!(elapsed.elapsed_at(960), Ok(Duration::from_millis(millis)));
+
+        let at = take.tempo_at(960).unwrap();
+        assert_eq!((at.tick, at.stated_from), (960, Some(source_tick)));
+        assert!(matches!(
+            at.reading,
+            Reading::Determinate { value }
+                if value.micros_per_quarter == micros && value.beats_per_minute() == Some(bpm)
+        ));
+
+        let conflicts = take.unranked_tempos(None).unwrap();
+        if format == Format::Parallel {
+            let [conflict] = conflicts.as_slice() else {
+                panic!("expected one conflict, got {conflicts:?}");
+            };
+            assert_eq!((conflict.from, conflict.until), (1000, None));
+            let candidates: Vec<_> = conflict
+                .candidates
+                .iter()
+                .map(|candidate| {
+                    (
+                        candidate.track,
+                        candidate.tick,
+                        candidate.value.micros_per_quarter,
+                    )
+                })
+                .collect();
+            assert_eq!(candidates, [(0, 1000, 400_000), (1, 1000, 750_000)]);
+        } else {
+            assert!(conflicts.is_empty(), "{conflicts:?}");
+        }
+    }
+}
+
+fn opening_candidates<T>(values: [T; 2]) -> Vec<Candidate<T>> {
+    values
+        .into_iter()
+        .enumerate()
+        .map(|(track, value)| Candidate {
+            track,
+            track_names: [].into(),
+            tick: 0,
+            value,
+        })
+        .collect()
+}
+
+#[test]
+fn channel_state_and_rank_readings_need_one_shared_timeline() {
+    let dir = tempfile::tempdir().unwrap();
+    let (first, second) = different_clocks();
+    let tracks = [first.as_slice(), second.as_slice()];
+    for sequences in [tracks.as_slice(), &tracks[..1]] {
+        let path = write_take(
+            dir.path().join("sequences.mid"),
+            Format::Sequential,
+            sequences,
+        );
+        let take = Take::read(&path).unwrap();
+        assert_no_shared_timeline(take.programs_in(None), &path);
+        assert_no_shared_timeline(take.controllers_in(None), &path);
+        assert_no_shared_timeline(take.bends_in(None), &path);
+        assert_no_shared_timeline(take.unranked(None), &path);
+        assert_no_shared_timeline(take.channel_pressure_at(480), &path);
+    }
+
+    let path = write_take(dir.path().join("parallel.mid"), Format::Parallel, &tracks);
+    let parallel = Take::read(&path).unwrap();
+    assert_eq!(
+        parallel.programs_in(None).unwrap().programs[0].program,
+        Reading::Indeterminate {
+            candidates: opening_candidates([7, 2]),
+        }
+    );
+    assert_eq!(
+        parallel.controllers_in(None).unwrap().controllers[0].value,
+        Reading::Indeterminate {
+            candidates: opening_candidates([Some(30), Some(90)]),
+        }
+    );
+    assert_eq!(
+        parallel.bends_in(None).unwrap().bends[0].value,
+        Reading::Indeterminate {
+            candidates: opening_candidates([-128, 256]),
+        }
+    );
+    let pressure = parallel.channel_pressure_at(480).unwrap();
+    assert_eq!(
+        (
+            pressure[0].channel,
+            pressure[0].tick,
+            pressure[0].stated_from
+        ),
+        (0, 480, 0),
+    );
+    assert_eq!(
+        pressure[0].reading,
+        Reading::Indeterminate {
+            candidates: opening_candidates([18, 84]),
+        }
+    );
+    let unranked_programs: Vec<_> = parallel
+        .unranked(None)
+        .unwrap()
+        .into_iter()
+        .filter(|site| site.state == State::Program && site.against == Against::Value)
+        .map(|site| (site.track, site.against_track, site.tick, site.channel))
+        .collect();
+    assert_eq!(unranked_programs, [(0, 1, 0, Some(0)), (1, 0, 0, Some(0))]);
+
+    for (events, program, controller, bend, pressure) in [
+        (first.as_slice(), 7, 30, -128, 18),
+        (second.as_slice(), 2, 90, 256, 84),
+    ] {
+        let path = write_take(
+            dir.path().join("single.mid"),
+            Format::SingleTrack,
+            &[events],
+        );
+        let single = Take::read(&path).unwrap();
+        assert_eq!(
+            single.programs_in(None).unwrap().programs[0].program,
+            Reading::Determinate { value: program }
+        );
+        assert_eq!(
+            single.controllers_in(None).unwrap().controllers[0].value,
+            Reading::Determinate { value: controller }
+        );
+        assert_eq!(
+            single.bends_in(None).unwrap().bends[0].value,
+            Reading::Determinate { value: bend }
+        );
+        assert_eq!(
+            single.channel_pressure_at(480).unwrap()[0].reading,
+            Reading::Determinate { value: pressure }
+        );
+        assert!(single.unranked(None).unwrap().is_empty());
     }
 }
 

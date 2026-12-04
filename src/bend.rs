@@ -162,7 +162,9 @@ impl Take {
     /// A channel is reported only where the Take bends it somewhere — before
     /// the passage or inside it. Sixteen channels reporting *unstated* would be
     /// sixteen ways of saying nothing, and most Takes bend nothing at all.
+    /// Requires a shared channel space (#138).
     pub fn bends_in(&self, bars: Option<BarRange>) -> Result<Bends> {
+        self.require_shared_timeline()?;
         // Whole-Take queries have no upper endpoint; every Tick is valid. #80.
         let span = bars.map(|bars| self.bar_span(bars)).transpose()?;
         let start = span.map_or(0, |span| span.start);

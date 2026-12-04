@@ -125,12 +125,10 @@ impl ChannelEventKind {
 
 impl Take {
     /// Channel Pressure at the end of a Tick, for channels with a statement
-    /// or a Reset All Controllers. Format 2 has no shared reading.
+    /// or a Reset All Controllers. Requires a shared channel space (#138).
     pub fn channel_pressure_at(&self, tick: u32) -> Result<Vec<ChannelPressureAt>> {
+        self.require_shared_timeline()?;
         let smf = self.smf()?;
-        if smf.header.format == midly::Format::Sequential {
-            return Ok(Vec::new());
-        }
         let mut channels: [Vec<Candidate<u8>>; 16] = std::array::from_fn(|_| Vec::new());
         for (track, events) in smf.tracks.iter().enumerate() {
             let names = crate::take::track_names(events);

@@ -122,7 +122,9 @@ impl Take {
     /// Program and no notes is listed too: a switch on a silent channel is
     /// something done to the Piece. The other channels are left out rather than
     /// padded to sixteen rows of nothing.
+    /// Requires a shared channel space (#138).
     pub fn programs_in(&self, bars: Option<BarRange>) -> Result<Programs> {
+        self.require_shared_timeline()?;
         // Whole-Take queries have no upper endpoint; every Tick is valid. #80.
         let span = bars.map(|bars| self.bar_span(bars)).transpose()?;
         let start = span.map_or(0, |span| span.start);

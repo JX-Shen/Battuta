@@ -318,8 +318,9 @@ impl Take {
     ///
     /// The starting reading is what the first Tick leaves in force. Statements
     /// at that Tick still belong to the passage and count towards its extremes.
-    /// See #118.
+    /// See #118. Requires a shared channel space (#138).
     pub fn controllers_in(&self, bars: Option<BarRange>) -> Result<Controllers> {
+        self.require_shared_timeline()?;
         // Whole-Take queries have no upper endpoint; every Tick is valid. #80.
         let span = bars.map(|bars| self.bar_span(bars)).transpose()?;
         let start = span.map_or(0, |span| span.start);

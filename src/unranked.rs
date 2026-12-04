@@ -127,7 +127,9 @@ impl Take {
     /// Ticks rather than by what is in force at its start: this is about one
     /// Tick where two tracks meet, so a Tick outside the passage is not
     /// something the passage leaves open.
+    /// Requires a shared timeline (#138).
     pub fn unranked(&self, bars: Option<crate::bars::BarRange>) -> Result<Vec<Unranked>> {
+        self.require_shared_timeline()?;
         let span = bars.map(|bars| self.bar_span(bars)).transpose()?;
         let smf = self.smf()?;
         let mut stated: Vec<Stated> = Vec::new();
