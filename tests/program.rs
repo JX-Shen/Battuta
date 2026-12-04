@@ -27,6 +27,8 @@ fn states_which_program_each_channel_of_the_passage_is_on() {
     assert!(
         listing.starts_with(
             "\
+tempo at tick 0: 120 bpm (500000 us per quarter), stated at tick 0
+
 channel 0  program 40 (GM violin)
 channel 1  unstated
 channel 2  unstated
@@ -56,7 +58,10 @@ bar 2 beat 1  track 3  D2  velocity 55  duration 480  t3:c2:p38:s1440:n0
 #[test]
 fn reports_a_program_set_before_the_passage_began() {
     let listed = common::human_output(&["inspect", ORCHESTRATED, "--bars", "4:4"]);
-    let (state, _) = listed.split_once("\n\n").expect("a block, then the notes");
+    let state = listed
+        .split("\n\n")
+        .nth(1)
+        .expect("Program state after Tempo");
     assert_eq!(
         state,
         "\
@@ -77,6 +82,7 @@ fn says_where_the_passage_states_another_program() {
     assert_eq!(
         common::human_output(&["inspect", ORCHESTRATED, "--bars", "2:4"])
             .lines()
+            .skip(2)
             .take(5)
             .collect::<Vec<_>>()
             .join("\n"),
@@ -94,6 +100,9 @@ bar 3 beat 1  track 2  channel 1  program 60 (GM french horn)"
 #[test]
 fn a_program_stated_at_the_first_tick_is_the_state_it_begins_in() {
     let listed = common::human_output(&["inspect", ORCHESTRATED, "--bars", "3:4"]);
+    let (_, listed) = listed
+        .split_once("\n\n")
+        .expect("Tempo before the Program state");
     let (state, notes) = listed.split_once("\n\n").expect("a block, then the notes");
     assert_eq!(
         state,
@@ -155,6 +164,9 @@ fn agrees_with_what_play_hands_the_synthesiser() {
 #[test]
 fn a_take_that_states_no_program_is_described_as_stating_none() {
     let listed = common::human_output(&["inspect", FIXTURE, "--bars", "1:1"]);
+    let (_, listed) = listed
+        .split_once("\n\n")
+        .expect("Tempo before the Program state");
     assert!(
         listed.starts_with("no programs stated\n\n"),
         "said once, plainly: {listed}"
@@ -480,6 +492,9 @@ fn does_not_reach_a_later_statement() {
     // one that was already there.
     let listed =
         common::human_output(&["inspect", output.to_str().expect("a path"), "--bars", "1:1"]);
+    let (_, listed) = listed
+        .split_once("\n\n")
+        .expect("Tempo before the Program state");
     assert!(
         listed.starts_with("channel 0  program 40 (GM violin)\nchannel 1  program 42 (GM cello)"),
         "{listed}"

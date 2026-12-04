@@ -317,6 +317,45 @@ fn a_name_is_quoted_as_the_file_states_it() {
     );
 }
 
+#[test]
+fn a_lossy_track_name_keeps_the_original_bytes_beside_its_text() {
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    for (name, quoted, raw) in [
+        (
+            &b"\xB3\xA4\xB5\xD1"[..],
+            r#""\xB3\xA4\xB5\xD1""#,
+            json!([{"name_index": 0, "bytes": [179, 164, 181, 209]}]),
+        ),
+        (
+            &b"\xB3\xA4\xBA\xC5"[..],
+            r#""\xB3\xA4\xBA\xC5""#,
+            json!([{"name_index": 0, "bytes": [179, 164, 186, 197]}]),
+        ),
+        ("����".as_bytes(), r#""����""#, serde_json::Value::Null),
+    ] {
+        let mut events = vec![program(0, 40)];
+        events.extend(note(0, 480, 60));
+        events.push((960, TrackEventKind::Meta(MetaMessage::TrackName(b"flute"))));
+        let take = build(&dir.path().join("name.mid"), &[(Some(name), events)]);
+        let text = inspect(&take);
+        assert!(
+            text.contains(&format!("track 1 {quoted} \"flute\"")),
+            "{text}"
+        );
+        let report = payload(&["inspect", take.to_str().unwrap(), "--json"]);
+        let mut found = Vec::new();
+        track_bearing(&report, &mut found);
+        assert!(found.len() >= 3, "{report}");
+        for (track_key, row) in found {
+            assert_eq!(row[&track_key], 1);
+            assert_eq!(row[format!("{track_key}_names")], json!(["����", "flute"]));
+            assert_eq!(row[format!("{track_key}_name_bytes")], raw);
+        }
+    }
+}
+
 /// A track that states a Program, a Controller and a Bend inside Bar 1, named
 /// so the name can be looked for on every row.
 fn stating(dir: &Path, file: &str, value: u8) -> PathBuf {

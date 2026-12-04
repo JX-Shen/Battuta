@@ -188,7 +188,11 @@ pub struct RankedStatement {
     /// statement corresponds across the Takes by its track's number, and each
     /// Take names that track for itself. See #61.
     pub before_track_names: Arc<[String]>,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    pub before_track_name_bytes: Arc<[crate::TrackNameBytes]>,
     pub after_track_names: Arc<[String]>,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    pub after_track_name_bytes: Arc<[crate::TrackNameBytes]>,
     /// The statement's value in the units selected by the enclosing pair.
     pub value: i16,
     /// The Control Change number, including Channel Mode, in a statement pair.
@@ -305,6 +309,7 @@ const RESET_CONTROLLERS: [(u8, u8); 10] = [
 ];
 
 pub(crate) const RESET_BEND: i16 = 0;
+pub(crate) const RESET_PRESSURE: u8 = 0;
 
 pub(crate) fn resets_controller(number: u8) -> bool {
     RESET_CONTROLLERS.iter().any(|&(reset, _)| reset == number)
@@ -563,8 +568,8 @@ impl Channel {
                             }
                         }
                         self.bend = RESET_BEND;
-                        self.channel_pressure = 0;
-                        self.key_pressure.fill(0);
+                        self.channel_pressure = RESET_PRESSURE;
+                        self.key_pressure.fill(RESET_PRESSURE);
                     }
                     _ => unreachable!("Controller has a non-Controller operation"),
                 }
@@ -1453,10 +1458,14 @@ pub(crate) fn rank_differences(
         Participant::Statement(_) => Some(participant),
     };
     let describe = |statement: Statement, show_controller: bool| -> Result<RankedStatement> {
+        let before_names = before.names_of(statement.track)?;
+        let after_names = after.names_of(statement.track)?;
         Ok(RankedStatement {
             track: statement.track,
-            before_track_names: before.names_of(statement.track)?,
-            after_track_names: after.names_of(statement.track)?,
+            before_track_names: before_names.text,
+            before_track_name_bytes: before_names.bytes,
+            after_track_names: after_names.text,
+            after_track_name_bytes: after_names.bytes,
             value: statement.value,
             controller: if show_controller {
                 statement.controller

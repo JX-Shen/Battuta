@@ -16,7 +16,7 @@ use midly::{MetaMessage, MidiMessage, TrackEvent, TrackEventKind};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 
-mod pedal_tail;
+pub(crate) mod pedal_tail;
 
 impl Take {
     /// The Take restricted to a Bar range: that passage, and nothing else.

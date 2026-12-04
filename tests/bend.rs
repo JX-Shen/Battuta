@@ -283,6 +283,8 @@ fn a_passage_that_states_no_bend_reports_the_one_set_before_it() {
     assert_eq!(
         listing(&take, "3:4"),
         "\
+tempo at tick 1920: 120 bpm (500000 us per quarter), stated at tick 0
+
 no programs stated
 
 no controllers stated
@@ -353,6 +355,8 @@ fn a_passage_that_bends_a_channel_says_how_far_it_goes_each_way() {
     assert_eq!(
         listing(&take, "3:4"),
         "\
+tempo at tick 1920: 120 bpm (500000 us per quarter), stated at tick 0
+
 no programs stated
 
 no controllers stated
@@ -525,6 +529,8 @@ fn a_take_that_bends_nothing_prints_no_bend_block() {
     assert_eq!(
         common::human_output(&["inspect", common::FIXTURE, "--bars", "7:8"]),
         "\
+tempo at tick 8640: 60 bpm (1000000 us per quarter), stated at tick 0
+
 no programs stated
 
 no controllers stated

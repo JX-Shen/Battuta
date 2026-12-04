@@ -11,6 +11,8 @@ pub struct Candidate<T> {
     /// The names that track states, in written order; empty where it states
     /// none. See #61.
     pub track_names: Arc<[String]>,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    pub track_name_bytes: Arc<[crate::TrackNameBytes]>,
     pub tick: u32,
     pub value: T,
 }
@@ -55,6 +57,7 @@ impl<T> Reading<T> {
                     .map(|candidate| Candidate {
                         track: candidate.track,
                         track_names: candidate.track_names,
+                        track_name_bytes: candidate.track_name_bytes,
                         tick: candidate.tick,
                         value: f(candidate.value),
                     })
@@ -113,6 +116,7 @@ impl<T> UnrankedSpan<T> {
                 .map(|candidate| Candidate {
                     track: candidate.track,
                     track_names: candidate.track_names,
+                    track_name_bytes: candidate.track_name_bytes,
                     tick: candidate.tick,
                     value: f(candidate.value),
                 })
@@ -138,6 +142,7 @@ impl<T> UnrankedComparison<T> {
                 .map(|candidate| Candidate {
                     track: candidate.track,
                     track_names: candidate.track_names,
+                    track_name_bytes: candidate.track_name_bytes,
                     tick: candidate.tick,
                     value: f(candidate.value),
                 })

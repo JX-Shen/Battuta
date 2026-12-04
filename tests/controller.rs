@@ -40,6 +40,8 @@ fn states_what_each_channel_of_the_passage_holds() {
     assert_eq!(
         common::human_output(&["inspect", take.to_str().expect("a path"), "--bars", "3:4"]),
         "\
+tempo at tick 2880: 120 bpm (500000 us per quarter), stated at tick 0
+
 no programs stated
 
 channel 0  CC11 (expression controller)  100
@@ -68,6 +70,8 @@ fn says_when_the_passage_holds_nothing_for_any_controller() {
     assert_eq!(
         common::human_output(&["inspect", common::FIXTURE, "--bars", "5:6"]),
         "\
+tempo at tick 5760: 60 bpm (1000000 us per quarter), stated at tick 0
+
 no programs stated
 
 no controllers stated
@@ -114,6 +118,8 @@ fn lists_every_place_the_passage_states_a_controller() {
     assert_eq!(
         common::human_output(&["inspect", take.to_str().expect("a path"), "--bars", "2:2"]),
         "\
+tempo at tick 1440: 120 bpm (500000 us per quarter), stated at tick 0
+
 no programs stated
 
 channel 0  CC11 (expression controller)  40  lowest 40 at bar 2 beat 1, peak 100 at bar 2 beat 3+360
@@ -159,6 +165,8 @@ fn states_where_the_passages_highest_value_falls() {
     assert_eq!(
         common::human_output(&["inspect", take.to_str().expect("a path"), "--bars", "2:2"]),
         "\
+tempo at tick 1440: 120 bpm (500000 us per quarter), stated at tick 0
+
 no programs stated
 
 channel 0  CC11 (expression controller)  40  lowest 40 at bar 2 beat 1, peak 100 at bar 2 beat 3
@@ -205,6 +213,8 @@ fn says_unstated_for_a_controller_the_passage_names_and_nothing_set() {
     assert_eq!(
         common::human_output(&["inspect", take.to_str().expect("a path"), "--bars", "3:4"]),
         "\
+tempo at tick 2880: 120 bpm (500000 us per quarter), stated at tick 0
+
 no programs stated
 
 channel 0  CC64 (damper pedal on/off (sustain))  unstated  peak 127 at bar 3 beat 2, lowest 0 at bar 4 beat 1
@@ -374,10 +384,15 @@ fn never_mentions_a_channel_mode_message() {
     assert_eq!(
         common::human_output(&["inspect", common::EXPRESSIVE, "--bars", "4:4"]),
         "\
+tempo at tick 4320: 120 bpm (500000 us per quarter), stated at tick 0
+
 no programs stated
 
 channel 0  CC11 (expression controller)          100
 channel 1  CC64 (damper pedal on/off (sustain))  0
+
+bar 4 beat 1  track 1  channel 0  C5 release velocity 0 → D5 strike
+bar 4 beat 1  track 3  channel 2  G2 release velocity 0 → G2 strike
 
 bar 4 beat 1  track 1  D5  velocity 70  duration 1440  t1:c0:p74:s4320:n0
 bar 4 beat 1  track 2  F4  velocity 60  duration 480   t2:c1:p65:s4320:n0
@@ -646,6 +661,8 @@ fn names_a_controller_the_way_midis_own_table_does() {
     assert_eq!(
         common::human_output(&["inspect", take.to_str().expect("a path"), "--bars", "2:2"]),
         "\
+tempo at tick 1440: 120 bpm (500000 us per quarter), stated at tick 0
+
 no programs stated
 
 channel 0  CC11 (expression controller)  40
@@ -698,6 +715,8 @@ fn trims_a_cross_reference_and_an_alias_and_nothing_else() {
     assert_eq!(
         common::human_output(&["inspect", take.to_str().expect("a path"), "--bars", "2:2"]),
         "\
+tempo at tick 1440: 120 bpm (500000 us per quarter), stated at tick 0
+
 no programs stated
 
 channel 0  CC7 (channel volume)                             90

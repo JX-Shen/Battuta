@@ -132,12 +132,13 @@ use std::path::PathBuf;
 /// otherwise empty comparison reports no determinate differences and states
 /// that some content was not compared.
 ///
-/// Conflicting cross-track Program, Controller, Tempo and Bend values are excluded from value comparison
-/// until a determinate overwrite. Their intervals and candidate sources appear
+/// Conflicting cross-track values persist until a determinate overwrite.
+/// Their intervals and candidate sources appear
 /// under `unranked_programs`, `unranked_controllers`, `unranked_tempos` and
-/// `unranked_bends` in JSON. A known Tempo compared with unresolved candidates
-/// is also reported in `tempo_candidate_differences`. It carries both readings
-/// and says whether the known value differs from every candidate.
+/// `unranked_bends` in JSON. `tempo_candidate_differences` and
+/// `controller_candidate_differences` carry both readings when candidates
+/// participate in the comparison. They mark a definite difference where
+/// the possibilities on the two sides have no value in common.
 /// Channel-state/strike sites appear separately under
 /// `unranked_state_sites`. Determinate differences elsewhere remain reported.
 /// A Controller candidate whose `value` is null is a Reset All Controllers:
@@ -189,6 +190,8 @@ use std::path::PathBuf;
 /// so they carry `before_track_names` and `after_track_names` instead (and the
 /// site `before_against_track_names` and `after_against_track_names`). Each is
 /// a list in written order, empty where the track states none.
+/// Invalid UTF-8 names appear as byte escapes in text. JSON includes the
+/// original bytes of those names beside their lossy strings.
 ///
 /// The two Takes must count the same number of Ticks to the quarter note. Ticks
 /// are the truth here and are never converted, so Takes at two denominations

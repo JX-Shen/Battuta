@@ -197,6 +197,188 @@ fn the_first_tick_counts_a_bend_before_the_continuing_reading() {
 }
 
 #[test]
+fn a_reset_inside_the_passage_counts_as_a_bend_extreme() {
+    use serde_json::{json, Value};
+
+    let dir = tempfile::tempdir().unwrap();
+    for reset in [false, true] {
+        let mut events = vec![common::pitch_bend(480, -4096)];
+        if reset {
+            events.push(common::control_change(2400, 121, 0));
+        }
+        let path = common::build_take_setting(
+            &dir.path().join("recentre.mid"),
+            480,
+            &[(0, 4, 4)],
+            &events,
+            &[(2016, 1104, 60)],
+        );
+        let args = ["inspect", path.to_str().unwrap(), "--bars", "2:2"];
+        let report: Value =
+            serde_json::from_str(&common::json_output(&[&args[..], &["--json"]].concat())).unwrap();
+        assert_eq!(report["stated_bends"], json!([]));
+        assert_eq!(
+            report["bends"][0]["extremes"]["furthest_up"],
+            if reset { 0 } else { -4096 }
+        );
+        let text = common::human_output(&args);
+        assert_eq!(text.contains("0 at bar 2 beat 2"), reset, "{text}");
+        assert!(!text.contains("-4096 at bar"), "{text}");
+    }
+}
+
+#[test]
+fn the_first_tick_distinguishes_a_lone_reset_from_a_bend() {
+    use serde_json::{json, Value};
+
+    let dir = tempfile::tempdir().unwrap();
+    for (opening, kind, is_reset) in [
+        (
+            common::control_change(1920, 121, 0),
+            "reset_all_controllers",
+            true,
+        ),
+        (common::pitch_bend(1920, 0), "bend", false),
+    ] {
+        let pressure = (
+            480,
+            midly::TrackEventKind::Midi {
+                channel: 0.into(),
+                message: midly::MidiMessage::ChannelAftertouch { vel: 100.into() },
+            },
+        );
+        let path = common::build_take_setting(
+            &dir.path().join("opening.mid"),
+            480,
+            &[(0, 4, 4)],
+            &[pressure, opening],
+            &[(2040, 840, 60)],
+        );
+        let args = ["inspect", path.to_str().unwrap(), "--bars", "2:2"];
+        let report: Value =
+            serde_json::from_str(&common::json_output(&[&args[..], &["--json"]].concat())).unwrap();
+        assert_eq!(
+            report["bends"][0]["value"],
+            json!({"kind": "determinate", "value": 0})
+        );
+        assert_eq!(report["first_tick_events"][0]["events"][0]["kind"], kind);
+        let text = common::human_output(&args);
+        assert_eq!(text.contains("Reset All Controllers"), is_reset, "{text}");
+    }
+}
+
+#[test]
+fn the_first_tick_keeps_relative_steps_and_collapses_controller_restatements() {
+    use common::control_change;
+    use serde_json::Value;
+
+    let dir = tempfile::tempdir().unwrap();
+    for number in [96, 97] {
+        for count in [1, 2] {
+            let mut events = vec![
+                control_change(0, 101, 0),
+                control_change(0, 100, 2),
+                control_change(0, 6, 64),
+            ];
+            events.extend(std::iter::repeat_n(control_change(1920, number, 0), count));
+            events.extend([control_change(1920, 11, 80), control_change(1920, 11, 80)]);
+            let path = common::build_take_setting(
+                &dir.path().join("steps.mid"),
+                480,
+                &[(0, 4, 4)],
+                &events,
+                &[(2040, 840, 60)],
+            );
+            let args = ["inspect", path.to_str().unwrap(), "--bars", "2:2"];
+            let report: Value =
+                serde_json::from_str(&common::json_output(&[&args[..], &["--json"]].concat()))
+                    .unwrap();
+            assert_eq!(
+                report["first_tick_events"][0]["events"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                count + 2
+            );
+            let text = common::human_output(&args);
+            assert_eq!(
+                text.matches(&format!("CC{number}=0")).count(),
+                count,
+                "{text}"
+            );
+            assert_eq!(text.matches("CC11=80").count(), 1, "{text}");
+        }
+    }
+}
+
+#[test]
+fn the_first_tick_preserves_written_release_for_paired_and_unpaired_notes() {
+    use midly::{MidiMessage, TrackEventKind};
+    use serde_json::{json, Value};
+
+    let dir = tempfile::tempdir().unwrap();
+    for (release, expected, wording) in [
+        (
+            MidiMessage::NoteOff {
+                key: 60.into(),
+                vel: 0.into(),
+            },
+            json!({"kind": "note_off", "velocity": 0}),
+            "C4 release velocity 0",
+        ),
+        (
+            MidiMessage::NoteOff {
+                key: 60.into(),
+                vel: 73.into(),
+            },
+            json!({"kind": "note_off", "velocity": 73}),
+            "C4 release velocity 73",
+        ),
+        (
+            MidiMessage::NoteOn {
+                key: 60.into(),
+                vel: 0.into(),
+            },
+            json!({"kind": "velocity_zero_note_on"}),
+            "C4 release velocity-0 NoteOn",
+        ),
+    ] {
+        for paired in [false, true] {
+            let mut events = Vec::new();
+            if paired {
+                events.push(common::strike(1440, 60));
+            }
+            events.push((
+                1920,
+                TrackEventKind::Midi {
+                    channel: 0.into(),
+                    message: release,
+                },
+            ));
+            let path = common::build_take_setting(
+                &dir.path().join("release.mid"),
+                480,
+                &[(0, 4, 4)],
+                &events,
+                &[(2040, 840, 62)],
+            );
+            let args = ["inspect", path.to_str().unwrap(), "--bars", "2:2"];
+            let report: Value =
+                serde_json::from_str(&common::json_output(&[&args[..], &["--json"]].concat()))
+                    .unwrap();
+            assert_eq!(
+                report["first_tick_events"][0]["events"][0],
+                json!({
+                    "channel": 0, "kind": "release", "pitch": 60, "release": expected,
+                })
+            );
+            let text = common::human_output(&args);
+            assert!(text.contains(wording), "{text}");
+        }
+    }
+}
+
+#[test]
 fn lists_every_note_with_an_identity() {
     let json = common::inspect_json(std::path::Path::new(FIXTURE));
     let notes = common::notes(&json);
@@ -543,6 +725,8 @@ fn lists_a_passage_by_bar_beat_and_note_name() {
     assert_eq!(
         common::human_output(&["inspect", FIXTURE, "--bars", "5:6"]),
         "\
+tempo at tick 5760: 60 bpm (1000000 us per quarter), stated at tick 0
+
 no programs stated
 
 no controllers stated
@@ -680,7 +864,7 @@ fn says_when_a_passage_holds_no_notes() {
     );
     assert_eq!(
         common::human_output(&["inspect", take.to_str().expect("a path"), "--bars", "2:2"]),
-        "no notes start in this passage\n"
+        "tempo at tick 1920: 120 bpm (500000 us per quarter), stated at tick 0\n\nno notes start in this passage\n"
     );
 }
 
@@ -700,6 +884,8 @@ fn counts_a_note_sounding_through_a_passage_no_note_starts_in() {
     assert_eq!(
         common::human_output(&["inspect", take.to_str().expect("a path"), "--bars", "2:2"]),
         "\
+tempo at tick 1440: 120 bpm (500000 us per quarter), stated at tick 0
+
 1 note started earlier sounds into this passage, not listed
 no notes start in this passage
 "
@@ -727,9 +913,13 @@ fn counts_the_notes_sounding_into_a_passage_beside_the_ones_listed() {
     assert_eq!(
         common::human_output(&["inspect", take.to_str().expect("a path"), "--bars", "2:2"]),
         "\
+tempo at tick 1920: 120 bpm (500000 us per quarter), stated at tick 0
+
 no programs stated
 
 no controllers stated
+
+bar 2 beat 1  track 1  channel 0  E4 release velocity 0
 
 2 notes started earlier sound into this passage, not listed
 bar 2 beat 2  track 1  D4  velocity 64  duration 240  t1:c0:p62:s2400:n0
@@ -737,7 +927,7 @@ bar 2 beat 2  track 1  D4  velocity 64  duration 240  t1:c0:p62:s2400:n0
     );
 }
 
-/// Where nothing sounds into the passage, nothing is added. The E4 released at
+/// Where nothing sounds into the passage, there is no held-in count. The E4 released at
 /// Bar 2's first Tick is the edge: it has stopped sounding as the passage
 /// begins.
 #[test]
@@ -752,9 +942,13 @@ fn says_nothing_more_when_no_note_sounds_into_a_passage() {
     assert_eq!(
         common::human_output(&["inspect", take.to_str().expect("a path"), "--bars", "2:2"]),
         "\
+tempo at tick 1920: 120 bpm (500000 us per quarter), stated at tick 0
+
 no programs stated
 
 no controllers stated
+
+bar 2 beat 1  track 1  channel 0  E4 release velocity 0
 
 bar 2 beat 2  track 1  D4  velocity 64  duration 240  t1:c0:p62:s2400:n0
 "
@@ -797,6 +991,72 @@ fn carries_the_count_of_notes_sounding_into_a_passage_in_json() {
     ]))
     .expect("inspect --json is JSON");
     assert_eq!(opening["held_in"], 0);
+}
+
+#[test]
+fn held_in_reads_the_voice_at_the_opening_instead_of_the_written_duration() {
+    use common::control_change;
+    use serde_json::Value;
+
+    let dir = tempfile::tempdir().unwrap();
+    for (settings, duration, held) in [
+        (
+            vec![control_change(1200, 64, 127), control_change(2200, 64, 0)],
+            480,
+            1,
+        ),
+        (vec![control_change(1200, 64, 0)], 480, 0),
+        (vec![control_change(1680, 120, 0)], 1200, 0),
+        (vec![], 1200, 1),
+    ] {
+        let take = common::build_take_setting(
+            &dir.path().join("voice.mid"),
+            480,
+            &[(0, 4, 4)],
+            &settings,
+            &[(960, duration, 60), (2400, 240, 62)],
+        );
+        let args = ["inspect", take.to_str().unwrap(), "--bars", "2:2"];
+        let json: Value =
+            serde_json::from_str(&common::json_output(&[&args[..], &["--json"]].concat())).unwrap();
+        assert_eq!(json["held_in"], held);
+        assert_eq!(json["notes"].as_array().unwrap().len(), 1);
+        assert_eq!(json["notes"][0]["pitch"], 62);
+        let text = common::human_output(&args);
+        assert_eq!(
+            text.contains("1 note started earlier sounds into this passage"),
+            held == 1,
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn held_in_preserves_an_unordered_damper_and_release() {
+    use common::control_change;
+    use serde_json::{json, Value};
+
+    let dir = tempfile::tempdir().unwrap();
+    let take = common::build_take_stating_apart(
+        &dir.path().join("unranked.mid"),
+        480,
+        &[(0, 4, 4)],
+        &[control_change(1440, 64, 127)],
+        &[(960, 480, 60), (2400, 240, 62)],
+    );
+    let args = ["inspect", take.to_str().unwrap(), "--bars", "2:2"];
+    let report: Value =
+        serde_json::from_str(&common::json_output(&[&args[..], &["--json"]].concat())).unwrap();
+    assert_eq!(report["held_in"], 0);
+    assert_eq!(
+        report["held_in_indeterminate"],
+        json!(["t1:c0:p60:s960:n0"])
+    );
+    let text = common::human_output(&args);
+    assert!(
+        text.contains("may still be sounding: t1:c0:p60:s960:n0"),
+        "{text}"
+    );
 }
 
 // #80: the large absolute Tick is reached with legal 28-bit MIDI deltas.

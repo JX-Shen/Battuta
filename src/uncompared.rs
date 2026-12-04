@@ -68,7 +68,11 @@ pub enum NotComparedLocation {
     UnpairedRelease {
         track: usize,
         before_track_names: Arc<[String]>,
+        #[serde(skip_serializing_if = "<[_]>::is_empty")]
+        before_track_name_bytes: Arc<[crate::TrackNameBytes]>,
         after_track_names: Arc<[String]>,
+        #[serde(skip_serializing_if = "<[_]>::is_empty")]
+        after_track_name_bytes: Arc<[crate::TrackNameBytes]>,
         tick: u32,
         channel: u8,
         message: ReleaseMessage,
@@ -78,14 +82,22 @@ pub enum NotComparedLocation {
     SysExOrder {
         track: usize,
         before_track_names: Arc<[String]>,
+        #[serde(skip_serializing_if = "<[_]>::is_empty")]
+        before_track_name_bytes: Arc<[crate::TrackNameBytes]>,
         after_track_names: Arc<[String]>,
+        #[serde(skip_serializing_if = "<[_]>::is_empty")]
+        after_track_name_bytes: Arc<[crate::TrackNameBytes]>,
         tick: u32,
     },
     WrittenOrder {
         kind: Uncompared,
         track: usize,
         before_track_names: Arc<[String]>,
+        #[serde(skip_serializing_if = "<[_]>::is_empty")]
+        before_track_name_bytes: Arc<[crate::TrackNameBytes]>,
         after_track_names: Arc<[String]>,
+        #[serde(skip_serializing_if = "<[_]>::is_empty")]
+        after_track_name_bytes: Arc<[crate::TrackNameBytes]>,
         tick: u32,
         #[serde(skip_serializing_if = "Option::is_none")]
         channel: Option<u8>,
@@ -211,11 +223,13 @@ pub(crate) fn not_compared(
         .chain(split_sysex_changes(before_smf, after_smf))
         .collect::<std::collections::BTreeSet<_>>()
     {
-        let [before_track_names, after_track_names] = names_at(track);
+        let [before_names, after_names] = names_at(track);
         sysex_locations.push(NotComparedLocation::SysExOrder {
             track,
-            before_track_names,
-            after_track_names,
+            before_track_names: before_names.text,
+            before_track_name_bytes: before_names.bytes,
+            after_track_names: after_names.text,
+            after_track_name_bytes: after_names.bytes,
             tick,
         });
     }
@@ -230,15 +244,17 @@ pub(crate) fn not_compared(
 
     let mut written_locations = BTreeMap::<_, Vec<_>>::new();
     for (track, site) in written_order_changes(before_smf, after_smf) {
-        let [before_track_names, after_track_names] = names_at(track);
+        let [before_names, after_names] = names_at(track);
         written_locations
             .entry(site.kind)
             .or_default()
             .push(NotComparedLocation::WrittenOrder {
                 kind: site.kind,
                 track,
-                before_track_names,
-                after_track_names,
+                before_track_names: before_names.text,
+                before_track_name_bytes: before_names.bytes,
+                after_track_names: after_names.text,
+                after_track_name_bytes: after_names.bytes,
                 tick: site.tick,
                 channel: site.channel,
                 pitch: site.pitch,
@@ -420,7 +436,7 @@ fn events<'a>(smf: &midly::Smf<'a>, notes: &[Note]) -> HashMap<Uncompared, Event
 fn unpaired_release_locations<'a>(
     before: Option<&Events<'a>>,
     after: Option<&Events<'a>>,
-    names_at: &mut impl FnMut(usize) -> [Arc<[String]>; 2],
+    names_at: &mut impl FnMut(usize) -> [crate::take::TrackNames; 2],
 ) -> Vec<NotComparedLocation> {
     let mut locations = BTreeMap::new();
     for (side, events) in [before, after].into_iter().enumerate() {
@@ -438,11 +454,13 @@ fn unpaired_release_locations<'a>(
         .into_iter()
         .filter(|(_, [before, after])| before != after)
         .map(|((track, tick, channel, message), [before, after])| {
-            let [before_track_names, after_track_names] = names_at(track);
+            let [before_names, after_names] = names_at(track);
             NotComparedLocation::UnpairedRelease {
                 track,
-                before_track_names,
-                after_track_names,
+                before_track_names: before_names.text,
+                before_track_name_bytes: before_names.bytes,
+                after_track_names: after_names.text,
+                after_track_name_bytes: after_names.bytes,
                 tick,
                 channel,
                 message,

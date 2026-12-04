@@ -848,3 +848,116 @@ fn inspect_warns_about_final_tempo_disagreements_at_a_tick() {
         );
     }
 }
+
+#[test]
+fn inspect_reads_the_tempo_in_force_when_a_passage_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    for (tick, micros, bpm) in [(480, 600_000, 100), (480, 750_000, 80), (960, 750_000, 80)] {
+        let path = take(
+            dir.path(),
+            "opening-tempo.mid",
+            "tempo",
+            &[(0, 500_000), (tick, micros)],
+            &[],
+        );
+        let args = ["inspect", path.to_str().unwrap(), "--bars", "2:2"];
+        let report = output(&[&args[..], &["--json"]].concat());
+        assert_eq!(
+            report["tempo_at"],
+            json!({
+                "tick": 960,
+                "stated_from": tick,
+                "kind": "determinate",
+                "value": {"micros_per_quarter": micros, "bpm": bpm as f64},
+            })
+        );
+        assert_eq!(
+            report["stated_tempos"].as_array().unwrap().len(),
+            usize::from(tick == 960)
+        );
+        let text = common::human_output(&args);
+        assert!(
+            text.contains(&format!(
+                "tempo at tick 960: {bpm} bpm ({micros} us per quarter), stated at tick {tick}"
+            )),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn inspect_reads_inherited_channel_pressure_and_orders_resets_at_the_opening() {
+    let dir = tempfile::tempdir().unwrap();
+    let pressure = |tick, value: u8| {
+        (
+            tick,
+            TrackEventKind::Midi {
+                channel: 0.into(),
+                message: MidiMessage::ChannelAftertouch { vel: value.into() },
+            },
+        )
+    };
+    for (first, expected, stated_from, at_opening) in [
+        (100, 100, 840, vec![]),
+        (42, 42, 840, vec![]),
+        (
+            100,
+            0,
+            960,
+            vec![pressure(960, 73), common::control_change(960, 121, 0)],
+        ),
+        (
+            100,
+            73,
+            960,
+            vec![common::control_change(960, 121, 0), pressure(960, 73)],
+        ),
+    ] {
+        let path = take(dir.path(), "pressure.mid", "tempo", &[(0, 500_000)], &[]);
+        let mut statements = vec![pressure(840, first)];
+        statements.extend(at_opening);
+        append_track(&path, &statements);
+        let args = ["inspect", path.to_str().unwrap(), "--bars", "2:2"];
+        let report = output(&[&args[..], &["--json"]].concat());
+        assert_eq!(
+            report["channel_pressure_at"],
+            json!([{
+                "channel": 0, "tick": 960, "stated_from": stated_from, "kind": "determinate", "value": expected,
+            }])
+        );
+        let text = common::human_output(&args);
+        assert!(
+            text.lines().any(|line| line.contains("channel 0")
+                && line.contains(&format!(
+                    "pressure {expected}, stated at tick {stated_from}"
+                ))),
+            "{text}"
+        );
+    }
+
+    let path = take(
+        dir.path(),
+        "unranked-pressure.mid",
+        "tempo",
+        &[(0, 500_000)],
+        &[],
+    );
+    append_track(&path, &[pressure(840, 100)]);
+    append_track(&path, &[common::control_change(840, 121, 0)]);
+    let args = ["inspect", path.to_str().unwrap(), "--bars", "2:2"];
+    let report = output(&[&args[..], &["--json"]].concat());
+    assert_eq!(
+        report["channel_pressure_at"],
+        json!([{
+            "channel": 0, "tick": 960, "stated_from": 840, "kind": "indeterminate", "candidates": [
+                {"track": 3, "track_names": [], "tick": 840, "value": 100},
+                {"track": 4, "track_names": [], "tick": 840, "value": 0},
+            ],
+        }])
+    );
+    let text = common::human_output(&args);
+    assert!(
+        text.contains("100 from track 3 at tick 840; 0 from track 4 at tick 840"),
+        "{text}"
+    );
+}

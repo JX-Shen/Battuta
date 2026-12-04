@@ -379,6 +379,70 @@ length          5760 ticks (0:06.00; bars need one time signature throughout)
     assert_eq!(info["time_signature_changes"], 1);
 }
 
+#[test]
+fn simultaneous_time_signatures_do_not_read_as_a_change() {
+    use midly::{MetaMessage, TrackEventKind};
+    use serde_json::{json, Value};
+
+    let dir = tempfile::tempdir().unwrap();
+    let signature = |tick, beats| {
+        (
+            tick,
+            TrackEventKind::Meta(MetaMessage::TimeSignature(beats, 2, 24, 8)),
+        )
+    };
+    for (track_1, track_2, next_tick, conflict, changes) in [
+        (3, 4, 0, true, 0),
+        (4, 3, 0, true, 0),
+        (3, 3, 0, false, 0),
+        (3, 4, 480, false, 1),
+    ] {
+        let path = common::build_state_tracks(
+            &dir.path().join("signatures.mid"),
+            &[
+                vec![common::tempo(0, 500_000)],
+                vec![signature(0, track_1)],
+                vec![signature(next_tick, track_2)],
+            ],
+        );
+        let report = common::info_json(&path);
+        assert_eq!(report["time_signature_stated_from"], 0);
+        assert_eq!(report["time_signature_changes"], changes);
+        let text = common::human_output(&["info", path.to_str().unwrap()]);
+        if conflict {
+            assert_eq!(report["time_signature"], Value::Null);
+            assert_eq!(
+                report["time_signature_conflicts"],
+                json!([{
+                    "from": 0,
+                    "until": null,
+                    "candidates": [
+                        {"track": 1, "track_names": [], "tick": 0, "value": {"numerator": track_1, "denominator": 4}},
+                        {"track": 2, "track_names": [], "tick": 0, "value": {"numerator": track_2, "denominator": 4}},
+                    ],
+                }])
+            );
+            assert!(text.contains("time signature  indeterminate"), "{text}");
+            assert!(
+                text.contains(&format!("{track_1}/4 from track 1 at tick 0")),
+                "{text}"
+            );
+            assert!(
+                text.contains(&format!("{track_2}/4 from track 2 at tick 0")),
+                "{text}"
+            );
+        } else {
+            assert_eq!(
+                report["time_signature"],
+                json!({"numerator": track_1, "denominator": 4})
+            );
+            assert_eq!(report["time_signature_conflicts"], json!([]));
+        }
+        assert_eq!(text.contains("then 1 change"), changes == 1, "{text}");
+        assert_eq!(report["length_bars"].is_u64(), !conflict && changes == 0);
+    }
+}
+
 /// A Take whose only time signature arrives at Bar 3 of what would be 3/4 states
 /// exactly one, so "bars need one stated time signature" is false of it: the
 /// row says the opening is unstated and the length line says what is missing.

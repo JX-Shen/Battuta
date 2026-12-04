@@ -31,9 +31,9 @@ mod track;
 pub mod uncompared;
 pub mod unranked;
 
-pub use bars::{BarLines, BarPositions, BarRange, Position, TickSpan};
+pub use bars::{BarLines, BarPositions, BarRange, HeldVoices, Position, TickSpan};
 pub use bend::{Bend, BendExtremes, Bends, StatedBend};
-pub use channel_event::{ChannelEvent, ChannelEventKind, TrackChannelEvents};
+pub use channel_event::{ChannelEvent, ChannelEventKind, ChannelPressureAt, TrackChannelEvents};
 pub use combine::{
     combine, Combined, Conflict, Demand, DisclosedSite, Field, FieldChange, NoEffect,
     OrderContradiction, TrackEnd,
@@ -56,7 +56,7 @@ pub use rank::{RankDisagreement, RankedPairKind, UnrankedSite};
 pub use reading::{Candidate, Reading, UnrankedComparison, UnrankedSpan};
 pub use render::{Attribution, Rendering};
 pub use rig::{Audition, Rig};
-pub use take::{Info, NoBars, StatedTempo, Take, Tempo, TimeSignature};
+pub use take::{Info, NoBars, StatedTempo, Take, Tempo, TimeSignature, TrackNameBytes};
 pub use temporary::clean_up_on_signals;
 pub use uncompared::{Counted, NotCompared, NotComparedLocation, ReleaseMessage, Uncompared};
 pub use unranked::{Against, State, Unranked};

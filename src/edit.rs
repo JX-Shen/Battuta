@@ -1050,6 +1050,7 @@ fn channel_timelines(by_track: &[Vec<Stated>]) -> BTreeMap<Statement, Timeline<O
                 Candidate {
                     track,
                     track_names: Vec::new().into(),
+                    track_name_bytes: Default::default(),
                     tick: state.tick,
                     value: (!reset).then_some(state.value),
                 },

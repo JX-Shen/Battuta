@@ -144,19 +144,33 @@ pub fn pitch(pitch: u8) -> String {
 /// mark or a control character inside a name is escaped rather than allowed to
 /// end the quotation or break the row. Only ever beside a track's number, never
 /// on a channel's row. See #61.
-pub fn track(number: usize, names: &[String]) -> String {
+fn track(number: usize, names: &[String], bytes: &[battuta::TrackNameBytes]) -> String {
     match names {
         [] => format!("track {number}"),
-        names => format!("track {number} {}", quoted(names)),
+        names => format!("track {number} {}", quoted(names, bytes)),
     }
 }
 
 /// Every name a track states, each quoted, in written order: `"Violin" "Vln I"`.
 /// The one place a track's names are quoted (#61).
-fn quoted(names: &[String]) -> String {
+fn quoted(names: &[String], bytes: &[battuta::TrackNameBytes]) -> String {
+    use std::fmt::Write as _;
+    let mut bytes = bytes.iter().peekable();
     names
         .iter()
-        .map(|name| format!("{name:?}"))
+        .enumerate()
+        .map(|(index, name)| {
+            if let Some(raw) = bytes.next_if(|raw| raw.name_index == index) {
+                let mut escaped = String::from("\"");
+                for byte in &raw.bytes {
+                    let _ = write!(escaped, "\\x{byte:02X}");
+                }
+                escaped.push('"');
+                escaped
+            } else {
+                format!("{name:?}")
+            }
+        })
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -183,7 +197,7 @@ pub fn names(readings: &Readings, note: &Note, among: usize) -> Vec<String> {
     }
     vec![
         at(readings, note.start),
-        track(note.track, &note.track_names),
+        track(note.track, &note.track_names, &note.track_name_bytes),
         channel(note.channel),
         called,
     ]
@@ -209,23 +223,27 @@ pub fn listed(
     note: &Note,
     release: Option<battuta::note::NoteRelease>,
 ) -> Vec<String> {
-    use battuta::note::NoteRelease;
-
     let mut row = vec![
         at(readings, note.start),
-        track(note.track, &note.track_names),
+        track(note.track, &note.track_names, &note.track_name_bytes),
         pitch(note.pitch),
     ];
     let [velocity, mut duration] = struck(note);
-    match release {
-        Some(NoteRelease::NoteOff { velocity }) => {
-            duration.push_str(&format!(", release velocity {velocity}"));
-        }
-        Some(NoteRelease::VelocityZeroNoteOn) => duration.push_str(", release velocity-0 NoteOn"),
-        _ => {}
+    if let Some(release) = release.and_then(release_reading) {
+        duration.push_str(", ");
+        duration.push_str(&release);
     }
     row.extend([velocity, duration]);
     row
+}
+
+fn release_reading(release: battuta::note::NoteRelease) -> Option<String> {
+    use battuta::note::NoteRelease;
+    match release {
+        NoteRelease::NoteOff { velocity } => Some(format!("release velocity {velocity}")),
+        NoteRelease::VelocityZeroNoteOn => Some("release velocity-0 NoteOn".to_string()),
+        _ => None,
+    }
 }
 
 fn struck(note: &Note) -> [String; 2] {
@@ -243,6 +261,15 @@ pub fn held_in(count: usize) -> String {
     } else {
         format!("{count} notes started earlier sound into this passage, not listed")
     }
+}
+
+pub fn held_in_indeterminate(notes: &[battuta::NoteId]) -> String {
+    let notes = notes
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("earlier notes may still be sounding: {notes}")
 }
 
 /// Print rows as columns, each as wide as the widest thing in it.
@@ -405,13 +432,20 @@ pub fn rank_difference(difference: &battuta::RankDisagreement) -> String {
 }
 
 /// One track named by both Takes (#61).
-fn track_in_both(number: usize, before: &[String], after: &[String]) -> String {
+fn track_in_both(
+    number: usize,
+    before: (&[String], &[battuta::TrackNameBytes]),
+    after: (&[String], &[battuta::TrackNameBytes]),
+) -> String {
     if before == after {
-        track(number, before)
+        track(number, before.0, before.1)
     } else {
-        let names = |names: &[String]| match names {
-            [] => "unnamed".to_string(),
-            names => quoted(names),
+        let names = |(names, bytes): (&[String], &[battuta::TrackNameBytes])| {
+            if names.is_empty() {
+                "unnamed".to_string()
+            } else {
+                quoted(names, bytes)
+            }
         };
         format!("track {number} {} -> {}", names(before), names(after))
     }
@@ -420,8 +454,14 @@ fn track_in_both(number: usize, before: &[String], after: &[String]) -> String {
 fn rank_statement(statement: &battuta::rank::RankedStatement, label: &str) -> String {
     let named = track_in_both(
         statement.track,
-        &statement.before_track_names,
-        &statement.after_track_names,
+        (
+            &statement.before_track_names,
+            &statement.before_track_name_bytes,
+        ),
+        (
+            &statement.after_track_names,
+            &statement.after_track_name_bytes,
+        ),
     );
     let key = if matches!(
         statement.kind,
@@ -605,7 +645,11 @@ pub fn state_candidates<T>(
             format!(
                 "{} from {} at tick {}",
                 format(&candidate.value),
-                track(candidate.track, &candidate.track_names),
+                track(
+                    candidate.track,
+                    &candidate.track_names,
+                    &candidate.track_name_bytes
+                ),
                 candidate.tick
             )
         })
@@ -623,7 +667,11 @@ pub fn tempo_value(tempo: &battuta::Tempo) -> String {
 pub fn stated_tempo(statement: &battuta::StatedTempo) -> Vec<String> {
     vec![
         format!("tick {}", statement.tick),
-        track(statement.track, &statement.track_names),
+        track(
+            statement.track,
+            &statement.track_names,
+            &statement.track_name_bytes,
+        ),
         "tempo".to_string(),
         tempo_value(&statement.tempo),
     ]
@@ -691,7 +739,7 @@ pub fn unranked_comparison<T>(
 ///
 /// The signed value, never converted to semitones. Any range stated through
 /// RPN 0 stays in the Controller reading. See #44.
-pub fn bend(readings: &Readings, held: &battuta::Bend, inside: bool) -> Vec<String> {
+pub fn bend(readings: &Readings, held: &battuta::Bend) -> Vec<String> {
     let starting = match &held.value {
         battuta::Reading::Determinate { value } => Some(*value),
         _ => None,
@@ -711,7 +759,7 @@ pub fn bend(readings: &Readings, held: &battuta::Bend, inside: bool) -> Vec<Stri
             furthest_down_at,
             furthest_up,
             furthest_up_at,
-        } if inside => {
+        } => {
             let went = in_time_order(extremes(
                 [
                     (furthest_up, furthest_up_at),
@@ -731,9 +779,16 @@ pub fn bend(readings: &Readings, held: &battuta::Bend, inside: bool) -> Vec<Stri
                 cell = format!("{cell} ({})", went.join(", "));
             }
         }
-        _ => {}
     }
     vec![channel(held.channel), "bend".to_string(), cell]
+}
+
+pub fn channel_pressure(readings: &Readings, held: &battuta::ChannelPressureAt) -> Vec<String> {
+    let value = state_reading(readings, &held.reading, u8::to_string, u8::to_string);
+    vec![
+        channel(held.channel),
+        format!("pressure {value}, stated at tick {}", held.stated_from),
+    ]
 }
 
 pub fn bend_candidates(candidates: &[battuta::Candidate<i16>]) -> String {
@@ -764,7 +819,7 @@ pub fn unranked_bend(
 pub fn stated_bend(readings: &Readings, stated: &battuta::StatedBend) -> Vec<String> {
     vec![
         at(readings, stated.tick),
-        track(stated.track, &stated.track_names),
+        track(stated.track, &stated.track_names, &stated.track_name_bytes),
         channel(stated.channel),
         "bend".to_string(),
         stated.value.to_string(),
@@ -846,7 +901,7 @@ fn trimmed(name: &str) -> String {
 pub fn stated_controller(readings: &Readings, stated: &StatedController) -> Vec<String> {
     vec![
         at(readings, stated.tick),
-        track(stated.track, &stated.track_names),
+        track(stated.track, &stated.track_names, &stated.track_name_bytes),
         channel(stated.channel),
         controller_number(stated.controller),
         stated.value.to_string(),
@@ -1316,7 +1371,7 @@ pub fn programs(readings: &Readings, state: &Program) -> Vec<String> {
 pub fn stated_program(readings: &Readings, stated: &StatedProgram) -> Vec<String> {
     vec![
         at(readings, stated.tick),
-        track(stated.track, &stated.track_names),
+        track(stated.track, &stated.track_names, &stated.track_name_bytes),
         channel(stated.channel),
         program(stated.channel, Some(stated.program)),
     ]
@@ -1338,11 +1393,26 @@ pub fn first_tick_events(
                 a == b
                     && !a.event.is_note()
                     && !matches!(a.event, ChannelMode { .. } | ResetAllControllers)
+                    && !matches!(
+                        a.event,
+                        Controller {
+                            controller: 96 | 97,
+                            ..
+                        }
+                    )
             });
             let has_other_messages = events.iter().any(|event| {
                 matches!(
                     event.event,
-                    ChannelMode { .. } | ChannelPressure { .. } | PolyphonicKeyPressure { .. }
+                    ChannelMode { .. }
+                        | ResetAllControllers
+                        | ChannelPressure { .. }
+                        | PolyphonicKeyPressure { .. }
+                        | Controller {
+                            controller: 96 | 97,
+                            ..
+                        }
+                        | Release { .. }
                 )
             });
             if !found.orders_with_note
@@ -1369,7 +1439,10 @@ pub fn first_tick_events(
                         Bend { value } => format!("bend {value}"),
                         ResetAllControllers => "Reset All Controllers".to_string(),
                         Strike { pitch: key } => format!("{} strike", pitch(key)),
-                        Release { pitch: key } => format!("{} release", pitch(key)),
+                        Release { pitch: key } => {
+                            let release = event.release.and_then(release_reading);
+                            format!("{} {}", pitch(key), release.as_deref().unwrap_or("release"))
+                        }
                         _ => return None,
                     };
                     Some(if same_channel {
@@ -1382,7 +1455,7 @@ pub fn first_tick_events(
                 .join(" → ");
             let mut row = vec![
                 at(readings, found.tick),
-                track(found.track, &found.track_names),
+                track(found.track, &found.track_names, &found.track_name_bytes),
             ];
             if same_channel {
                 row.push(channel(events[0].channel));
@@ -1417,7 +1490,11 @@ pub fn unranked(readings: &Readings, row: &battuta::Unranked) -> String {
         (battuta::State::Release, _) => "the release".to_string(),
         _ => "the state change".to_string(),
     };
-    let against_track = track(row.against_track, &row.against_track_names);
+    let against_track = track(
+        row.against_track,
+        &row.against_track_names,
+        &row.against_track_name_bytes,
+    );
     let against = match row.against {
         battuta::Against::Notes => format!("notes of that channel on {against_track}"),
         battuta::Against::Value => format!("a different value for it on {against_track}"),
@@ -1426,7 +1503,7 @@ pub fn unranked(readings: &Readings, row: &battuta::Unranked) -> String {
         }
         _ => format!("an event on {against_track}"),
     };
-    let on = track(row.track, &row.track_names);
+    let on = track(row.track, &row.track_names, &row.track_name_bytes);
     match row.channel {
         Some(channel) => format!(
             "{}  {} for channel {} on {} has no order the file states against {}  \
@@ -1504,7 +1581,9 @@ pub fn not_compared(kinds: &[battuta::NotCompared]) -> String {
             NotComparedLocation::UnpairedRelease {
                 track,
                 before_track_names,
+                before_track_name_bytes,
                 after_track_names,
+                after_track_name_bytes,
                 tick,
                 channel,
                 message,
@@ -1515,7 +1594,11 @@ pub fn not_compared(kinds: &[battuta::NotCompared]) -> String {
                     ReleaseMessage::NoteOff { pitch, velocity } => ("NoteOff", pitch, velocity),
                     ReleaseMessage::NoteOn { pitch, velocity } => ("NoteOn", pitch, velocity),
                 };
-                let named = track_in_both(*track, before_track_names, after_track_names);
+                let named = track_in_both(
+                    *track,
+                    (before_track_names, before_track_name_bytes),
+                    (after_track_names, after_track_name_bytes),
+                );
                 write!(
                     disclosure,
                     "\n  unpaired release at {named}, Tick {tick}, channel {channel}, \
@@ -1526,10 +1609,16 @@ pub fn not_compared(kinds: &[battuta::NotCompared]) -> String {
             NotComparedLocation::SysExOrder {
                 track,
                 before_track_names,
+                before_track_name_bytes,
                 after_track_names,
+                after_track_name_bytes,
                 tick,
             } => {
-                let named = track_in_both(*track, before_track_names, after_track_names);
+                let named = track_in_both(
+                    *track,
+                    (before_track_names, before_track_name_bytes),
+                    (after_track_names, after_track_name_bytes),
+                );
                 write!(disclosure, "\n  SysEx order on {named} at Tick {tick}")
                     .expect("writing to a string cannot fail");
             }
@@ -1537,7 +1626,9 @@ pub fn not_compared(kinds: &[battuta::NotCompared]) -> String {
                 kind,
                 track,
                 before_track_names,
+                before_track_name_bytes,
                 after_track_names,
+                after_track_name_bytes,
                 tick,
                 channel,
                 pitch,
@@ -1547,7 +1638,11 @@ pub fn not_compared(kinds: &[battuta::NotCompared]) -> String {
                 } else {
                     uncompared(*kind)
                 };
-                let named = track_in_both(*track, before_track_names, after_track_names);
+                let named = track_in_both(
+                    *track,
+                    (before_track_names, before_track_name_bytes),
+                    (after_track_names, after_track_name_bytes),
+                );
                 write!(disclosure, "\n  {label} order on {named} at Tick {tick}")
                     .expect("writing to a string cannot fail");
                 if let Some(channel) = channel {

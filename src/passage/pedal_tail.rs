@@ -1,5 +1,5 @@
 use super::NoteSelection;
-use crate::bars::TickSpan;
+use crate::bars::{HeldVoices, TickSpan};
 use crate::note::Note;
 use crate::rank::{pedal_action, PedalAction};
 use midly::{MidiMessage, TrackEvent, TrackEventKind};
@@ -34,16 +34,85 @@ pub(super) fn sounding_end(
     span: TickSpan,
     take_end: u32,
 ) -> (Option<u32>, bool) {
-    let mut used = [false; 16];
+    let timelines = voice_timelines(
+        tracks,
+        notes.iter().map(|note| note.channel),
+        None,
+        |track, index, tick| selection[track].keeps_unpaired_release(index, tick, span),
+    );
+    let mut closing = None;
     for note in notes {
-        used[usize::from(note.channel)] = true;
+        let release = note.start + note.duration;
+        let channel = &timelines[usize::from(note.channel)];
+        let end = if channel.engaged {
+            let Some(end) = replay_voice(note, &channel.events, None).stopped_at else {
+                return (Some(take_end), true);
+            };
+            end.max(release)
+        } else {
+            release
+        };
+        closing = closing.max(Some(end));
     }
-    let mut engaged = [false; 16];
-    let mut timeline: [Vec<Event>; 16] = std::array::from_fn(|_| Vec::new());
+    (closing, false)
+}
+
+/// Read earlier strikes at the passage boundary with the same voice model (#137).
+pub(crate) fn sounding_at(tracks: &[Vec<TrackEvent<'_>>], notes: &[Note], tick: u32) -> HeldVoices {
+    let earlier = notes.iter().filter(|note| note.start < tick);
+    let releases: HashSet<_> = notes
+        .iter()
+        .map(|note| (note.track, note.off_event))
+        .collect();
+    let timelines = voice_timelines(
+        tracks,
+        earlier.clone().map(|note| note.channel),
+        Some(tick),
+        |track, index, _| !releases.contains(&(track, index)),
+    );
+    let mut held = HeldVoices::default();
+    for note in earlier {
+        let events = &timelines[usize::from(note.channel)].events;
+        if events.is_empty() {
+            held.sounding += usize::from(note.start + note.duration > tick);
+            continue;
+        }
+        let voice = replay_voice(note, events, Some(tick));
+        if voice.stopped_at.is_none() {
+            if voice.could_have_stopped {
+                held.indeterminate.push(note.id.clone());
+            } else {
+                held.sounding += 1;
+            }
+        }
+    }
+    held
+}
+
+#[derive(Default)]
+struct ChannelTimeline {
+    events: Vec<Event>,
+    engaged: bool,
+}
+
+fn voice_timelines(
+    tracks: &[Vec<TrackEvent<'_>>],
+    channels: impl Iterator<Item = u8>,
+    through: Option<u32>,
+    unpaired: impl Fn(usize, usize, u32) -> bool,
+) -> [ChannelTimeline; 16] {
+    let mut used = [false; 16];
+    for channel in channels {
+        used[usize::from(channel)] = true;
+    }
+    let mut timelines: [ChannelTimeline; 16] = std::array::from_fn(|_| ChannelTimeline::default());
     for (track, events) in tracks.iter().enumerate() {
         let mut tick = 0;
         for (index, event) in events.iter().enumerate() {
             tick += event.delta.as_int();
+            if through.is_some_and(|through| tick > through) {
+                break;
+            }
             let TrackEventKind::Midi { channel, message } = event.kind else {
                 continue;
             };
@@ -59,18 +128,18 @@ pub(super) fn sounding_end(
                     (Action::Pedal(action), None)
                 }
                 MidiMessage::NoteOff { key, .. } | MidiMessage::NoteOn { key, .. }
-                    if !crate::rank::is_strike(&message)
-                        && selection[track].keeps_unpaired_release(index, tick, span) =>
+                    if !crate::rank::is_strike(&message) && unpaired(track, index, tick) =>
                 {
                     (Action::Release, Some(key.as_int()))
                 }
                 _ => continue,
             };
-            engaged[channel] |= matches!(
+            let timeline = &mut timelines[channel];
+            timeline.engaged |= matches!(
                 action,
                 Action::Pedal(PedalAction::Damper(true) | PedalAction::Sostenuto(true))
             );
-            timeline[channel].push(Event {
+            timeline.events.push(Event {
                 tick,
                 track,
                 index,
@@ -80,29 +149,20 @@ pub(super) fn sounding_end(
         }
     }
 
-    for (events, engaged) in timeline.iter_mut().zip(engaged) {
-        if engaged {
-            events.sort_unstable_by_key(Event::place);
+    for timeline in &mut timelines {
+        if through.is_some() || timeline.engaged {
+            timeline.events.sort_unstable_by_key(Event::place);
         }
     }
-    let mut closing = None;
-    for note in notes {
-        let release = note.start + note.duration;
-        let channel = usize::from(note.channel);
-        let end = if engaged[channel] {
-            let Some(end) = note_end(note, release, &timeline[channel]) else {
-                return (Some(take_end), true);
-            };
-            end.max(release)
-        } else {
-            release
-        };
-        closing = closing.max(Some(end));
-    }
-    (closing, false)
+    timelines
 }
 
-fn note_end(note: &Note, release: u32, timeline: &[Event]) -> Option<u32> {
+struct VoiceHistory {
+    stopped_at: Option<u32>,
+    could_have_stopped: bool,
+}
+
+fn replay_voice(note: &Note, timeline: &[Event], through: Option<u32>) -> VoiceHistory {
     let mut channel = timeline
         .iter()
         .copied()
@@ -117,7 +177,7 @@ fn note_end(note: &Note, release: u32, timeline: &[Event]) -> Option<u32> {
             key: None,
         },
         Event {
-            tick: release,
+            tick: note.start + note.duration,
             track: note.track,
             index: note.off_event,
             action: Action::Release,
@@ -141,20 +201,32 @@ fn note_end(note: &Note, release: u32, timeline: &[Event]) -> Option<u32> {
 
     let mut states = HashSet::from([State::default()]);
     let mut batch = Vec::new();
+    let mut could_have_stopped = false;
     while let Some(event) = events.next() {
         let tick = event.tick;
+        if through.is_some_and(|through| tick > through) {
+            break;
+        }
         batch.push(event);
         while let Some(other) = events.next_if(|event| event.tick == tick) {
             batch.push(other);
         }
         states = at_tick(states, &batch);
+        let outcomes = states.len();
         states.retain(|state| state.voice != Voice::Stopped);
+        could_have_stopped |= states.len() < outcomes;
         if states.is_empty() {
-            return Some(tick);
+            return VoiceHistory {
+                stopped_at: Some(tick),
+                could_have_stopped,
+            };
         }
         batch.clear();
     }
-    None
+    VoiceHistory {
+        stopped_at: None,
+        could_have_stopped,
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -289,6 +361,7 @@ fn interleave_tracks(initial: Vec<State>, events: &[Event], outcomes: &mut HashS
         .into_iter()
         .map(|state| (state, tracks.clone()))
         .collect();
+    let mut stopped = false;
     while !frontier.is_empty() {
         let mut next = HashSet::new();
         for (state, tracks) in frontier {
@@ -299,6 +372,7 @@ fn interleave_tracks(initial: Vec<State>, events: &[Event], outcomes: &mut HashS
                 let (action, rest) = suffixes[id - 1];
                 let state = state.receive(action);
                 if state.voice == Voice::Stopped {
+                    stopped = true;
                     continue;
                 }
 
@@ -316,6 +390,12 @@ fn interleave_tracks(initial: Vec<State>, events: &[Event], outcomes: &mut HashS
             }
         }
         frontier = next;
+    }
+    if stopped {
+        outcomes.insert(State {
+            voice: Voice::Stopped,
+            ..State::default()
+        });
     }
 }
 

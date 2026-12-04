@@ -15,8 +15,8 @@ use std::path::PathBuf;
 /// that is not Tick 0 the row says the Take states none until it, and where the
 /// Take changes either later the row says how many times; it does not list the
 /// changes. Restating what is already in force is not a change. Conflicting
-/// cross-track final tempos are indeterminate and retain their candidates and
-/// source locations.
+/// cross-track final tempos and time signatures are indeterminate and retain
+/// their candidates and source locations.
 ///
 /// In MIDI format 2 each track is an independent sequence. No shared timeline
 /// is computed, so the length is the largest Tick reached by any track.
@@ -29,6 +29,9 @@ use std::path::PathBuf;
 /// earliest statement, null when there is none; `tempo_changes` and
 /// `time_signature_changes` count the changes after it. The length's Elapsed
 /// time is not in `--json`, which carries Ticks only.
+/// `time_signature_conflicts` lists the conflicting readings with their
+/// source tracks and Ticks. `time_signature` is null if the opening is
+/// indeterminate.
 ///
 /// `--at <TICK>` also reads the tempo in force at one Tick (0–4294967295).
 /// The last statement at or before that Tick is in force, including a
@@ -102,6 +105,21 @@ pub fn run(args: Args) -> battuta::Result<()> {
         .tempo
         .as_ref()
         .expect("shared timeline has a Tempo reading");
+    let signature_conflict = |conflict: &battuta::UnrankedSpan<battuta::TimeSignature>| {
+        format!(
+            "indeterminate ({})",
+            crate::wording::state_candidates(&conflict.candidates, ToString::to_string)
+        )
+    };
+    let opening_signature = info
+        .time_signature
+        .map(|signature| signature.to_string())
+        .or_else(|| {
+            info.time_signature_conflicts
+                .first()
+                .filter(|conflict| Some(conflict.from) == info.time_signature_stated_from)
+                .map(signature_conflict)
+        });
 
     // Through the same column mechanism `inspect` and `diff` use, rather than a
     // second one made of hand-typed spaces. The labels are the widest thing in
@@ -126,9 +144,9 @@ pub fn run(args: Args) -> battuta::Result<()> {
         ],
         vec![
             "time signature".to_string(),
-            match info.time_signature {
-                Some(ts) => stated_course(
-                    format!("{}/{}", ts.numerator, ts.denominator),
+            match opening_signature {
+                Some(signature) => stated_course(
+                    signature,
                     info.time_signature_stated_from,
                     info.time_signature_changes,
                 ),
@@ -148,6 +166,17 @@ pub fn run(args: Args) -> battuta::Result<()> {
             },
         ],
     ]);
+    for conflict in info
+        .time_signature_conflicts
+        .iter()
+        .filter(|item| Some(item.from) != info.time_signature_stated_from)
+    {
+        println!(
+            "time signature at tick {} is {}",
+            conflict.from,
+            signature_conflict(conflict)
+        );
+    }
     if let Some(tempo_at) = tempo_at {
         println!("{}", crate::wording::tempo_at(&tempo_at));
     }

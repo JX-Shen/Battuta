@@ -28,6 +28,15 @@ pub struct TickSpan {
     pub end: u32,
 }
 
+/// Notes started earlier whose voices may reach a passage's opening (#137).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct HeldVoices {
+    /// How many still sound in every ordering of the Take's tracks.
+    pub sounding: usize,
+    /// Notes which sound in some orderings and have stopped in others.
+    pub indeterminate: Vec<crate::NoteId>,
+}
+
 /// `FIRST:LAST`, and nothing else. The rules a range must satisfy live here
 /// rather than in the command that accepts it: `mid play --bars` reads the same
 /// syntax, and a second parser would be a second set of rules to keep in step.
@@ -98,23 +107,28 @@ impl Take {
     }
 
     /// How many notes started before a Bar range are still sounding at its
-    /// first Tick — the notes `notes_in` leaves out of the passage while they
-    /// sound in it (#67). A note released at that Tick exactly has stopped.
+    /// first Tick for every ordering the Take permits (#67, #137).
     ///
     /// Nought for the whole Take: nothing starts before Tick 0.
     pub fn notes_held_into(&self, bars: Option<BarRange>) -> Result<usize> {
+        Ok(self.held_voices(bars)?.sounding)
+    }
+
+    /// Read the sounding and indeterminate voices after the opening Tick's events.
+    pub fn held_voices(&self, bars: Option<BarRange>) -> Result<HeldVoices> {
         let Some(bars) = bars else {
-            return Ok(0);
+            return Ok(HeldVoices::default());
         };
         let span = self.tick_span(bars)?;
-        Ok(self
-            .notes_in_fragment()?
-            .iter()
-            .filter(|note| {
-                note.start < span.start
-                    && u64::from(note.start) + u64::from(note.duration) > u64::from(span.start)
-            })
-            .count())
+        let notes = self.notes_in_fragment()?;
+        if span.start == 0 {
+            return Ok(HeldVoices::default());
+        }
+        Ok(crate::passage::pedal_tail::sounding_at(
+            &self.smf()?.tracks,
+            &notes,
+            span.start,
+        ))
     }
 
     /// The Ticks a Bar range covers in this Take.

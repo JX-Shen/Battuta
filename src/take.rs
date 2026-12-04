@@ -86,13 +86,15 @@ pub struct Info {
     pub tempo_stated_from: Option<u32>,
     /// How many times the tempo in force changes after `tempo` — #65.
     pub tempo_changes: usize,
-    /// The earliest stated, absent when the Take never states a time signature.
+    /// The earliest stated, when that Tick determines a time signature.
     pub time_signature: Option<TimeSignature>,
-    /// The Tick `time_signature` is stated at, absent when it never is — #65.
+    /// The earliest Tick stating a time signature, even if it is unranked.
     pub time_signature_stated_from: Option<u32>,
     /// How many times a different time signature is stated after
     /// `time_signature`; restating the one in force is not a change — #65.
     pub time_signature_changes: usize,
+    /// Where simultaneous final Time Signatures disagree (#137).
+    pub time_signature_conflicts: Vec<UnrankedSpan<TimeSignature>>,
     /// The largest tick any track reaches, end-of-track included.
     pub length_ticks: u32,
     /// The same length in Bars, when the Take states one time signature
@@ -188,11 +190,13 @@ pub struct StatedTempo {
     /// The names that track states, in written order; empty where it states
     /// none. See #61.
     pub track_names: Arc<[String]>,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    pub track_name_bytes: Arc<[TrackNameBytes]>,
     pub tick: u32,
     pub tempo: Tempo,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct TimeSignature {
     pub numerator: u8,
     pub denominator: u8,
@@ -216,25 +220,47 @@ fn event_tick(previous: u32, unread: &[u8]) -> Option<u32> {
     None
 }
 
-/// The names a track states: the text of every track name meta event in it, in
-/// written order — none, one, or several — as the file has them. Bytes that are
-/// not UTF-8 arrive as U+FFFD. See #61.
-pub(crate) fn track_names(events: &[midly::TrackEvent]) -> Arc<[String]> {
-    events
-        .iter()
-        .filter_map(|event| match event.kind {
-            TrackEventKind::Meta(MetaMessage::TrackName(name)) => {
-                Some(String::from_utf8_lossy(name).into_owned())
-            }
-            _ => None,
-        })
-        .collect()
+/// The original bytes of a track name which needs a lossy UTF-8 reading (#137).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TrackNameBytes {
+    /// Index in this track's written list of names, counting from zero.
+    pub name_index: usize,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TrackNames {
+    pub(crate) text: Arc<[String]>,
+    pub(crate) bytes: Arc<[TrackNameBytes]>,
+}
+
+/// Every Track Name in written order, retaining any bytes lost in decoding (#61, #137).
+pub(crate) fn track_names(events: &[midly::TrackEvent]) -> TrackNames {
+    let mut text = Vec::new();
+    let mut bytes = Vec::new();
+    for event in events {
+        let TrackEventKind::Meta(MetaMessage::TrackName(name)) = event.kind else {
+            continue;
+        };
+        let decoded = String::from_utf8_lossy(name);
+        if matches!(decoded, std::borrow::Cow::Owned(_)) {
+            bytes.push(TrackNameBytes {
+                name_index: text.len(),
+                bytes: name.to_vec(),
+            });
+        }
+        text.push(decoded.into_owned());
+    }
+    TrackNames {
+        text: text.into(),
+        bytes: bytes.into(),
+    }
 }
 
 impl Take {
     /// The names one track of this Take states — `track_names` of it, and
     /// empty for a track the Take does not have.
-    pub(crate) fn names_of(&self, track: usize) -> Result<Arc<[String]>> {
+    pub(crate) fn names_of(&self, track: usize) -> Result<TrackNames> {
         Ok(self
             .smf()?
             .tracks
@@ -256,6 +282,7 @@ pub(crate) fn tempo_timeline(stated: &[StatedTempo]) -> Timeline<u32> {
     Timeline::read(stated.iter().map(|statement| Candidate {
         track: statement.track,
         track_names: statement.track_names.clone(),
+        track_name_bytes: statement.track_name_bytes.clone(),
         tick: statement.tick,
         value: statement.tempo.micros_per_quarter,
     }))
@@ -529,7 +556,8 @@ impl Take {
                 if let TrackEventKind::Meta(MetaMessage::Tempo(micros)) = event.kind {
                     found.push(StatedTempo {
                         track,
-                        track_names: name.clone(),
+                        track_names: name.text.clone(),
+                        track_name_bytes: name.bytes.clone(),
                         tick,
                         tempo: Tempo::from_micros_per_quarter(micros.as_int()),
                     });
@@ -621,6 +649,8 @@ impl Take {
         };
         let tempo_stated_from = stated_tempos.first().map(|first| first.tick);
         let tempos = tempo_timeline(&stated_tempos);
+        let time_signatures = Timeline::read(time_signatures);
+        let opening_signature = time_signatures.moments.first();
 
         Ok(Info {
             format: match smf.header.format {
@@ -638,12 +668,11 @@ impl Take {
             }),
             tempo_stated_from,
             tempo_changes: tempos.changes(),
-            time_signature: time_signatures.first().map(|&(_, ts)| ts),
-            time_signature_stated_from: time_signatures.first().map(|&(tick, _)| tick),
-            time_signature_changes: time_signatures
-                .windows(2)
-                .filter(|pair| pair[0].1 != pair[1].1)
-                .count(),
+            time_signature: opening_signature
+                .and_then(|(_, reading)| reading.determinate().flatten()),
+            time_signature_stated_from: opening_signature.map(|(tick, _)| *tick),
+            time_signature_changes: time_signatures.changes(),
+            time_signature_conflicts: time_signatures.unranked(0, None),
             length_ticks,
             // A reason a Bar length cannot be derived is not a refusal here:
             // `info` describes a Take rather than diagnosing it.
@@ -657,13 +686,14 @@ impl Take {
     ///
     /// Read from wherever they are rather than from the notes' track: an
     /// ordinary export carries them on a conductor track of its own.
-    fn time_signatures(&self) -> Result<Vec<(u32, TimeSignature)>> {
+    fn time_signatures(&self) -> Result<Vec<Candidate<TimeSignature>>> {
         let smf = self.smf()?;
         let mut stated = Vec::new();
 
-        for track in &smf.tracks {
+        for (track, events) in smf.tracks.iter().enumerate() {
+            let names = track_names(events);
             let mut tick = 0u32;
-            for event in track {
+            for event in events {
                 tick += event.delta.as_int();
                 let TrackEventKind::Meta(MetaMessage::TimeSignature(num, power, _, _)) = event.kind
                 else {
@@ -679,18 +709,21 @@ impl Take {
                         power,
                     });
                 };
-                stated.push((
+                stated.push(Candidate {
+                    track,
+                    track_names: names.text.clone(),
+                    track_name_bytes: names.bytes.clone(),
                     tick,
-                    TimeSignature {
+                    value: TimeSignature {
                         numerator: num,
                         denominator,
                     },
-                ));
+                });
             }
         }
 
         // Earliest tick first, ties broken by track order.
-        stated.sort_by_key(|&(tick, _)| tick);
+        stated.sort_by_key(|statement| statement.tick);
         Ok(stated)
     }
 
@@ -702,11 +735,13 @@ impl Take {
     /// #3 for why none of them is answered with 4/4.
     pub(crate) fn stated_time_signature(&self) -> Result<TimeSignature> {
         let stated = self.time_signatures()?;
-        let Some(&(at_tick, first)) = stated.first() else {
+        let Some(opening) = stated.first() else {
             return Err(Error::NoTimeSignature {
                 path: self.described_path(),
             });
         };
+        let at_tick = opening.tick;
+        let first = opening.value;
         // A time signature stated at Tick 500 says nothing about Ticks 0-499.
         // Gridding those Bars from it would be applying a time signature
         // backwards to before the Take stated it.
@@ -719,12 +754,12 @@ impl Take {
         // Restating the same time signature is what some exports do at every
         // Bar; it changes nothing. Stating a different one moves every later Bar
         // line, which is what this cannot answer for.
-        if let Some(&(at_tick, changed)) = stated.iter().find(|(_, stated)| *stated != first) {
+        if let Some(changed) = stated.iter().find(|statement| statement.value != first) {
             return Err(Error::TimeSignatureChanges {
                 path: self.described_path(),
-                at_tick,
+                at_tick: changed.tick,
                 from: first,
-                to: changed,
+                to: changed.value,
             });
         }
         Ok(first)
@@ -771,7 +806,7 @@ impl Take {
         // of where a note starts, not of which of two collided notes ended first.
         pairs.sort_by_key(|p| (p.track, p.on_event));
 
-        let names: Vec<Arc<[String]>> = smf.tracks.iter().map(|track| track_names(track)).collect();
+        let names: Vec<_> = smf.tracks.iter().map(|track| track_names(track)).collect();
         let mut occurrences: HashMap<(usize, u8, u8, u32), u32> = HashMap::new();
         Ok(pairs
             .into_iter()
@@ -783,7 +818,8 @@ impl Take {
                     id: NoteId::new(p.track, p.channel, p.pitch, p.start, *occurrence),
                     occurrence: *occurrence,
                     track: p.track,
-                    track_names: names[p.track].clone(),
+                    track_names: names[p.track].text.clone(),
+                    track_name_bytes: names[p.track].bytes.clone(),
                     channel: p.channel,
                     pitch: p.pitch,
                     start: p.start,

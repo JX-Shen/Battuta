@@ -177,10 +177,18 @@ pub struct UnrankedAcross {
     pub controller: Option<u8>,
     pub track: usize,
     pub before_track_names: Arc<[String]>,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    pub before_track_name_bytes: Arc<[crate::TrackNameBytes]>,
     pub after_track_names: Arc<[String]>,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    pub after_track_name_bytes: Arc<[crate::TrackNameBytes]>,
     pub against_track: usize,
     pub before_against_track_names: Arc<[String]>,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    pub before_against_track_name_bytes: Arc<[crate::TrackNameBytes]>,
     pub after_against_track_names: Arc<[String]>,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    pub after_against_track_name_bytes: Arc<[crate::TrackNameBytes]>,
     pub against: crate::Against,
     pub state: crate::State,
 }
@@ -188,18 +196,33 @@ pub struct UnrankedAcross {
 impl UnrankedAcross {
     /// The site as the before Take reads it.
     pub fn as_before(&self) -> crate::Unranked {
-        self.as_named(&self.before_track_names, &self.before_against_track_names)
+        self.as_named(
+            (&self.before_track_names, &self.before_track_name_bytes),
+            (
+                &self.before_against_track_names,
+                &self.before_against_track_name_bytes,
+            ),
+        )
     }
 
     /// The site as the after Take reads it.
     pub fn as_after(&self) -> crate::Unranked {
-        self.as_named(&self.after_track_names, &self.after_against_track_names)
+        self.as_named(
+            (&self.after_track_names, &self.after_track_name_bytes),
+            (
+                &self.after_against_track_names,
+                &self.after_against_track_name_bytes,
+            ),
+        )
     }
 
     fn as_named(
         &self,
-        track_names: &Arc<[String]>,
-        against_track_names: &Arc<[String]>,
+        (track_names, track_name_bytes): (&Arc<[String]>, &Arc<[crate::TrackNameBytes]>),
+        (against_track_names, against_track_name_bytes): (
+            &Arc<[String]>,
+            &Arc<[crate::TrackNameBytes]>,
+        ),
     ) -> crate::Unranked {
         crate::Unranked {
             tick: self.tick,
@@ -207,8 +230,10 @@ impl UnrankedAcross {
             controller: self.controller,
             track: self.track,
             track_names: track_names.clone(),
+            track_name_bytes: track_name_bytes.clone(),
             against_track: self.against_track,
             against_track_names: against_track_names.clone(),
+            against_track_name_bytes: against_track_name_bytes.clone(),
             against: self.against,
             state: self.state,
         }
@@ -1056,8 +1081,10 @@ fn state_sites(
                             // is matched across them by its tracks' numbers.
                             track: source_track,
                             track_names: Arc::default(),
+                            track_name_bytes: Arc::default(),
                             against_track: track,
                             against_track_names: Arc::default(),
+                            against_track_name_bytes: Arc::default(),
                             against: crate::Against::Notes,
                             state,
                         });
@@ -1099,6 +1126,10 @@ fn state_sites(
     union
         .into_iter()
         .map(|site| {
+            let before_names = before.names_of(site.track)?;
+            let after_names = after.names_of(site.track)?;
+            let before_against = before.names_of(site.against_track)?;
+            let after_against = after.names_of(site.against_track)?;
             Ok(UnrankedStateSite {
                 in_before: before_sites.contains(&site),
                 in_after: after_sites.contains(&site),
@@ -1107,11 +1138,15 @@ fn state_sites(
                     channel: site.channel,
                     controller: site.controller,
                     track: site.track,
-                    before_track_names: before.names_of(site.track)?,
-                    after_track_names: after.names_of(site.track)?,
+                    before_track_names: before_names.text,
+                    before_track_name_bytes: before_names.bytes,
+                    after_track_names: after_names.text,
+                    after_track_name_bytes: after_names.bytes,
                     against_track: site.against_track,
-                    before_against_track_names: before.names_of(site.against_track)?,
-                    after_against_track_names: after.names_of(site.against_track)?,
+                    before_against_track_names: before_against.text,
+                    before_against_track_name_bytes: before_against.bytes,
+                    after_against_track_names: after_against.text,
+                    after_against_track_name_bytes: after_against.bytes,
                     against: site.against,
                     state: site.state,
                 },

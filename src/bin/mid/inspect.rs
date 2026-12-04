@@ -11,6 +11,8 @@ use std::path::PathBuf;
 /// *starts* in, even when it sustains across the Bar line. One started earlier
 /// and still sounding as the passage begins is not listed; how many there are
 /// is said above the listing, and `held_in` carries the count in `--json`.
+/// `held_in_indeterminate` identifies earlier strikes whose voices depend on
+/// the order in which tracks are heard.
 ///
 /// Above the notes it says which Program each channel of the passage is on — the
 /// state the passage *begins* in, including one the Take set many Bars earlier —
@@ -25,7 +27,8 @@ use std::path::PathBuf;
 /// what happened within that Tick, `first_tick_events` in JSON lists each
 /// track's channel messages in written order.
 /// Tracks have no Rank between them. The human listing shows the sequence
-/// where it adds to the starting reading and collapses repeated values.
+/// where it adds to the starting reading and collapses restatements. Relative
+/// Controller steps and releases keep their written form.
 ///
 /// Under that, what each channel holds for a Controller, and how far each is
 /// bent — the same reading and for the same reason: a value that holds until
@@ -65,6 +68,9 @@ use std::path::PathBuf;
 /// null is a Reset All Controllers: that track's last word at that Tick is a
 /// reset, printed `reset from track N`. `unranked_tempos` lists Tempo conflicts
 /// affecting the passage, including those inherited from earlier statements.
+/// `--bars` also reports `tempo_at`, the Tempo in force at the opening and
+/// the Tick of its source statement.
+/// `channel_pressure_at` gives opening Channel Pressure by channel and source.
 /// `stated_tempos` lists each written Tempo statement in the passage by
 /// track, Tick and value, including statements at the opening Tick.
 /// In a Format 1 Take, `unranked` also lists causal pairs across tracks, such
@@ -81,6 +87,9 @@ use std::path::PathBuf;
 /// row about a channel carries no track's name. In JSON every object with a
 /// `track` carries `track_names` (and `against_track` `against_track_names`), a
 /// list in the same order, empty where the track states none.
+/// When a name contains invalid UTF-8, the human reading quotes the original
+/// bytes as escapes. JSON keeps the name string and adds `track_name_bytes`
+/// with the index and original bytes of each such name.
 ///
 /// The listing is in the order the music happens, so that reading down it reads
 /// down the passage: a chord's notes are adjacent and the Bar numbers only ever
@@ -155,11 +164,17 @@ struct Listing<'a> {
     unranked: Vec<battuta::Unranked>,
     unranked_tempos: Vec<battuta::UnrankedSpan<battuta::Tempo>>,
     stated_tempos: Vec<battuta::StatedTempo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tempo_at: Option<battuta::take::TempoAt>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    channel_pressure_at: Option<Vec<battuta::ChannelPressureAt>>,
     notes: Vec<ListedNote<'a>>,
     /// How many notes started before the passage are still sounding as it
     /// begins, and so are not in `notes` (#67). Nought for a whole Take.
     /// Appended, and nothing above moved.
     held_in: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    held_in_indeterminate: Vec<battuta::NoteId>,
     truncated: Option<&'a battuta::take::Truncated>,
     first_tick_events: Vec<battuta::TrackChannelEvents>,
 }
@@ -180,13 +195,18 @@ pub fn run(args: Args) -> battuta::Result<()> {
         .map_or(0, |span| span.start);
     let first_tick_events = take.channel_events_at(start)?;
     let notes = take.notes_in(args.bars)?;
-    let held_in = take.notes_held_into(args.bars)?;
+    let held = take.held_voices(args.bars)?;
     let programs = take.programs_in(args.bars)?;
     let controllers = take.controllers_in(args.bars)?;
     let bends = take.bends_in(args.bars)?;
     let unranked = take.unranked(args.bars)?;
     let unranked_tempos = take.unranked_tempos(args.bars)?;
     let stated_tempos = take.stated_tempos_in(args.bars)?;
+    let tempo_at = args.bars.map(|_| take.tempo_at(start)).transpose()?;
+    let channel_pressure_at = args
+        .bars
+        .map(|_| take.channel_pressure_at(start))
+        .transpose()?;
 
     if args.json {
         println!(
@@ -201,6 +221,8 @@ pub fn run(args: Args) -> battuta::Result<()> {
                 unranked,
                 unranked_tempos,
                 stated_tempos,
+                tempo_at,
+                channel_pressure_at,
                 notes: notes
                     .iter()
                     .map(|note| ListedNote {
@@ -208,7 +230,8 @@ pub fn run(args: Args) -> battuta::Result<()> {
                         release: note.release(),
                     })
                     .collect(),
-                held_in,
+                held_in: held.sounding,
+                held_in_indeterminate: held.indeterminate,
                 truncated: take.truncated(),
                 first_tick_events,
             })
@@ -225,6 +248,9 @@ pub fn run(args: Args) -> battuta::Result<()> {
     let readings = crate::wording::Readings::of(&take);
     let readings = &readings;
 
+    if let Some(tempo_at) = tempo_at {
+        println!("{}\n", crate::wording::tempo_at(&tempo_at));
+    }
     for interval in &unranked_tempos {
         crate::wording::table(&[crate::wording::indeterminate_span(
             readings,
@@ -374,22 +400,7 @@ pub fn run(args: Args) -> battuta::Result<()> {
         let rows: Vec<Vec<String>> = bends
             .bends
             .iter()
-            .map(|held| {
-                // The excursions earn their clause only where the passage bends
-                // this channel. Where it does not, the furthest each way is the
-                // value already beside it, and the clause would be one fact
-                // printed twice — `controller` withholds its extremes on the
-                // same test.
-                let inside = bends.stated.iter().any(|stated| {
-                    stated.channel == held.channel
-                        && (stated.tick > start
-                            || held.value
-                                != (battuta::Reading::Determinate {
-                                    value: stated.value,
-                                }))
-                });
-                crate::wording::bend(readings, held, inside)
-            })
+            .map(|held| crate::wording::bend(readings, held))
             .collect();
         crate::wording::table(&rows);
         for held in &bends.bends {
@@ -421,6 +432,15 @@ pub fn run(args: Args) -> battuta::Result<()> {
         println!();
     }
 
+    if let Some(pressure) = channel_pressure_at.filter(|pressure| !pressure.is_empty()) {
+        let rows: Vec<_> = pressure
+            .iter()
+            .map(|state| crate::wording::channel_pressure(readings, state))
+            .collect();
+        crate::wording::table(&rows);
+        println!();
+    }
+
     let rows = crate::wording::first_tick_events(readings, &first_tick_events);
     if !rows.is_empty() {
         crate::wording::table(&rows);
@@ -440,8 +460,14 @@ pub fn run(args: Args) -> battuta::Result<()> {
 
     // Above the listing, because those notes are already sounding at the
     // passage's first Tick; and only where there are some (#67).
-    if held_in > 0 {
-        println!("{}", crate::wording::held_in(held_in));
+    if held.sounding > 0 {
+        println!("{}", crate::wording::held_in(held.sounding));
+    }
+    if !held.indeterminate.is_empty() {
+        println!(
+            "{}",
+            crate::wording::held_in_indeterminate(&held.indeterminate)
+        );
     }
 
     if notes.is_empty() {
