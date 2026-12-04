@@ -2201,3 +2201,49 @@ fn deleting_the_held_note_can_expose_a_release_and_strike_across_tracks() {
         assert_eq!(std::fs::read(&input).unwrap(), bytes);
     }
 }
+
+#[test]
+fn newly_coincident_releases_across_tracks_cannot_change_messages_by_merge_order() {
+    let dir = tempfile::tempdir().unwrap();
+    for (pitch, release, refuses) in [(60, 99, true), (60, 17, false), (61, 99, false)] {
+        let input = common::build_note_event_take(
+            &dir.path().join("source.mid"),
+            &[
+                vec![(0, 0x90, 60, 80), (10, 0x80, 60, 17)],
+                vec![(5, 0x90, pitch, 90), (15, 0x80, pitch, release)],
+            ],
+        );
+        let edits = edit_set(
+            dir.path(),
+            "resize",
+            r#"{"kind":"resize_note","id":"t0:c0:p60:s0:n0","delta_ticks":5}"#,
+        );
+        let output = dir.path().join("output.mid");
+        let mut command = mid();
+        command
+            .arg("apply")
+            .args([&input, &edits])
+            .arg("-o")
+            .arg(&output);
+        if refuses {
+            command
+                .assert()
+                .failure()
+                .stderr(predicates::str::contains("t0:c0:p60:s0:n0"))
+                .stderr(predicates::str::contains("t1:c0:p60:s5:n0"))
+                .stderr(predicates::str::contains("tick 15"))
+                .stderr(predicates::str::contains("different messages"));
+            assert!(!output.exists());
+        } else {
+            command.assert().success();
+            let expected = common::build_note_event_take(
+                &dir.path().join("expected.mid"),
+                &[
+                    vec![(0, 0x90, 60, 80), (15, 0x80, 60, 17)],
+                    vec![(5, 0x90, pitch, 90), (15, 0x80, pitch, release)],
+                ],
+            );
+            assert_eq!(event_stream(&output), event_stream(&expected));
+        }
+    }
+}

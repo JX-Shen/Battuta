@@ -757,7 +757,9 @@ pub enum Error {
         second: crate::NoteId,
     },
 
-    #[error("combined_shared_channel_release_coincidence")]
+    #[error(
+        "at tick {tick}, notes {first} and {second} would release with different messages on the same channel and pitch across tracks. The Take gives these releases no order."
+    )]
     CombinedSharedChannelReleaseCoincidence {
         tick: u32,
         first: crate::NoteId,

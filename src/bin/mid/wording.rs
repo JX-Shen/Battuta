@@ -1929,10 +1929,6 @@ pub fn error_detail(error: &battuta::Error) -> String {
             "note {first} would finish after {second}, one note ending inside another on the same \
              channel and pitch across tracks. A release cannot identify which note it ends."
         ),
-        Error::CombinedSharedChannelReleaseCoincidence { tick, first, second } => format!(
-            "at tick {tick}, notes {first} and {second} would release with different messages \
-             on the same channel and pitch across tracks. The Take gives these releases no order."
-        ),
         _ => error.to_string(),
     }
 }

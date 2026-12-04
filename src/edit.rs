@@ -520,15 +520,15 @@ pub(crate) fn apply_checked(
     if tempos_edited {
         tempos_stay_rankable(take, &result, conflict)?;
     }
+    let found = result.notes()?;
+    let by_id: BTreeMap<_, _> = found
+        .iter()
+        .map(|note| (&note.id, note.start + note.duration))
+        .collect();
     // Read every release in the finished Take, including carried releases
     // that ended no note in the input (#77).
-    let found: BTreeMap<_, _> = result
-        .notes()?
-        .into_iter()
-        .map(|note| (note.id, note.start + note.duration))
-        .collect();
     for (id, expected) in expected {
-        match found.get(&id) {
+        match by_id.get(&id) {
             None => conflict(Error::NoteEventsLost(id.to_string()))?,
             Some(&actual) if actual != expected => conflict(Error::NoteReleaseChanged {
                 id: id.to_string(),
@@ -537,6 +537,23 @@ pub(crate) fn apply_checked(
             })?,
             _ => {}
         }
+    }
+    if smf.header.format == Format::Parallel && smf.tracks.len() > 1 {
+        let original: BTreeMap<_, _> = notes
+            .iter()
+            .map(|note| ((note.track, note.on_event), note))
+            .collect();
+        let kept = found.iter().map(|note| {
+            let source = origins[note.track][note.on_event]
+                .and_then(|index| original.get(&(note.track, index)).copied());
+            (note, source)
+        });
+        shared_release_conflicts(kept, &mut |error| {
+            if matches!(error, Error::CombinedSharedChannelReleaseCoincidence { .. }) {
+                conflict(error)?;
+            }
+            Ok(())
+        })?;
     }
     Ok((result, origins))
 }
@@ -1457,4 +1474,60 @@ fn resolved(path: &Path) -> Option<std::path::PathBuf> {
     }
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty())?;
     Some(parent.canonicalize().ok()?.join(path.file_name()?))
+}
+
+/// The release relations across tracks that would change how their notes
+/// have to be paired, read against their source notes (#114, #133).
+pub(crate) fn shared_release_conflicts<'a>(
+    kept: impl Iterator<Item = (&'a Note, Option<&'a Note>)>,
+    conflict: &mut impl FnMut(Error) -> Result<()>,
+) -> Result<()> {
+    let mut by_pitch = BTreeMap::<_, Vec<_>>::new();
+    for (built, original) in kept {
+        by_pitch
+            .entry((built.channel, built.pitch))
+            .or_default()
+            .push((built, original));
+    }
+    let end = |note: &Note| note.start + note.duration;
+    for notes in by_pitch.values_mut() {
+        notes.sort_by_key(|&(built, _)| (built.start, built.track));
+        for (index, &(first, original_first)) in notes.iter().enumerate() {
+            let first_end = end(first);
+            for &(second, original_second) in &notes[index + 1..] {
+                if second.start > first_end {
+                    break;
+                }
+                if first.track == second.track {
+                    continue;
+                }
+                let second_end = end(second);
+                let origins = original_first
+                    .zip(original_second)
+                    .filter(|(a, b)| (a.channel, a.pitch) == (b.channel, b.pitch));
+                let had_coincidence =
+                    origins.is_some_and(|(a, b)| end(a) == first_end && end(b) == first_end);
+                if first_end == second_end
+                    && !had_coincidence
+                    && original_first.unwrap_or(first).release()
+                        != original_second.unwrap_or(second).release()
+                {
+                    conflict(Error::CombinedSharedChannelReleaseCoincidence {
+                        tick: first_end,
+                        first: original_first.unwrap_or(first).id.clone(),
+                        second: original_second.unwrap_or(second).id.clone(),
+                    })?;
+                }
+                if first.start < second.start && first_end > second_end {
+                    if let Some((a, b)) = origins.filter(|(a, b)| end(a) <= end(b)) {
+                        conflict(Error::CombinedSharedChannelReleaseOrder {
+                            first: a.id.clone(),
+                            second: b.id.clone(),
+                        })?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }

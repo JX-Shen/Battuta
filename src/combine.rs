@@ -12,10 +12,10 @@
 //! adds an event, so every event of the combined Take is an event of the common
 //! Take, and each is followed by the index it arrived at.
 
-use crate::edit::{apply_traced, same_file, Edit, EditSet, Origins};
+use crate::edit::{apply_traced, same_file, shared_release_conflicts, Edit, EditSet, Origins};
 use crate::error::{Error, Result};
 use crate::note::{Note, NoteId};
-use crate::rank::{ranked_pair, RankedPairKind};
+use crate::rank::{KeyHistory, RankedPairKind};
 use crate::take::Take;
 use crate::track::with_delta_times;
 use midly::{Format, MidiMessage, Smf, TrackEvent, TrackEventKind};
@@ -125,6 +125,9 @@ pub struct OrderContradiction {
 /// An event of the common Take: its track, and its index in that track.
 type At = (usize, usize);
 
+/// A constructed event and the input slot it came from.
+type PlacedEvent<'a> = (u32, TrackEventKind<'a>, Option<usize>);
+
 /// What one side's verified Edit Set asks of the notes of the common Take,
 /// by each note's index in `Take::notes`. Terminal values only: a request
 /// overwritten later in the same Edit Set is not a demand (#51).
@@ -173,17 +176,18 @@ fn combine_reporting(
                     source: Box::new(source),
                 }
             })?;
-            if replayed.smf()? != take.smf()? {
+            let stated = take.smf()?;
+            if replayed.smf()? != stated {
                 return Err(Error::SourceEvidenceMismatch {
                     side,
                     take: take.described_path(),
                 });
             }
-            Ok((replayed, origins))
+            Ok((stated, origins))
         })();
         checked(side, verification.is_ok());
-        let (replayed, origins) = verification?;
-        traces.push(trace(&common_smf, &replayed.smf()?, &origins));
+        let (stated, origins) = verification?;
+        traces.push(trace(&common_smf, &stated, &origins));
     }
 
     let index_of: HashMap<&NoteId, usize> = notes
@@ -323,7 +327,7 @@ fn combine_reporting(
     let mut contradictions = Vec::new();
     let mut tracks = Vec::with_capacity(built_smf.tracks.len());
     for (track, (events, origin)) in built_smf.tracks.iter().zip(&origins).enumerate() {
-        let mut placed: Vec<(u32, TrackEventKind, Option<usize>)> = Vec::new();
+        let mut placed: Vec<PlacedEvent<'_>> = Vec::new();
         let mut tick = 0u32;
         for (event, &came_from) in events.iter().zip(origin) {
             tick += event.delta.as_int();
@@ -340,7 +344,7 @@ fn combine_reporting(
                 continue;
             };
             let tick = group[0].0;
-            let at = rules.order(track, tick, &members)?;
+            let at = rules.order(track, tick, group, &members)?;
             disclosed.extend(at.disclosed);
             contradictions.extend(at.contradictions);
             let by_origin: HashMap<usize, _> = group
@@ -372,7 +376,11 @@ fn combine_reporting(
         .collect();
     keeps_its_notes(&take, &common_smf, &kept)?;
     if common_smf.header.format == Format::Parallel {
-        keeps_shared_channel_pairing(&kept)?;
+        shared_release_conflicts(
+            kept.iter()
+                .map(|&(built, original)| (built, Some(original))),
+            &mut |error| Err(core_invalid(error)),
+        )?;
     }
 
     let combined_smf = take.smf()?;
@@ -505,14 +513,24 @@ fn account(
 }
 
 /// A replay's event positions, and the Ticks where it gives no new order (#114).
-struct Trace {
+struct Trace<'a> {
     positions: HashMap<At, (u32, usize)>,
     unchanged: HashSet<(usize, u32)>,
+    order: BTreeMap<(usize, u32), Vec<TrackEventKind<'a>>>,
+    keys: KeyHistory,
 }
 
-fn trace(common: &Smf, replayed: &Smf, origins: &Origins) -> Trace {
+impl Trace<'_> {
+    fn position(&self, track: usize, tick: u32, index: usize) -> Option<usize> {
+        let &(at, position) = self.positions.get(&(track, index))?;
+        (at == tick).then_some(position)
+    }
+}
+
+fn trace<'a>(common: &Smf, replayed: &Smf<'a>, origins: &Origins) -> Trace<'a> {
     let mut positions = HashMap::new();
     let mut unchanged = HashSet::new();
+    let mut order = BTreeMap::new();
     for (track, (events, origin)) in replayed.tracks.iter().zip(origins).enumerate() {
         let mut groups = BTreeMap::<_, Vec<_>>::new();
         for ((tick, kind), (position, came_from)) in
@@ -533,16 +551,26 @@ fn trace(common: &Smf, replayed: &Smf, origins: &Origins) -> Trace {
                 unchanged.insert((track, tick));
             }
         }
+        for (tick, mut kinds) in groups {
+            kinds.retain(|kind| {
+                !matches!(kind, TrackEventKind::Meta(midly::MetaMessage::EndOfTrack))
+            });
+            if kinds.len() > 1 {
+                order.insert((track, tick), kinds);
+            }
+        }
     }
     Trace {
         positions,
         unchanged,
+        order,
+        keys: KeyHistory::read(replayed),
     }
 }
 
-fn absolute_events<'a>(
-    events: &'a [TrackEvent<'a>],
-) -> impl Iterator<Item = (u32, TrackEventKind<'a>)> + 'a {
+fn absolute_events<'a, 'b: 'a>(
+    events: &'a [TrackEvent<'b>],
+) -> impl Iterator<Item = (u32, TrackEventKind<'b>)> + 'a {
     events.iter().scan(0, |tick, event| {
         *tick += event.delta.as_int();
         Some((*tick, event.kind))
@@ -556,13 +584,13 @@ fn end_of(track: &[midly::TrackEvent]) -> u32 {
 }
 
 /// What decides the order of the events sharing one Tick of the combined Take.
-struct Rules<'a, 'b> {
+struct Rules<'a, 'b, 'c> {
     common: &'a Smf<'b>,
     /// Per side, the releases its account relocated, as events of the common
     /// Take.
     relocated: Vec<HashSet<At>>,
     /// Per side, where each event of the common Take sits in it.
-    sides: Vec<Trace>,
+    sides: Vec<Trace<'c>>,
     /// The note each release ends in the common Take.
     note_of_release: HashMap<At, &'a Note>,
 }
@@ -574,7 +602,7 @@ struct Ordered {
     contradictions: Vec<OrderContradiction>,
 }
 
-impl Rules<'_, '_> {
+impl Rules<'_, '_, '_> {
     /// Order the events at one (track, Tick), given as indices into the
     /// common Take's track.
     ///
@@ -584,11 +612,24 @@ impl Rules<'_, '_> {
     /// ascending position in the common Take of the strike that owns each
     /// event. Release messages must still read back on their notes (#114).
     /// Two sides establishing opposite orders refuse only
-    /// where `ranked_pair` says the rule ranks the pair; otherwise the
+    /// where the history of either side ranks the pair; otherwise the
     /// convention decides and the site is disclosed. #51.
-    fn order(&self, track: usize, tick: u32, members: &[usize]) -> Result<Ordered> {
+    fn order(
+        &self,
+        track: usize,
+        tick: u32,
+        group: &[PlacedEvent<'_>],
+        members: &[usize],
+    ) -> Result<Ordered> {
         let mut disclosed = Vec::new();
         let mut contradictions = Vec::new();
+        if let Some(order) = self.agreed_messages(track, tick, group) {
+            return Ok(Ordered {
+                order,
+                disclosed,
+                contradictions,
+            });
+        }
         let mut before = Edges::new();
         for (i, &x) in members.iter().enumerate() {
             for &y in &members[i + 1..] {
@@ -607,14 +648,9 @@ impl Rules<'_, '_> {
                 let established: BTreeSet<(usize, usize)> = touched
                     .iter()
                     .filter_map(|&side| {
-                        let held = |index| {
-                            self.sides[side]
-                                .positions
-                                .get(&(track, index))
-                                .filter(|(at, _)| *at == tick)
-                                .map(|&(_, position)| position)
-                        };
-                        let (px, py) = (held(x)?, held(y)?);
+                        let side = &self.sides[side];
+                        let px = side.position(track, tick, x)?;
+                        let py = side.position(track, tick, y)?;
                         Some(if px < py { (x, y) } else { (y, x) })
                     })
                     .collect();
@@ -626,7 +662,18 @@ impl Rules<'_, '_> {
                     }
                     _ => {
                         let (x_event, y_event) = (self.event(track, x), self.event(track, y));
-                        match x_event.zip(y_event).and_then(|(a, b)| ranked_pair(a, b)) {
+                        let ranked = touched.iter().find_map(|&side| {
+                            let side = &self.sides[side];
+                            let px = side.position(track, tick, x)?;
+                            let py = side.position(track, tick, y)?;
+                            let events = &self.common.tracks[track];
+                            side.keys.rank_pair_at(
+                                tick,
+                                (track, px, events[x].kind),
+                                (track, py, events[y].kind),
+                            )
+                        });
+                        match ranked {
                             Some(pair) => contradictions.push(OrderContradiction {
                                 track,
                                 tick,
@@ -658,7 +705,11 @@ impl Rules<'_, '_> {
         };
         let mut order = ordered_members(members, &before, convention);
         if order.len() != members.len() {
-            return Err(Error::CombinedRanksCircular { track, tick });
+            disclosed.extend(self.relax_release_cycles(track, tick, &mut before));
+            order = ordered_members(members, &before, convention);
+            if order.len() != members.len() {
+                return Err(Error::CombinedRanksCircular { track, tick });
+            }
         }
         if contradictions.is_empty() {
             order = self.keep_release_order(track, tick, members, order, before, convention)?;
@@ -668,6 +719,76 @@ impl Rules<'_, '_> {
             disclosed,
             contradictions,
         })
+    }
+
+    /// If both sides state the product's messages in the same order, keep
+    /// that order even if identical releases came from different notes (#133).
+    fn agreed_messages(
+        &self,
+        track: usize,
+        tick: u32,
+        group: &[PlacedEvent<'_>],
+    ) -> Option<Vec<usize>> {
+        let [left, right] = self.sides.as_slice() else {
+            unreachable!("combine requires two sides");
+        };
+        let left = left.order.get(&(track, tick))?;
+        let right = right.order.get(&(track, tick))?;
+        if left != right || left.len() != group.len() {
+            return None;
+        }
+        let mut by_message = HashMap::<_, VecDeque<_>>::new();
+        for &(_, message, origin) in group {
+            by_message.entry(message).or_default().push_back(origin?);
+        }
+        left.iter()
+            .map(|message| by_message.get_mut(message)?.pop_front())
+            .collect()
+    }
+
+    /// Release-only cycles can take the convention between distinct pitches
+    /// while keeping the edges that constrain same-key pairing (#133).
+    fn relax_release_cycles(
+        &self,
+        track: usize,
+        tick: u32,
+        before: &mut Edges,
+    ) -> Vec<DisclosedSite> {
+        let releases = |event| self.note_of_release.get(&(track, event));
+        let release_edges: Edges = before
+            .iter()
+            .filter(|&(&first, _)| releases(first).is_some())
+            .map(|(&first, seconds)| {
+                (
+                    first,
+                    seconds
+                        .iter()
+                        .copied()
+                        .filter(|&second| releases(second).is_some())
+                        .collect(),
+                )
+            })
+            .collect();
+
+        let mut disclosed = Vec::new();
+        for (&first, seconds) in &release_edges {
+            let a = releases(first).expect("a release in the cycle");
+            for &second in seconds {
+                let b = releases(second).expect("a release in the cycle");
+                if a.pitch != b.pitch && path_between(&release_edges, second, first).is_some() {
+                    before
+                        .get_mut(&first)
+                        .expect("edge came from before")
+                        .remove(&second);
+                    disclosed.extend([a.channel, b.channel].map(|channel| DisclosedSite {
+                        track,
+                        tick,
+                        channel,
+                    }));
+                }
+            }
+        }
+        disclosed
     }
 
     fn keep_release_order(
@@ -747,8 +868,7 @@ impl Rules<'_, '_> {
         unreachable!("each new cycle uses a required edge")
     }
 
-    /// An event of the common Take as `ranked_pair` reads it: its channel and
-    /// its message, or `None` for an event that is on no channel.
+    /// An event's channel and message, where it has them.
     fn event(&self, track: usize, index: usize) -> Option<(u8, &MidiMessage)> {
         match &self.common.tracks[track][index].kind {
             TrackEventKind::Midi { channel, message } => Some((channel.as_int(), message)),
@@ -931,56 +1051,6 @@ fn keeps_its_notes(take: &Take, common: &Smf, coordinated: &[(&Note, &Note)]) ->
     }
     if let Some(id) = found.keys().min() {
         return Err(Error::NoteEventsLost(id.to_string()));
-    }
-    Ok(())
-}
-
-/// Check new release inversions and coincidences across tracks sharing a
-/// channel and pitch. #114.
-fn keeps_shared_channel_pairing(kept: &[(&Note, &Note)]) -> Result<()> {
-    let mut by_pitch = BTreeMap::<_, Vec<_>>::new();
-    for &(built, common) in kept {
-        by_pitch
-            .entry((built.channel, built.pitch))
-            .or_default()
-            .push((built, common));
-    }
-    let end = |note: &Note| note.start + note.duration;
-    for notes in by_pitch.values_mut() {
-        notes.sort_by_key(|&(built, _)| (built.start, built.track));
-        for (index, &(first, common_first)) in notes.iter().enumerate() {
-            let first_end = end(first);
-            for &(second, common_second) in &notes[index + 1..] {
-                if second.start > first_end {
-                    break;
-                }
-                if first.track == second.track {
-                    continue;
-                }
-                let second_end = end(second);
-                if first_end == second_end
-                    && (end(common_first), end(common_second)) != (first_end, second_end)
-                    && common_first.release() != common_second.release()
-                {
-                    return Err(core_invalid(
-                        Error::CombinedSharedChannelReleaseCoincidence {
-                            tick: first_end,
-                            first: common_first.id.clone(),
-                            second: common_second.id.clone(),
-                        },
-                    ));
-                }
-                if first.start < second.start
-                    && first_end > second_end
-                    && end(common_first) <= end(common_second)
-                {
-                    return Err(core_invalid(Error::CombinedSharedChannelReleaseOrder {
-                        first: common_first.id.clone(),
-                        second: common_second.id.clone(),
-                    }));
-                }
-            }
-        }
     }
     Ok(())
 }

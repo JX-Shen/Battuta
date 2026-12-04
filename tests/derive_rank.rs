@@ -567,6 +567,29 @@ fn a_release_can_move_ahead_of_repeated_damper_statements() {
 }
 
 #[test]
+fn derive_cannot_verify_new_cross_track_release_messages_that_depend_on_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = |end| {
+        [
+            vec![(0, 0x90, 60, 80), (end, 0x80, 60, 17)],
+            vec![(5, 0x90, 60, 90), (15, 0x80, 60, 99)],
+        ]
+    };
+    let before = build_note_event_take(&dir.path().join("before.mid"), &source(10));
+    let target = build_note_event_take(&dir.path().join("target.mid"), &source(15));
+    let edits = dir.path().join("edits.json");
+    let outcome = derive(&before, &target, &edits)
+        .failure()
+        .stderr(predicates::str::contains("different messages"));
+    let report: Value = serde_json::from_slice(&outcome.get_output().stdout).unwrap();
+    assert_eq!(
+        report["refusal"],
+        json!([{"kind":"unranked","track":0,"tick":15}])
+    );
+    assert!(!edits.exists());
+}
+
+#[test]
 fn a_release_and_strike_are_verified_against_both_takes_key_histories() {
     use common::{build_state_tracks, control_change, event_stream, release, strike};
 

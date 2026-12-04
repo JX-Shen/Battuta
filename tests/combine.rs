@@ -2793,3 +2793,111 @@ fn two_deletions_can_expose_a_release_and_strike_across_tracks() {
         assert!(detail.contains(evidence), "{detail}");
     }
 }
+
+#[test]
+fn release_only_cycles_can_use_strike_order_and_keep_every_release_message() {
+    let dir = tempfile::tempdir().unwrap();
+    for (notes, left, right, expected) in [
+        (
+            [
+                (0, 80, 60, 80, 17),
+                (10, 100, 62, 80, 33),
+                (20, 90, 64, 80, 51),
+                (30, 100, 65, 80, 99),
+            ],
+            vec![
+                resize("t0:c0:p60:s0:n0", 20),
+                resize("t0:c0:p62:s10:n0", 1),
+                resize("t0:c0:p62:s10:n0", -1),
+            ],
+            vec![
+                resize("t0:c0:p64:s20:n0", 10),
+                resize("t0:c0:p65:s30:n0", 1),
+                resize("t0:c0:p65:s30:n0", -1),
+            ],
+            [(60, 17), (62, 33), (64, 51), (65, 99)],
+        ),
+        (
+            [
+                (0, 100, 60, 80, 17),
+                (30, 140, 60, 80, 99),
+                (60, 180, 62, 80, 33),
+                (90, 220, 65, 80, 51),
+            ],
+            vec![
+                resize("t0:c0:p60:s30:n0", 160),
+                resize("t0:c0:p60:s0:n0", 200),
+                resize("t0:c0:p62:s60:n0", 120),
+            ],
+            vec![
+                resize("t0:c0:p62:s60:n0", 120),
+                resize("t0:c0:p65:s90:n0", 80),
+                resize("t0:c0:p60:s30:n0", 160),
+            ],
+            [(60, 17), (60, 99), (62, 33), (65, 51)],
+        ),
+    ] {
+        let common = synth(&dir.path().join("common.mid"), &notes, &[], 1000);
+        let left = side(dir.path(), "left", &common, &left);
+        let right = side(dir.path(), "right", &common, &right);
+        let tick = if notes[1].2 == 60 { 300 } else { 100 };
+        for alternatives in [[&left, &right], [&right, &left]] {
+            let output = dir.path().join("output.mid");
+            let outcome = combine(&common, alternatives, &output);
+            assert!(outcome.success, "{}", outcome.stderr);
+            assert_eq!(
+                outcome.document["disclosed_sites"],
+                json!([{"track":0,"tick":tick,"channel":0}])
+            );
+            let releases: Vec<_> = parse(&output).tracks[0]
+                .iter()
+                .filter(|event| event.tick == tick)
+                .filter_map(|event| match event.midi {
+                    Some((0, MidiMessage::NoteOff { key, vel })) => {
+                        Some((key.as_int(), vel.as_int()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(releases, expected);
+        }
+    }
+}
+
+#[test]
+fn both_sides_agreeing_on_written_release_messages_preserves_the_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let common = synth(
+        &dir.path().join("common.mid"),
+        &[
+            (0, 100, 60, 80, 17),
+            (30, 160, 60, 90, 17),
+            (60, 220, 64, 100, 51),
+        ],
+        &[],
+        1000,
+    );
+    let early = resize("t0:c0:p60:s0:n0", 200);
+    let late = resize("t0:c0:p60:s30:n0", 140);
+    let third = resize("t0:c0:p64:s60:n0", 80);
+    let left = side(
+        dir.path(),
+        "left",
+        &common,
+        &[early.clone(), third.clone(), late.clone()],
+    );
+    let right = side(dir.path(), "right", &common, &[late, third, early]);
+    let output = dir.path().join("output.mid");
+    let outcome = combine(&common, [&left, &right], &output);
+    assert!(outcome.success, "{}", outcome.stderr);
+    assert_eq!(outcome.document["disclosed_sites"], json!([]));
+    let releases: Vec<_> = parse(&output).tracks[0]
+        .iter()
+        .filter(|event| event.tick == 300)
+        .filter_map(|event| match event.midi {
+            Some((0, MidiMessage::NoteOff { key, vel })) => Some((key.as_int(), vel.as_int())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(releases, [(60, 17), (64, 51), (60, 17)]);
+}
