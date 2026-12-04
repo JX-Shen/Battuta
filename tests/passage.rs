@@ -24,9 +24,8 @@ use midly::{MetaMessage, MidiMessage, TrackEventKind};
 /// `common::events_of_track` is silent about a program change, and a program
 /// change is the whole of what this file is about: where it falls among the
 /// events sharing its Tick is the fact under test.
-fn order_of_track(path: &std::path::Path, track: usize) -> Vec<(u32, &'static str)> {
-    let bytes = std::fs::read(path).expect("Take is readable");
-    let smf = midly::Smf::parse(&bytes).expect("Take parses");
+fn order_of_track(bytes: &[u8], track: usize) -> Vec<(u32, &'static str)> {
+    let smf = midly::Smf::parse(bytes).expect("Take parses");
     let mut found = Vec::new();
     let mut tick = 0u32;
     for event in &smf.tracks[track] {
@@ -68,8 +67,6 @@ const BAR_2: u32 = 960;
 #[test]
 fn an_inherited_program_on_the_notes_own_track_keeps_its_order() {
     let dir = tempfile::tempdir().expect("temp dir");
-    let fake = fake_fluidsynth(dir.path());
-    let soundfont = common::fake_soundfont(&dir.path().join("rig.sf2"));
     let take = common::build_take_setting(
         &dir.path().join("together.mid"),
         PPQ,
@@ -84,18 +81,8 @@ fn an_inherited_program_on_the_notes_own_track_keeps_its_order() {
         &[],
     );
 
-    let output = mid()
-        .args(["play"])
-        .arg(&take)
-        .args(["--bars", "2:2", "--rig"])
-        .arg(&soundfont)
-        .env("PATH", &fake.dir)
-        .output()
-        .expect("mid runs");
-    assert!(output.status.success(), "play failed: {output:?}");
-
     assert_eq!(
-        order_of_track(&fake.handed, 1),
+        order_of_track(&cut_passage(&take, "2:2"), 1),
         vec![
             (0, "program"),
             (0, "strikes"),
@@ -421,8 +408,6 @@ fn a_passage_carries_the_events_through_its_last_kept_release() {
 
     for closing in [[cut, omitted], [omitted, cut]] {
         let dir = tempfile::tempdir().unwrap();
-        let fake = fake_fluidsynth(dir.path());
-        let rig = common::fake_soundfont(&dir.path().join("rig.sf2"));
         let take = passage_case(
             &dir.path().join("tail.mid"),
             &[
@@ -440,21 +425,11 @@ fn a_passage_carries_the_events_through_its_last_kept_release() {
                 .concat(),
             ],
         );
-        let output = mid()
-            .arg("play")
-            .arg(take)
-            .args(["--bars", "2:2", "--rig"])
-            .arg(rig)
-            .env("PATH", &fake.dir)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "play failed: {output:?}");
-
-        let bytes = std::fs::read(&fake.handed).unwrap();
-        let handed = midly::Smf::parse(&bytes).unwrap();
+        let bytes = cut_passage(&take, "2:2");
+        let passage = midly::Smf::parse(&bytes).unwrap();
         let events = |track: usize| {
             let mut tick = 0;
-            handed.tracks[track]
+            passage.tracks[track]
                 .iter()
                 .map(|event| {
                     tick += event.delta.as_int();
@@ -609,10 +584,10 @@ fn safe_state_landings_remain_playable() {
                 .unwrap();
             assert!(output.status.success(), "{which}, {shape}: {output:?}");
             assert!(fake.log.exists() && fake.handed.exists());
-            let bytes = std::fs::read(&fake.handed).unwrap();
+            let bytes = cut_passage(&take, "2:2");
             let smf = midly::Smf::parse(&bytes).unwrap();
-            // Check the carried events directly, including duplicate values
-            // and source-track order, rather than trusting mid diff as oracle.
+            // Check duplicate values and order on each track of the passage.
+            assert_eq!(smf.tracks.len(), tracks.len() + 1);
             for (source, output) in tracks.iter().zip(&smf.tracks[1..]) {
                 let mut tick = 0;
                 let actual: Vec<_> = output
@@ -720,6 +695,17 @@ fn events_at_ticks<'a>(track: &[midly::TrackEvent<'a>]) -> Vec<(u32, TrackEventK
         .collect()
 }
 
+/// Observe the passage's tracks before the Rig combines them (#145).
+fn cut_passage(path: &std::path::Path, bars: &str) -> Vec<u8> {
+    let passage = battuta::Take::read(path)
+        .unwrap()
+        .passage(bars.parse().unwrap())
+        .unwrap();
+    let output = path.with_file_name("selected.mid");
+    passage.write(&output).unwrap();
+    std::fs::read(output).unwrap()
+}
+
 fn play_passage(path: &std::path::Path, bars: &str, dir: &std::path::Path) -> Vec<u8> {
     let fake = fake_fluidsynth(dir);
     let rig = common::fake_soundfont(&dir.join("rig.sf2"));
@@ -749,10 +735,10 @@ fn the_end_of_the_take_keeps_its_controllers_in_written_order() {
                 common::control_change(tick, 11, 0),
             ]],
         );
-        let bytes = play_passage(&take, "2:2", dir.path());
-        let handed = midly::Smf::parse(&bytes).unwrap();
+        let bytes = cut_passage(&take, "2:2");
+        let passage = midly::Smf::parse(&bytes).unwrap();
         assert_eq!(
-            events_at_ticks(&handed.tracks[1]),
+            events_at_ticks(&passage.tracks[1]),
             vec![
                 common::strike(0, 60),
                 common::control_change(240, 64, 127),
@@ -820,10 +806,10 @@ fn an_unpaired_release_keeps_its_written_track_order_and_encoding() {
             ],
         ],
     );
-    let bytes = play_passage(&take, "2:2", dir.path());
-    let handed = midly::Smf::parse(&bytes).unwrap();
+    let bytes = cut_passage(&take, "2:2");
+    let passage = midly::Smf::parse(&bytes).unwrap();
     assert_eq!(
-        events_at_ticks(&handed.tracks[1]),
+        events_at_ticks(&passage.tracks[1]),
         vec![
             (40, real_off.1),
             (40, marker.1),
@@ -831,7 +817,7 @@ fn an_unpaired_release_keeps_its_written_track_order_and_encoding() {
             (960, TrackEventKind::Meta(MetaMessage::EndOfTrack)),
         ]
     );
-    assert_eq!(events_at_ticks(&handed.tracks[2])[1].0, 160);
+    assert_eq!(events_at_ticks(&passage.tracks[2])[1].0, 160);
 }
 
 #[test]
@@ -859,8 +845,8 @@ fn an_unpaired_release_travels_in_the_tail_and_can_end_a_kept_voice() {
         &dir.path().join("tail-release.mid"),
         &[voice, vec![independent]],
     );
-    let handed = play_passage(&take, "2:2", dir.path());
-    let smf = midly::Smf::parse(&handed).unwrap();
+    let bytes = cut_passage(&take, "2:2");
+    let smf = midly::Smf::parse(&bytes).unwrap();
     assert_eq!(events_at_ticks(&smf.tracks[2])[0], (1140, independent.1));
     assert_eq!(events_at_ticks(&smf.tracks[1]).last().unwrap().0, 1440);
     assert!(!events_at_ticks(&smf.tracks[1]).contains(&common::tempo(1520, 1_000_000)));
@@ -875,8 +861,8 @@ fn overwritten_tempo_and_controller_statements_keep_their_order_without_competin
         let voice = vec![common::strike(1080, 60), common::release(1440, 60)];
         let path = dir.path().join(format!("settled-{kind}.mid"));
         let take = passage_case(&path, &[first.clone(), second.clone(), voice.clone()]);
-        let handed = play_passage(&take, "2:2", dir.path());
-        let smf = midly::Smf::parse(&handed).unwrap();
+        let bytes = cut_passage(&take, "2:2");
+        let smf = midly::Smf::parse(&bytes).unwrap();
         assert_eq!(
             &events_at_ticks(&smf.tracks[1])[..2],
             &[(0, first[0].1), (0, first[1].1)]
@@ -920,8 +906,8 @@ fn a_passage_refuses_conflicting_inherited_channel_pressure_per_channel() {
         ),
     ] {
         passage_case(&path, &tracks);
-        let handed = play_passage(&path, "2:2", dir.path());
-        let smf = midly::Smf::parse(&handed).unwrap();
+        let bytes = cut_passage(&path, "2:2");
+        let smf = midly::Smf::parse(&bytes).unwrap();
         assert_eq!(&events_at_ticks(&smf.tracks[1])[..pressure.len()], pressure);
     }
 }
@@ -941,8 +927,8 @@ fn earlier_voice_cuts_stay_behind_but_cuts_in_the_passage_and_tail_travel() {
                 vec![common::strike(960, 60), common::release(2160, 60)],
             ],
         );
-        let handed = play_passage(&take, "2:2", dir.path());
-        let smf = midly::Smf::parse(&handed).unwrap();
+        let bytes = cut_passage(&take, "2:2");
+        let smf = midly::Smf::parse(&bytes).unwrap();
         assert_eq!(
             &events_at_ticks(&smf.tracks[1])[..2],
             &[
@@ -1029,7 +1015,7 @@ fn a_passage_does_not_reactivate_an_expired_channel_prefix_for_an_instrument_nam
     ] {
         assert!(error.contains(phrase), "{error}");
     }
-    let whole = play_passage(&path, "1:2", dir.path());
+    let whole = cut_passage(&path, "1:2");
     let smf = midly::Smf::parse(&whole).unwrap();
     assert_eq!(&events_at_ticks(&smf.tracks[1])[..voice.len()], voice);
 
@@ -1038,7 +1024,7 @@ fn a_passage_does_not_reactivate_an_expired_channel_prefix_for_an_instrument_nam
         .filter(|(tick, _)| !matches!(tick, 120 | 360))
         .collect();
     passage_case(&path, &[continuous]);
-    let bytes = play_passage(&path, "2:2", dir.path());
+    let bytes = cut_passage(&path, "2:2");
     let smf = midly::Smf::parse(&bytes).unwrap();
     assert_eq!(
         &events_at_ticks(&smf.tracks[1])[..3],
@@ -1057,10 +1043,10 @@ fn only_final_program_statements_compete_without_a_bank_select_or_reader() {
         &path,
         &[programs.clone(), restatement.clone(), notes.clone()],
     );
-    let bytes = play_passage(&take, "2:2", dir.path());
-    let handed = midly::Smf::parse(&bytes).unwrap();
+    let bytes = cut_passage(&take, "2:2");
+    let passage = midly::Smf::parse(&bytes).unwrap();
     assert_eq!(
-        &events_at_ticks(&handed.tracks[1])[..2],
+        &events_at_ticks(&passage.tracks[1])[..2],
         &[state(0, 0, "program", 40), state(0, 0, "program", 60)]
     );
 
@@ -1219,14 +1205,12 @@ fn a_passage_refuses_to_collapse_sysex_order_across_tracks() {
         }
 
         let take = passage_case(&path, &[vec![first, second]]);
-        let bytes = play_passage(&take, "2:2", dir.path());
-        let handed = midly::Smf::parse(&bytes).unwrap();
+        let bytes = cut_passage(&take, "2:2");
+        let passage = midly::Smf::parse(&bytes).unwrap();
         assert_eq!(
-            &events_at_ticks(&handed.tracks[1])[..2],
+            &events_at_ticks(&passage.tracks[1])[..2],
             &[(0, first.1), (0, second.1)]
         );
-        std::fs::remove_file(dir.path().join("handed.mid")).unwrap();
-
         let take = passage_case(&path, &[vec![first], vec![(first.0, second.1)]]);
         assert!(battuta::Take::read(&take)
             .unwrap()
@@ -1330,7 +1314,7 @@ fn the_opening_keeps_non_realtime_tuning_in_order_with_the_strike_that_reads_it(
         assert!(source.passage("2:2".parse().unwrap()).is_ok());
     }
     passage_case(&path, &[[vec![tuning], voice.clone()].concat()]);
-    let bytes = play_passage(&path, "2:2", dir.path());
+    let bytes = cut_passage(&path, "2:2");
     let smf = midly::Smf::parse(&bytes).unwrap();
     assert_eq!(
         &events_at_ticks(&smf.tracks[1])[..2],
@@ -1376,7 +1360,7 @@ fn a_passage_refuses_conflicting_octave_and_single_note_tuning_on_the_shared_def
             .is_ok());
     }
     passage_case(&path, &[vec![(240, SCALE), (480, SINGLE)], voice]);
-    let bytes = play_passage(&path, "2:2", dir.path());
+    let bytes = cut_passage(&path, "2:2");
     let smf = midly::Smf::parse(&bytes).unwrap();
     assert_eq!(
         &events_at_ticks(&smf.tracks[1])[..2],
@@ -1461,7 +1445,7 @@ fn an_empty_track_keeps_its_short_end_in_a_long_passage() {
         16384,
         vec![voice.clone(), vec![(0, END_OF_TRACK)]],
     );
-    let bytes = play_passage(&take, "1:4096", dir.path());
+    let bytes = cut_passage(&take, "1:4096");
     let smf = midly::Smf::parse(&bytes).unwrap();
     assert_eq!(events_at_ticks(&smf.tracks[0]), voice);
     assert_eq!(events_at_ticks(&smf.tracks[1]), [(0, END_OF_TRACK)]);
@@ -1537,7 +1521,6 @@ fn play_and_render_disclose_overlaps_with_the_omitted_events_without_carrying_th
                 1120,
                 "t2:c0:p60:s1050:n0",
                 "t1:c0:p60:s720:n0",
-                2,
                 [90, 480],
             )),
         ),
@@ -1548,7 +1531,6 @@ fn play_and_render_disclose_overlaps_with_the_omitted_events_without_carrying_th
                 2160,
                 "t1:c0:p60:s1600:n0",
                 "t1:c0:p60:s2160:n0",
-                1,
                 [640, 2040],
             )),
         ),
@@ -1572,7 +1554,7 @@ fn play_and_render_disclose_overlaps_with_the_omitted_events_without_carrying_th
             assert!(output.status.success(), "{output:?}");
             let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
             let stderr = String::from_utf8(output.stderr).unwrap();
-            if let Some((event, tick, kept, omitted, track, [strike, release])) = fact {
+            if let Some((event, tick, kept, omitted, [strike, release])) = fact {
                 assert_eq!(
                     json["passage_note_overlaps"],
                     serde_json::json!([{
@@ -1585,7 +1567,7 @@ fn play_and_render_disclose_overlaps_with_the_omitted_events_without_carrying_th
                 );
                 let bytes = std::fs::read(&fake.handed).unwrap();
                 let handed = midly::Smf::parse(&bytes).unwrap();
-                let notes: Vec<_> = events_at_ticks(&handed.tracks[track])
+                let notes: Vec<_> = events_at_ticks(&handed.tracks[0])
                     .into_iter()
                     .filter(|(_, kind)| {
                         matches!(
@@ -1601,11 +1583,6 @@ fn play_and_render_disclose_overlaps_with_the_omitted_events_without_carrying_th
                     notes,
                     [common::strike(strike, 60), common::release(release, 60)]
                 );
-                if event == "release" {
-                    assert!(events_at_ticks(&handed.tracks[1])
-                        .iter()
-                        .all(|(_, kind)| matches!(kind, TrackEventKind::Meta(_))));
-                }
             } else {
                 assert!(json.get("passage_note_overlaps").is_none());
                 assert!(!stderr.contains("omits the"), "{stderr}");
@@ -1679,8 +1656,8 @@ fn a_passage_carries_tempo_and_state_until_the_kept_notes_stop_sounding() {
             ],
         ],
     );
-    let handed = play_passage(&take, "2:2", dir.path());
-    let smf = midly::Smf::parse(&handed).unwrap();
+    let bytes = cut_passage(&take, "2:2");
+    let smf = midly::Smf::parse(&bytes).unwrap();
     let end = (1200, TrackEventKind::Meta(MetaMessage::EndOfTrack));
     assert_eq!(
         events_at_ticks(&smf.tracks[1]),
@@ -1723,8 +1700,8 @@ fn a_pedal_that_never_lifts_carries_the_take_to_its_written_end() {
             vec![common::strike(2100, 72), common::release(3000, 72)],
         ],
     );
-    let handed = play_passage(&take, "2:2", dir.path());
-    let smf = midly::Smf::parse(&handed).unwrap();
+    let bytes = cut_passage(&take, "2:2");
+    let smf = midly::Smf::parse(&bytes).unwrap();
     assert_eq!(
         events_at_ticks(&smf.tracks[2]),
         vec![(2040, TrackEventKind::Meta(MetaMessage::EndOfTrack))],
@@ -1746,7 +1723,7 @@ fn a_cut_ends_held_sound_and_all_notes_off_obeys_the_pedals() {
                     common::control_change(2160, pedal, 0),
                 ]],
             );
-            let bytes = play_passage(&path, "2:2", dir.path());
+            let bytes = cut_passage(&path, "2:2");
             let smf = midly::Smf::parse(&bytes).unwrap();
             let events = events_at_ticks(&smf.tracks[1]);
             assert_eq!(
@@ -1776,7 +1753,7 @@ fn a_sostenuto_pedal_latches_only_notes_held_when_it_goes_down() {
             common::control_change(2160, 66, 0),
         ]],
     );
-    let bytes = play_passage(&path, "2:2", dir.path());
+    let bytes = cut_passage(&path, "2:2");
     let smf = midly::Smf::parse(&bytes).unwrap();
     let events = events_at_ticks(&smf.tracks[1]);
     assert_eq!(events[events.len() - 2], common::release(790, 60));
@@ -1796,7 +1773,7 @@ fn a_source_pedal_release_collision_keeps_the_possible_held_tail() {
         vec![pedals.clone(), notes.clone()],
     ] {
         let path = passage_case(&dir.path().join("unranked-pedal.mid"), &tracks);
-        let bytes = play_passage(&path, "2:2", dir.path());
+        let bytes = cut_passage(&path, "2:2");
         let smf = midly::Smf::parse(&bytes).unwrap();
         assert_eq!(
             smf.tracks
@@ -1811,7 +1788,7 @@ fn a_source_pedal_release_collision_keeps_the_possible_held_tail() {
         &dir.path().join("ranked-pedal.mid"),
         &[notes.into_iter().chain(pedals).collect()],
     );
-    let bytes = play_passage(&path, "2:2", dir.path());
+    let bytes = cut_passage(&path, "2:2");
     let smf = midly::Smf::parse(&bytes).unwrap();
     assert_eq!(events_at_ticks(&smf.tracks[1]).last().unwrap().0, 960);
 }
@@ -1831,7 +1808,7 @@ fn an_unranked_pedal_lift_does_not_reorder_the_notes_own_track() {
     // Rank. The other track can lift it anywhere without catching the note.
     for tracks in [vec![notes.clone(), lift.clone()], vec![lift, notes]] {
         let path = passage_case(&dir.path().join("ranked-release.mid"), &tracks);
-        let bytes = play_passage(&path, "2:2", dir.path());
+        let bytes = cut_passage(&path, "2:2");
         let smf = midly::Smf::parse(&bytes).unwrap();
         let events: Vec<_> = smf
             .tracks

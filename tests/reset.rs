@@ -882,11 +882,11 @@ fn safe_reset_passages_keep_literal_events_and_carried_ambiguity() {
     let cases = [
         (
             vec![vec![(0, control(0, 11, 80)), (480, reset(0))]],
-            vec![(1, 0, 0, 11, 80), (1, 0, 0, 121, 0)],
+            vec![(0, 0, 0, 11, 80), (0, 0, 0, 121, 0)],
         ),
         (
             vec![vec![(0, reset(0)), (480, control(0, 11, 80))]],
-            vec![(1, 0, 0, 121, 0), (1, 0, 0, 11, 80)],
+            vec![(0, 0, 0, 121, 0), (0, 0, 0, 11, 80)],
         ),
         (
             vec![vec![
@@ -894,15 +894,15 @@ fn safe_reset_passages_keep_literal_events_and_carried_ambiguity() {
                 (480, reset(0)),
                 (600, control(0, 11, 70)),
             ]],
-            vec![(1, 0, 0, 11, 80), (1, 0, 0, 121, 0), (1, 0, 0, 11, 70)],
+            vec![(0, 0, 0, 11, 80), (0, 0, 0, 121, 0), (0, 0, 0, 11, 70)],
         ),
         (
             vec![vec![(0, control(0, 11, 80))], vec![(480, reset(1))]],
-            vec![(1, 0, 0, 11, 80), (2, 0, 1, 121, 0)],
+            vec![(0, 0, 0, 11, 80), (0, 0, 1, 121, 0)],
         ),
         (
             vec![vec![(480, control(0, 11, 80))], vec![(480, reset(0))]],
-            vec![(1, 0, 0, 11, 80), (2, 0, 0, 121, 0)],
+            vec![(0, 0, 0, 11, 80), (0, 0, 0, 121, 0)],
         ),
     ];
     for (mut tracks, expected) in cases {
@@ -935,7 +935,7 @@ fn safe_reset_passages_keep_literal_events_and_carried_ambiguity() {
             let bytes = std::fs::read(&fake.handed).unwrap();
             let smf = Smf::parse(&bytes).unwrap();
             let mut tick = 0;
-            let notes: Vec<_> = smf.tracks[1]
+            let notes: Vec<_> = smf.tracks[0]
                 .iter()
                 .filter_map(|event| {
                     tick += event.delta.as_int();
