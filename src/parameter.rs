@@ -448,7 +448,10 @@ impl Channel {
     fn read_selectors(&mut self, events: &[Event]) {
         let tracks: Vec<_> = events.chunk_by(|a, b| a.source.0 == b.source.0).collect();
         for family in [ParameterKind::Rpn, ParameterKind::Nrpn] {
-            for index in 0..2 {
+            for (index, number) in self.selection.numbers[family as usize]
+                .iter_mut()
+                .enumerate()
+            {
                 let mut last_writes = tracks.iter().filter_map(|track| {
                     track
                         .iter()
@@ -456,12 +459,11 @@ impl Channel {
                         .find_map(|event| event.operation.selector_byte(family, index))
                 });
                 if let Some(first) = last_writes.next() {
-                    self.selection.numbers[family as usize][index] =
-                        if last_writes.all(|value| value == first) {
-                            Byte::Known(first)
-                        } else {
-                            Byte::Undeterminable
-                        };
+                    *number = if last_writes.all(|value| value == first) {
+                        Byte::Known(first)
+                    } else {
+                        Byte::Undeterminable
+                    };
                 }
             }
         }
