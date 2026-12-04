@@ -12,7 +12,9 @@ use crate::note::{match_notes, strike_address, Note, StackedNoteMatch};
 use crate::rank::{departures, Departure, RankedPairKind};
 use crate::take::{write_atomically, Take};
 use crate::track::{invalid_track_ends, stated_by, valued, ChannelState, Statement};
-use crate::uncompared::{sysex_order_changed_at_tick, uncompared, Uncompared};
+use crate::uncompared::{
+    gm_system_on_completions, sysex_order_changed_at_tick, uncompared, Uncompared,
+};
 use midly::{MetaMessage, MidiMessage, Smf, TrackEvent, TrackEventKind};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -1536,29 +1538,34 @@ fn rank_changes(
 }
 
 fn statements_before_gm_reset(events: &[TrackEventKind<'_>]) -> BTreeSet<Statement> {
-    let mut seen = BTreeSet::new();
+    let mut completions = gm_system_on_completions(events.iter().copied().map(|event| (0, event)))
+        .into_iter()
+        .rev()
+        .peekable();
     let mut overwritten = BTreeSet::new();
+    if completions.peek().is_none() {
+        return overwritten;
+    }
+    let mut seen = BTreeSet::new();
     let mut reset = None;
-    for &event in events.iter().rev() {
-        match event {
-            TrackEventKind::SysEx(payload)
-                if crate::rank::gm_system_on(payload)
-                    && (reset.is_none() || payload[1] == 0x7f) =>
-            {
+    for (index, event) in events.iter().enumerate().rev() {
+        if let Some((_, payload)) = completions.next_if(|(completion, _)| *completion == index) {
+            if reset.is_none() || payload[1] == 0x7f {
                 reset = Some(payload);
             }
-            TrackEventKind::Midi { message, .. } => {
-                let Some(statement) = stated_by(&event) else {
-                    continue;
-                };
-                if seen.insert(statement)
-                    && reset
-                        .is_some_and(|payload| crate::rank::gm_system_on_resets(payload, message))
-                {
-                    overwritten.insert(statement);
-                }
-            }
-            _ => {}
+        }
+        let TrackEventKind::Midi { message, .. } = *event else {
+            continue;
+        };
+        let Some(statement) = stated_by(event) else {
+            continue;
+        };
+        if seen.insert(statement)
+            && reset
+                .as_deref()
+                .is_some_and(|payload| crate::rank::gm_system_on_resets(payload, message))
+        {
+            overwritten.insert(statement);
         }
     }
     overwritten

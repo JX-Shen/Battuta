@@ -1809,21 +1809,27 @@ const GM2_SYSTEM_ON: &[u8] = &[0x7e, 0x7f, 0x09, 0x03, 0xf7];
 
 fn gm_statement_takes(
     dir: &Path,
-    payload: &'static [u8],
+    reset: &[(u32, TrackEventKind<'static>)],
     statement: (u32, TrackEventKind<'static>),
 ) -> [PathBuf; 2] {
     use common::{build_state_tracks, release, strike};
 
-    let take = |name, first, second| {
-        build_state_tracks(
-            &dir.join(name),
-            &[vec![first, second, strike(720, 60), release(960, 60)]],
-        )
+    let take = |name, mut events: Vec<_>| {
+        events.extend([strike(720, 60), release(960, 60)]);
+        build_state_tracks(&dir.join(name), &[events])
     };
-    let gm = (480, TrackEventKind::SysEx(payload));
     [
-        take("statement-first.mid", statement, gm),
-        take("reset-first.mid", gm, statement),
+        take(
+            "statement-first.mid",
+            [statement]
+                .into_iter()
+                .chain(reset.iter().copied())
+                .collect(),
+        ),
+        take(
+            "reset-first.mid",
+            reset.iter().copied().chain([statement]).collect(),
+        ),
     ]
 }
 
@@ -1841,11 +1847,23 @@ fn diff_discloses_a_channel_statement_swapped_with_broadcast_gm_system_on() {
             vel: u7::new(80),
         }),
     );
+    let gm1 = [(480, TrackEventKind::SysEx(GM_SYSTEM_ON))];
+    let gm2 = [(480, TrackEventKind::SysEx(GM2_SYSTEM_ON))];
+    let gm1_split = [
+        (480, TrackEventKind::SysEx(&[0x7e, 0x7f, 0x09])),
+        (480, TrackEventKind::Escape(&[0x01, 0xf7])),
+    ];
+    let gm2_split = [
+        (480, TrackEventKind::SysEx(&[0x7e, 0x7f, 0x09, 0x03])),
+        (480, TrackEventKind::Escape(&[0xf7])),
+    ];
     for (reset, statement) in [
-        (GM_SYSTEM_ON, common::control_change(480, 11, 80)),
-        (GM2_SYSTEM_ON, common::pitch_bend_on(15, 480, 4096)),
-        (GM_SYSTEM_ON, channel_pressure),
-        (GM2_SYSTEM_ON, key_pressure),
+        (&gm1[..], common::control_change(480, 11, 80)),
+        (&gm2, common::pitch_bend_on(15, 480, 4096)),
+        (&gm1, channel_pressure),
+        (&gm2, key_pressure),
+        (&gm1_split, common::control_change(480, 11, 80)),
+        (&gm2_split, common::program_change(480, 40)),
     ] {
         let [a, b] = gm_statement_takes(dir.path(), reset, statement);
         for (before, after) in [(&a, &b), (&b, &a)] {
@@ -1877,7 +1895,11 @@ fn diff_leaves_addressed_and_unfinished_gm_messages_out_of_controller_order() {
     let dir = tempfile::tempdir().unwrap();
     let expression = common::control_change(480, 11, 80);
     for payload in [&[0x7e, 0x10, 0x09, 0x01, 0xf7][..], &GM_SYSTEM_ON[..4]] {
-        let [a, b] = gm_statement_takes(dir.path(), payload, expression);
+        let [a, b] = gm_statement_takes(
+            dir.path(),
+            &[(480, TrackEventKind::SysEx(payload))],
+            expression,
+        );
         for (before, after) in [(&a, &b), (&b, &a)] {
             assert_eq!(
                 diff_json(before.to_str().unwrap(), after)["not_compared"],
@@ -1919,12 +1941,17 @@ fn diff_has_no_reset_order_change_when_independent_controllers_swap_after_the_re
 
 #[test]
 fn derive_replays_expression_after_broadcast_gm_system_on_and_refuses_the_reverse() {
+    assert_expression_reset_replay(&[(480, TrackEventKind::SysEx(GM_SYSTEM_ON))]);
+    assert_expression_reset_replay(&[
+        (480, TrackEventKind::SysEx(&[0x7e, 0x7f, 0x09])),
+        (480, TrackEventKind::Escape(&[0x01, 0xf7])),
+    ]);
+}
+
+fn assert_expression_reset_replay(reset: &[(u32, TrackEventKind<'static>)]) {
     let dir = tempfile::tempdir().unwrap();
-    let [expression_first, reset_first] = gm_statement_takes(
-        dir.path(),
-        GM_SYSTEM_ON,
-        common::control_change(480, 11, 80),
-    );
+    let [expression_first, reset_first] =
+        gm_statement_takes(dir.path(), reset, common::control_change(480, 11, 80));
     let edits = dir.path().join("edits.json");
     let derive = |before, after| {
         mid()

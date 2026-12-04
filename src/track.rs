@@ -104,6 +104,8 @@ struct Slot<'a> {
     source_tick: Option<u32>,
     source_kind: TrackEventKind<'a>,
     kind: TrackEventKind<'a>,
+    /// This slot completes a broadcast GM System On at its Tick (#143).
+    broadcast_gm_reset: bool,
     /// Where this event falls among the events sharing its Tick — which of
     /// them a synthesiser meets first. Starts spaced by `RANK_SPACING` from an
     /// original's own index, rather than equal to it, so a Rank can always be
@@ -248,21 +250,17 @@ impl Statement {
     }
 
     /// A reset also writes the state it clears for placement (#110, #143).
-    fn is_written_by(self, kind: &TrackEventKind) -> bool {
-        self.is_stated_by(kind)
+    fn is_written_by(self, slot: &Slot<'_>) -> bool {
+        slot.broadcast_gm_reset
+            || self.is_stated_by(&slot.kind)
             || matches!(
-                (self.state, kind),
+                (self.state, slot.kind),
                 (ChannelState::Controller(number), TrackEventKind::Midi {
                     channel,
                     message: MidiMessage::Controller { controller, .. },
                 }) if channel.as_int() == self.channel
                     && controller.as_int() == crate::controller::RESET_ALL_CONTROLLERS
                     && rank::resets_controller(number)
-            )
-            || matches!(
-                kind,
-                TrackEventKind::SysEx(payload)
-                    if rank::gm_system_on(payload) && payload[1] == 0x7f
             )
     }
 }
@@ -296,11 +294,18 @@ impl<'a> Rewrite<'a> {
                 source_tick: Some(tick),
                 source_kind: event.kind,
                 kind: event.kind,
+                broadcast_gm_reset: false,
                 rank: slots.len() as i64 * RANK_SPACING,
                 alive: true,
                 written: None,
                 placed: None,
             });
+        }
+        let resets = crate::uncompared::gm_system_on_completions(
+            slots.iter().map(|slot| (slot.tick, slot.kind)),
+        );
+        for (index, payload) in resets {
+            slots[index].broadcast_gm_reset = payload[1] == 0x7f;
         }
         Rewrite { slots, writes: 0 }
     }
@@ -319,6 +324,7 @@ impl<'a> Rewrite<'a> {
             source_tick: None,
             source_kind: kind,
             kind,
+            broadcast_gm_reset: false,
             rank: 0,
             alive: true,
             written: None,
@@ -420,7 +426,7 @@ impl<'a> Rewrite<'a> {
         let statement = Statement::program(channel);
         let reset = self
             .sharing(index)
-            .filter(|slot| slot.rank > program.rank && statement.is_written_by(&slot.kind))
+            .filter(|slot| slot.rank > program.rank && statement.is_written_by(slot))
             .map(|slot| slot.rank)
             .min();
         reset.is_some_and(|rank| self.has_reader_between(index, channel, program, rank))
@@ -482,7 +488,7 @@ impl<'a> Rewrite<'a> {
     pub(crate) fn state_is_overwritten(&self, index: usize, statement: Statement) -> bool {
         let rank = self.slots[index].rank;
         self.sharing(index)
-            .any(|slot| slot.rank > rank && statement.is_written_by(&slot.kind))
+            .any(|slot| slot.rank > rank && statement.is_written_by(slot))
     }
 
     fn last_at(&self, tick: u32, matches: impl Fn(&TrackEventKind) -> bool) -> Option<usize> {
@@ -894,7 +900,7 @@ impl<'a> Rewrite<'a> {
         //    Edit's value is not the one in force.
         let after = self
             .sharing(placing)
-            .filter(|slot| statement.is_written_by(&slot.kind))
+            .filter(|slot| statement.is_written_by(slot))
             .map(|slot| slot.rank)
             .max();
         // 2. Find the first reader or strike after the same-address statement.
@@ -1034,7 +1040,7 @@ impl<'a> Rewrite<'a> {
     ) -> Result<()> {
         let governs_from = self
             .sharing(index)
-            .filter(|other| other.rank < slot.rank && statement.is_written_by(&other.kind))
+            .filter(|other| other.rank < slot.rank && statement.is_written_by(other))
             .map(|other| other.rank)
             .max();
         for behind in self.sharing(index).filter(|behind| {

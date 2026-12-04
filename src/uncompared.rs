@@ -9,7 +9,7 @@
 use crate::controller::FIRST_CHANNEL_MODE;
 use crate::note::{Note, NoteId};
 use crate::track::{PrematureTrackEnd, TrackEnding};
-use midly::{MetaMessage, MidiMessage, TrackEvent, TrackEventKind};
+use midly::{num::u4, MetaMessage, MidiMessage, TrackEvent, TrackEventKind};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -1035,6 +1035,26 @@ pub(crate) fn complete_sysex<'a, Place: Copy>(
     complete
 }
 
+/// GM System On at the completing event. A split message has to be broadcast
+/// and contained within one Tick (#134, #143).
+pub(crate) fn gm_system_on_completions<'a>(
+    events: impl IntoIterator<Item = (u32, TrackEventKind<'a>)>,
+) -> Vec<(usize, Cow<'a, [u8]>)> {
+    let positioned = events
+        .into_iter()
+        .enumerate()
+        .map(|(index, (tick, event))| ((tick, index), event));
+    complete_sysex(positioned)
+        .into_iter()
+        .filter_map(|((start, first), (end, index), payload)| {
+            (start == end
+                && crate::rank::gm_system_on(&payload)
+                && (first == index || payload[1] == 0x7f))
+                .then_some((index, payload))
+        })
+        .collect()
+}
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum SystemOrder {
     ResetAndStatement,
@@ -1046,15 +1066,12 @@ pub(crate) fn system_order_changes(
     after: &midly::Smf<'_>,
 ) -> Vec<(usize, u32, SystemOrder)> {
     let mut changes = Vec::new();
-    let resets =
-        |reset: &TrackEventKind<'_>, statement: &TrackEventKind<'_>| match (reset, statement) {
-            (TrackEventKind::SysEx(payload), TrackEventKind::Midi { message, .. }) => {
-                crate::rank::gm_system_on_resets(payload, *message)
-            }
-            _ => false,
-        };
-    let midi = |event: &TrackEventKind<'_>| matches!(event, TrackEventKind::Midi { .. });
-    let escape = |event: &TrackEventKind<'_>| matches!(event, TrackEventKind::Escape(_));
+    let resets = |reset: &SystemEvent<'_>, statement: &SystemEvent<'_>| match (reset, statement) {
+        (SystemEvent::Reset(payload), SystemEvent::Midi(_, message)) => {
+            crate::rank::gm_system_on_resets(payload, *message)
+        }
+        _ => false,
+    };
     for (track, (before, after)) in before.tracks.iter().zip(&after.tracks).enumerate() {
         if before == after {
             continue;
@@ -1068,7 +1085,11 @@ pub(crate) fn system_order_changes(
                 changes.push((track, tick, SystemOrder::ResetAndStatement));
             }
             if order_reversed(&before, after, |a, b| {
-                (escape(a) && midi(b)) || (midi(a) && escape(b))
+                matches!(
+                    (a, b),
+                    (SystemEvent::Escape(_), SystemEvent::Midi(..))
+                        | (SystemEvent::Midi(..), SystemEvent::Escape(_))
+                )
             }) {
                 changes.push((track, tick, SystemOrder::EscapeAndChannel));
             }
@@ -1077,38 +1098,47 @@ pub(crate) fn system_order_changes(
     changes
 }
 
-fn system_sequences<'a>(
-    events: &[midly::TrackEvent<'a>],
-) -> BTreeMap<u32, Vec<TrackEventKind<'a>>> {
+#[derive(Eq, PartialEq, Hash)]
+enum SystemEvent<'a> {
+    Reset(Cow<'a, [u8]>),
+    Escape(&'a [u8]),
+    Midi(u4, MidiMessage),
+}
+
+fn system_sequences<'a>(events: &[midly::TrackEvent<'a>]) -> BTreeMap<u32, Vec<SystemEvent<'a>>> {
+    let by_tick = events.iter().scan(0, |tick, event| {
+        *tick += event.delta.as_int();
+        Some((*tick, event.kind))
+    });
+    let mut resets = gm_system_on_completions(by_tick.clone())
+        .into_iter()
+        .peekable();
     let mut sites = BTreeMap::new();
     let mut at = Vec::new();
     let mut tick = 0;
     let mut continuing = false;
     let finish = |sites: &mut BTreeMap<_, _>, tick, at: &mut Vec<_>| {
-        if at
-            .iter()
-            .any(|kind| !matches!(kind, TrackEventKind::Midi { .. }))
-        {
+        if at.iter().any(|kind| !matches!(kind, SystemEvent::Midi(..))) {
             sites.insert(tick, std::mem::take(at));
         } else {
             at.clear();
         }
     };
-    for event in events {
-        let delta = event.delta.as_int();
-        if delta != 0 {
+    for (index, (event_tick, kind)) in by_tick.enumerate() {
+        if event_tick != tick {
             finish(&mut sites, tick, &mut at);
-            tick += delta;
+            tick = event_tick;
         }
-        match event.kind {
-            TrackEventKind::SysEx(payload) => {
-                continuing = !payload.ends_with(&[0xf7]);
-                if crate::rank::gm_system_on(payload) {
-                    at.push(event.kind);
-                }
-            }
+        if let Some((_, payload)) = resets.next_if(|(completion, _)| *completion == index) {
+            at.push(SystemEvent::Reset(payload));
+        }
+        match kind {
+            TrackEventKind::SysEx(payload) => continuing = !payload.ends_with(&[0xf7]),
             TrackEventKind::Escape(bytes) if continuing => continuing = !bytes.ends_with(&[0xf7]),
-            TrackEventKind::Escape(_) | TrackEventKind::Midi { .. } => at.push(event.kind),
+            TrackEventKind::Escape(bytes) => at.push(SystemEvent::Escape(bytes)),
+            TrackEventKind::Midi { channel, message } => {
+                at.push(SystemEvent::Midi(channel, message))
+            }
             _ => {}
         }
     }

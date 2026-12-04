@@ -472,30 +472,39 @@ fn a_repeated_program_crosses_gm_system_on_without_revoicing_an_earlier_strike()
     let e4 = strike(480, 64);
     let program = program_change(480, 40);
     let releases = [release(720, 60), release(720, 64)];
-    for payload in [
-        &[0x7e, 0x7f, 0x09, 0x01, 0xf7][..],
-        &[0x7e, 0x7f, 0x09, 0x03, 0xf7][..],
+    let gm1 = (480, TrackEventKind::SysEx(&[0x7e, 0x7f, 0x09, 0x01, 0xf7]));
+    let gm2 = (480, TrackEventKind::SysEx(&[0x7e, 0x7f, 0x09, 0x03, 0xf7]));
+    let split_gm2 = [
+        (480, TrackEventKind::SysEx(&[0x7e, 0x7f, 0x09, 0x03])),
+        (480, TrackEventKind::Escape(&[0xf7])),
+    ];
+    for resets in [
+        &[gm1][..],
+        &[gm2],
+        &split_gm2,
+        &[gm1, split_gm2[0], split_gm2[1]],
     ] {
-        let reset = (480, TrackEventKind::SysEx(payload));
-        let take = |name, prefix: [(u32, TrackEventKind<'static>); 4]| {
+        let take = |name, before: &[_], after: &[_]| {
             build_state_tracks(
                 &dir.path().join(name),
-                &[prefix.into_iter().chain(releases).collect()],
+                &[before
+                    .iter()
+                    .chain(resets)
+                    .chain(after)
+                    .copied()
+                    .chain(releases)
+                    .collect()],
             )
         };
-        let source = take("before.mid", [c4, program, reset, e4]);
-        let expected = take("after.mid", [c4, reset, program, e4]);
+        let source = take("before.mid", &[c4, program], &[e4]);
+        let expected = take("after.mid", &[c4], &[program, e4]);
         let output = apply_state_case(
             &source,
             r#"{"kind":"set_program","track":0,"channel":0,"tick":480,"program":40}"#,
             &[],
             true,
         );
-        assert_eq!(
-            event_stream(&output),
-            event_stream(&expected),
-            "{payload:02x?}"
-        );
+        assert_eq!(event_stream(&output), event_stream(&expected), "{resets:?}");
     }
 }
 
@@ -507,27 +516,32 @@ fn a_program_already_read_before_gm_system_on_changes_in_place() {
     use midly::TrackEventKind;
 
     let dir = tempfile::tempdir().unwrap();
-    let reset = (480, TrackEventKind::SysEx(&[0x7e, 0x7f, 0x09, 0x01, 0xf7]));
-    let take = |name, program| {
-        build_state_tracks(
-            &dir.path().join(name),
-            &[vec![
-                program_change(480, program),
-                strike(480, 60),
-                reset,
-                release(720, 60),
-            ]],
-        )
-    };
-    let source = take("before.mid", 40);
-    let expected = take("after.mid", 41);
-    let output = apply_state_case(
-        &source,
-        r#"{"kind":"set_program","track":0,"channel":0,"tick":480,"program":41}"#,
-        &[],
-        true,
-    );
-    assert_eq!(event_stream(&output), event_stream(&expected));
+    let gm1 = [(480, TrackEventKind::SysEx(&[0x7e, 0x7f, 0x09, 0x01, 0xf7]))];
+    let split_gm1 = [
+        (480, TrackEventKind::SysEx(&[0x7e, 0x7f, 0x09])),
+        (480, TrackEventKind::Escape(&[0x01, 0xf7])),
+    ];
+    for reset in [&gm1[..], &split_gm1] {
+        let take = |name, program| {
+            build_state_tracks(
+                &dir.path().join(name),
+                &[[program_change(480, program), strike(480, 60)]
+                    .into_iter()
+                    .chain(reset.iter().copied())
+                    .chain([release(720, 60)])
+                    .collect()],
+            )
+        };
+        let source = take("before.mid", 40);
+        let expected = take("after.mid", 41);
+        let output = apply_state_case(
+            &source,
+            r#"{"kind":"set_program","track":0,"channel":0,"tick":480,"program":41}"#,
+            &[],
+            true,
+        );
+        assert_eq!(event_stream(&output), event_stream(&expected), "{reset:?}");
+    }
 }
 
 /// An Edit stating a Program does not reach the statement after it.
