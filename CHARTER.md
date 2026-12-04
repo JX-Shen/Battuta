@@ -101,6 +101,14 @@ decides, not the ease of the check. A tool that refuses an edit over a release
 velocity nobody hears, or draws bar lines no score shows, is guarding itself,
 not the work. Let the change land; the diff will say what happened.
 
+**Fix the general; state the rare.** Ask two things of every counterexample. Did
+a real file or a real edit produce it? Does the tool report a success that is
+false? A false success is always fixed, and refusing is often the fix. A refusal
+of an input that nothing real produces is left as it is, or stated in one line.
+A counterexample earns a refactor only when a second, independent one argues
+from the same principle. Otherwise coverage grows, complexity grows, and the
+music does not change.
+
 **Artifact-first, conversation-second.** The conversation orbits a real,
 evolving MIDI artifact — the chat log is not the work. The right interaction is
 "we are looking at bars 5–8, we just changed the left hand, this is the current
