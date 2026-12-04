@@ -883,6 +883,7 @@ pub enum Error {
         actual: usize,
     },
 
+    /// Legacy Rig track-count refusal (#132, #145).
     #[error("{path} contains {tracks} tracks. FluidSynth {version} cannot load that track count.")]
     RigCannotReadTrackCount {
         path: PathBuf,

@@ -14,8 +14,6 @@ use std::process::{Command, Stdio};
 pub use crate::passage::pedal_tail::{SostenutoSite, SostenutoSiteKind};
 
 pub(crate) const FLUIDSYNTH_2_6_0: &str = "2.6.0";
-// The audited FluidSynth 2.6.0 build loses the track count at 128 (#132).
-const FLUIDSYNTH_2_6_0_MAX_TRACKS: usize = 127;
 
 /// The apparatus a Take is heard through. In V0 that is one soundfont for the
 /// whole Piece; the name is `Rig` rather than `Soundfont` because V1's named
@@ -173,7 +171,7 @@ impl<'a> PassageDisclosure<'a> {
 pub(crate) fn take_for_rig(
     path: &Path,
     bars: Option<BarRange>,
-) -> Result<(Take, Option<PreparedPassage>, usize)> {
+) -> Result<(Take, Option<PreparedPassage>)> {
     let take = Take::read(path)?;
     take.require_complete()?;
     take.require_shared_timeline()?;
@@ -201,7 +199,7 @@ pub(crate) fn take_for_rig(
     }
     let passage = bars.map(|bars| take.prepare_passage(bars)).transpose()?;
     check_rig_escapes(&take, passage.as_ref().map(|passage| &passage.take))?;
-    Ok((take, passage, actual))
+    Ok((take, passage))
 }
 
 /// FluidSynth refuses SMF F7 events, including continuations in its actual input (#109, #136).
@@ -220,17 +218,6 @@ fn check_rig_escapes(source: &Take, passage: Option<&Take>) -> Result<()> {
                 });
             }
         }
-    }
-    Ok(())
-}
-
-pub(crate) fn check_track_count(path: &Path, tracks: usize, version: &str) -> Result<()> {
-    if version == FLUIDSYNTH_2_6_0 && tracks > FLUIDSYNTH_2_6_0_MAX_TRACKS {
-        return Err(Error::RigCannotReadTrackCount {
-            path: path.to_path_buf(),
-            tracks,
-            version: version.to_string(),
-        });
     }
     Ok(())
 }
@@ -288,7 +275,7 @@ pub fn play_with_passage_disclosure(
     disclose: &mut dyn FnMut(&Rig),
     disclose_passage: &mut dyn FnMut(PassageDisclosure<'_>),
 ) -> Result<Audition> {
-    let (parsed, passage, tracks) = take_for_rig(take, bars)?;
+    let (parsed, passage) = take_for_rig(take, bars)?;
     let selected = passage.as_ref().map(|passage| &passage.take);
     let rig = Rig::select(rig)?;
     let input = TemporaryTake::holding(&parsed, selected)?;
@@ -298,19 +285,12 @@ pub fn play_with_passage_disclosure(
         .map(sostenuto_sites)
         .transpose()?
         .unwrap_or_default();
-    let needs_track_check = tracks > FLUIDSYNTH_2_6_0_MAX_TRACKS;
-    let rig_limits = if needs_track_check || !sites.is_empty() {
-        match fluidsynth_version() {
-            Ok(version) => {
-                check_track_count(take, tracks, &version)?;
-                PassageRigLimits::measured(&version, sites)
-            }
-            Err(Error::FluidsynthVersionUnreadable(_)) => None,
-            Err(error) if needs_track_check => return Err(error),
-            Err(_) => None,
-        }
-    } else {
+    let rig_limits = if sites.is_empty() {
         None
+    } else {
+        fluidsynth_version()
+            .ok()
+            .and_then(|version| PassageRigLimits::measured(&version, sites))
     };
     let snapshot_rig = Rig {
         soundfont: soundfont.path().to_path_buf(),

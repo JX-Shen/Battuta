@@ -15,8 +15,7 @@ use crate::edit::same_file;
 use crate::error::{Error, Result};
 use crate::passage::{pedal_tail::sostenuto_sites, PassageNoteOverlap};
 use crate::rig::{
-    check_track_count, fluidsynth_version, take_for_rig, PassageDisclosure, PassageRigLimits, Rig,
-    FLUIDSYNTH_2_6_0,
+    fluidsynth_version, take_for_rig, PassageDisclosure, PassageRigLimits, Rig, FLUIDSYNTH_2_6_0,
 };
 use crate::temporary::{Synthesiser, TemporaryFile, TemporaryTake};
 use serde::Serialize;
@@ -113,7 +112,7 @@ pub fn render_with_passage_disclosure(
             input: take.to_path_buf(),
         });
     }
-    let (parsed, passage, tracks) = take_for_rig(take, bars)?;
+    let (parsed, passage) = take_for_rig(take, bars)?;
     let selected = passage.as_ref().map(|passage| &passage.take);
     let rig = Rig::select(rig)?;
     if same_file(&rig.soundfont, output) {
@@ -128,7 +127,6 @@ pub fn render_with_passage_disclosure(
         soundfont: soundfont.path().to_path_buf(),
     };
     let version = fluidsynth_version()?;
-    check_track_count(take, tracks, &version)?;
     let rig_limits = if let Some(passage) = passage.as_ref().filter(|_| version == FLUIDSYNTH_2_6_0)
     {
         PassageRigLimits::measured(&version, sostenuto_sites(passage)?)

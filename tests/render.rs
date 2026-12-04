@@ -947,18 +947,24 @@ fn the_rig_refuses_the_same_defects_whole_and_by_bar() {
 }
 
 #[test]
-fn the_fluidsynth_2_6_0_track_limit_applies_whole_and_by_bar() {
-    use midly::{num::u28, MetaMessage, Smf, TrackEvent, TrackEventKind::Meta};
+fn the_rig_accepts_127_128_and_129_source_tracks_through_one_track() {
+    use midly::{num::u28, Format, MetaMessage, Smf, TrackEvent, TrackEventKind::Meta};
 
     let dir = tempfile::tempdir().unwrap();
     let control = one_bar(&dir.path().join("control.mid"));
     let bytes = std::fs::read(control).unwrap();
     let rig = common::fake_soundfont(&dir.path().join("chosen.sf2"));
     let fake = common::versioned_fake_fluidsynth(dir.path(), "2.6.0");
-    let wav = dir.path().join("existing.wav");
-    let existing = wave(&[1, 2, 3, 4]);
-    std::fs::write(&fake.renders, &existing).unwrap();
-    std::fs::write(&wav, &existing).unwrap();
+    let wav = dir.path().join("out.wav");
+    std::fs::write(&fake.renders, wave(SAMPLES)).unwrap();
+    let expected = [
+        (0, Meta(MetaMessage::TimeSignature(4, 2, 24, 8))),
+        common::strike(120, 60),
+        common::release(480, 60),
+        common::strike(960, 67),
+        common::release(1440, 67),
+        (1920, Meta(MetaMessage::EndOfTrack)),
+    ];
 
     for count in [127, 128, 129] {
         let mut take = Smf::parse(&bytes).unwrap();
@@ -967,43 +973,45 @@ fn the_fluidsynth_2_6_0_track_limit_applies_whole_and_by_bar() {
             kind: Meta(MetaMessage::EndOfTrack),
         };
         take.tracks.resize(count, vec![end]);
+        take.tracks.swap(1, count - 1);
         let path = dir.path().join(format!("tracks-{count}.mid"));
         take.save(&path).unwrap();
-
-        if count == 128 {
-            let no_version = common::versioned_fake_fluidsynth(&dir.path().join("no-version"), "");
-            let result = handoff("play", false, &path, &rig, &no_version.dir, &wav);
-            assert!(result.status.success(), "{result:?}");
-        }
+        let original_digest = sha256(&path);
 
         for name in ["play", "render"] {
             for bars in [false, true] {
-                if fake.log.exists() {
-                    std::fs::remove_file(&fake.log).unwrap();
-                }
-                let previous = std::fs::read(&wav).unwrap();
                 let result = handoff(name, bars, &path, &rig, &fake.dir, &wav);
-                if count == 127 {
-                    assert!(result.status.success(), "{name}, {bars}: {result:?}");
-                    assert!(fake.log.exists());
-                } else {
-                    assert!(
-                        !result.status.success(),
-                        "{name}, {bars}, {count}: {result:?}"
-                    );
-                    let stderr = String::from_utf8_lossy(&result.stderr);
-                    assert!(
-                        stderr.contains("FluidSynth 2.6.0")
-                            && stderr.contains(&format!("{count} tracks")),
-                        "{stderr}"
-                    );
-                    assert!(!fake.log.exists(), "synthesis should not begin");
-                    assert_eq!(std::fs::read(&wav).unwrap(), previous);
-                }
-                assert_eq!(
-                    chunks(&std::fs::read(&wav).unwrap())[1],
-                    chunks(&existing)[1]
+                assert!(
+                    result.status.success(),
+                    "{name}, {bars}, {count}: {}",
+                    String::from_utf8_lossy(&result.stderr)
                 );
+                let handed = std::fs::read(&fake.handed).unwrap();
+                std::fs::remove_file(&fake.handed).unwrap();
+                assert_eq!(&handed[10..12], &1u16.to_be_bytes());
+                let smf = Smf::parse(&handed).unwrap();
+                assert_eq!(smf.header.format, Format::SingleTrack);
+                let [track] = smf.tracks.as_slice() else {
+                    panic!("{name}, {bars}, {count}: expected a single track");
+                };
+                let events: Vec<_> = track
+                    .iter()
+                    .scan(0, |tick, event| {
+                        *tick += event.delta.as_int();
+                        Some((*tick, event.kind))
+                    })
+                    .collect();
+                assert_eq!(events, expected, "{name}, {bars}, {count}");
+
+                let receipt: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+                assert_eq!(receipt["take"], path.to_str().unwrap());
+                assert_eq!(receipt["bars"], serde_json::json!(bars.then_some("1:1")));
+                if name == "render" {
+                    assert_eq!(receipt["attribution"]["take_sha256"], original_digest);
+                    let audio = std::fs::read(&wav).unwrap();
+                    assert!(info(&audio, b"ICMT").unwrap().contains(&original_digest));
+                    std::fs::remove_file(&wav).unwrap();
+                }
             }
         }
     }
