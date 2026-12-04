@@ -636,3 +636,149 @@ fn a_release_and_strike_are_verified_against_both_takes_key_histories() {
         assert!(!edits.exists());
     }
 }
+
+#[test]
+fn derive_finds_a_release_round_trip_behind_an_independent_strike() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = [
+        (0, 0x90, 60, 40),
+        (5, 0x90, 60, 60),
+        (10, 0x90, 72, 80),
+        (10, 0x80, 60, 20),
+        (10, 0x80, 60, 30),
+        (20, 0x80, 72, 0),
+    ];
+    let target = [
+        source[0], source[1], source[2], source[4], source[3], source[5],
+    ];
+    let before = build_note_event_take(&dir.path().join("before.mid"), &[source.to_vec()]);
+    let after = build_note_event_take(&dir.path().join("after.mid"), &[target.to_vec()]);
+    let replay = dir.path().join("replay.mid");
+    let edits = dir.path().join("edits.json");
+    let result = derive(&before, &after, &edits).success();
+    let report: Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
+    assert_eq!(
+        report["replay"],
+        json!({"kind":"rank_equivalent", "first_difference":{"track":0, "tick":10}})
+    );
+    mid()
+        .arg("apply")
+        .args([&before, &edits])
+        .arg("-o")
+        .arg(&replay)
+        .assert()
+        .success();
+    let expected = build_note_event_take(
+        &dir.path().join("expected.mid"),
+        &[vec![
+            source[0], source[1], source[4], source[2], source[3], source[5],
+        ]],
+    );
+    assert_eq!(
+        common::event_stream(&replay),
+        common::event_stream(&expected)
+    );
+}
+
+#[test]
+fn a_release_on_the_last_tick_can_be_reordered_by_moving_the_note() {
+    use midly::{
+        num::u28, Format, Header, MetaMessage, MidiMessage, Smf, Timing, TrackEvent, TrackEventKind,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut track = vec![
+        TrackEvent {
+            delta: u28::max_value(),
+            kind: TrackEventKind::Meta(MetaMessage::Marker(b"")),
+        };
+        16
+    ];
+    let midi = |delta, message| TrackEvent {
+        delta: u28::new(delta),
+        kind: TrackEventKind::Midi {
+            channel: 0.into(),
+            message,
+        },
+    };
+    track.push(midi(
+        14,
+        MidiMessage::NoteOn {
+            key: 60.into(),
+            vel: 80.into(),
+        },
+    ));
+    let pedal = MidiMessage::Controller {
+        controller: 64.into(),
+        value: 127.into(),
+    };
+    let release = MidiMessage::NoteOff {
+        key: 60.into(),
+        vel: 17.into(),
+    };
+    let write = |name: &str, first, second| {
+        let path = dir.path().join(format!("{name}.mid"));
+        let mut track = track.clone();
+        track.extend([
+            midi(1, first),
+            midi(0, second),
+            midi(0, pedal),
+            TrackEvent {
+                delta: 0.into(),
+                kind: TrackEventKind::Meta(MetaMessage::EndOfTrack),
+            },
+        ]);
+        Smf {
+            header: Header::new(Format::SingleTrack, Timing::Metrical(480.into())),
+            tracks: vec![track],
+        }
+        .save(&path)
+        .unwrap();
+        path
+    };
+    let before = write("before", pedal, release);
+    let target = write("target", release, pedal);
+    let replay = dir.path().join("replay.mid");
+    let edits = dir.path().join("edits.json");
+    let result = derive(&before, &target, &edits).success();
+    let report: Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
+    assert_eq!(report["replay"]["kind"], "event_for_event");
+    mid()
+        .arg("apply")
+        .args([&before, &edits])
+        .arg("-o")
+        .arg(&replay)
+        .assert()
+        .success();
+    assert_eq!(common::event_stream(&replay), common::event_stream(&target));
+}
+
+#[test]
+fn derive_can_replace_an_explicit_release_with_velocity_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let make = |name: &str, velocity| {
+        build_note_event_take(
+            &dir.path().join(format!("{name}.mid")),
+            &[vec![(120, 0x90, 60, 80), (240, 0x80, 60, velocity)]],
+        )
+    };
+    let before = make("before", 17);
+    let target = make("zero", 0);
+    let impossible = make("nonzero", 18);
+    let replay = dir.path().join("replay.mid");
+    let edits = dir.path().join("edits.json");
+    derive(&before, &impossible, &edits)
+        .failure()
+        .stdout(predicates::str::contains("release_velocity"));
+    let result = derive(&before, &target, &edits).success();
+    let report: Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
+    assert_eq!(report["replay"]["kind"], "event_for_event");
+    mid()
+        .arg("apply")
+        .args([&before, &edits])
+        .arg("-o")
+        .arg(&replay)
+        .assert()
+        .success();
+    assert_eq!(common::event_stream(&replay), common::event_stream(&target));
+}

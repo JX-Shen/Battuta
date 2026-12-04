@@ -319,7 +319,7 @@ impl Verification<'_, '_> {
             return Ok((edit_set, replay_precision(&re_read, target)));
         }
         if try_resizes && blocked.differences.is_empty() {
-            let resizes = release_round_trips(
+            let mut repairs = release_round_trips(
                 self.before_notes,
                 &replay,
                 &re_read,
@@ -327,8 +327,19 @@ impl Verification<'_, '_> {
                 &origins,
                 &differences,
             )?;
-            if !resizes.is_empty() {
-                edit_set.edits.extend(resizes);
+            if repairs.is_empty() {
+                if let Some(replacement) = replace_zero_release(
+                    self.before_notes,
+                    after_notes,
+                    &replay,
+                    &origins,
+                    &differences,
+                )? {
+                    repairs.extend(replacement);
+                }
+            }
+            if !repairs.is_empty() {
+                edit_set.edits.extend(repairs);
                 if let Ok(verified) = self.replay(edit_set, structural, blocked.clone(), false) {
                     return Ok(verified);
                 }
@@ -826,17 +837,21 @@ fn derive_notes(
                 change_note(source, note, edits);
             }
         } else if !taken[index] && !blocked.skip_zero_duration(None, note) {
-            edits.push(Edit::AddNote {
-                track: note.track as i64,
-                channel: i64::from(note.channel),
-                pitch: i64::from(note.pitch),
-                start: i64::from(note.start),
-                duration: i64::from(note.duration),
-                velocity: i64::from(note.velocity),
-            });
+            edits.push(add_note(note));
         }
     }
     blocked
+}
+
+fn add_note(note: &Note) -> Edit {
+    Edit::AddNote {
+        track: note.track as i64,
+        channel: i64::from(note.channel),
+        pitch: i64::from(note.pitch),
+        start: i64::from(note.start),
+        duration: i64::from(note.duration),
+        velocity: i64::from(note.velocity),
+    }
 }
 
 fn change_note(note: &Note, target: &Note, edits: &mut Vec<Edit>) {
@@ -1237,14 +1252,14 @@ fn release_round_trips(
         .filter_map(|note| {
             let origin = origins[note.track][note.off_event]?;
             let id = originals.get(&(note.track, origin))?;
-            let delta = if note.start + note.duration < u32::MAX {
-                1
+            let round_trip = if note.start + note.duration < u32::MAX {
+                ReleaseRoundTrip::Resize(1)
             } else if note.duration > 1 {
-                -1
+                ReleaseRoundTrip::Resize(-1)
             } else {
-                return None;
+                ReleaseRoundTrip::MoveEarlier
             };
-            (note.duration > 0).then_some(((note.track, note.off_event), (*id, delta)))
+            (note.duration > 0).then_some(((note.track, note.off_event), (*id, round_trip)))
         })
         .collect();
 
@@ -1262,28 +1277,56 @@ fn release_round_trips(
         {
             continue;
         }
-        let Some(indices) = releases_to_front(&current, &wanted, |index| {
-            releases.contains_key(&(track, first + index))
-        }) else {
+        let has_same_rank = |candidate: &[TrackEventKind<'_>]| {
+            let mut take = replay_smf.clone();
+            for (event, kind) in take.tracks[track][first..][..candidate.len()]
+                .iter_mut()
+                .zip(candidate)
+            {
+                event.kind = *kind;
+            }
+            !crate::rank::release_order_changes(&take, target).contains(&(track, tick))
+        };
+        let Some(indices) = releases_to_front(
+            &current,
+            &wanted,
+            |index| releases.contains_key(&(track, first + index)),
+            has_same_rank,
+        ) else {
             continue;
         };
         for index in indices.into_iter().rev() {
-            let (id, delta_ticks) = releases[&(track, first + index)];
-            edits.extend(
-                [delta_ticks, -delta_ticks].map(|delta_ticks| Edit::ResizeNote {
-                    id: id.clone(),
-                    delta_ticks,
-                }),
-            );
+            let (id, round_trip) = releases[&(track, first + index)];
+            match round_trip {
+                ReleaseRoundTrip::Resize(delta) => {
+                    edits.extend([delta, -delta].map(|delta_ticks| Edit::ResizeNote {
+                        id: id.clone(),
+                        delta_ticks,
+                    }))
+                }
+                ReleaseRoundTrip::MoveEarlier => {
+                    edits.extend([-1, 1].map(|delta_ticks| Edit::MoveNote {
+                        id: id.clone(),
+                        delta_ticks,
+                    }))
+                }
+            }
         }
     }
     Ok(edits)
 }
 
-fn releases_to_front(
-    current: &[TrackEventKind<'_>],
-    wanted: &[TrackEventKind<'_>],
-    can_resize: impl Fn(usize) -> bool,
+#[derive(Clone, Copy)]
+enum ReleaseRoundTrip {
+    Resize(i64),
+    MoveEarlier,
+}
+
+fn releases_to_front<'a>(
+    current: &[TrackEventKind<'a>],
+    wanted: &[TrackEventKind<'a>],
+    can_move: impl Fn(usize) -> bool,
+    has_same_rank: impl Fn(&[TrackEventKind<'a>]) -> bool,
 ) -> Option<Vec<usize>> {
     if current.len() != wanted.len() {
         return None;
@@ -1291,24 +1334,75 @@ fn releases_to_front(
     let wanted_notes = note_messages_at(wanted);
     let mut remaining: Vec<_> = current.iter().copied().enumerate().collect();
     let mut placed = Vec::new();
-    for (index, event) in wanted.iter().enumerate() {
-        let candidate: Vec<_> = wanted[..index]
+    for event in wanted {
+        let candidate: Vec<_> = placed
             .iter()
-            .copied()
+            .map(|&index: &usize| current[index])
             .chain(remaining.iter().map(|&(_, event)| event))
             .collect();
         if candidate == wanted
             || (note_messages_at(&candidate) == wanted_notes
-                && differences_at(&candidate, wanted).is_empty())
+                && differences_at(&candidate, wanted).is_empty()
+                && has_same_rank(&candidate))
         {
             return Some(placed);
         }
-        let position = remaining
+        // A written event that cannot move can still commute with a release
+        // that will be placed before it by the replay (#135).
+        if let Some(position) = remaining
             .iter()
-            .position(|&(source, kind)| kind == *event && can_resize(source))?;
-        placed.push(remaining.remove(position).0);
+            .position(|&(source, kind)| kind == *event && can_move(source))
+        {
+            placed.push(remaining.remove(position).0);
+        }
     }
-    Some(placed)
+    None
+}
+
+fn replace_zero_release(
+    before: &[Note],
+    after: &[Note],
+    replay: &Take,
+    origins: &Origins,
+    differences: &[UnreachableDifference],
+) -> Result<Option<[Edit; 2]>> {
+    let [UnreachableDifference {
+        kind: UnreachableKind::Uncompared(Uncompared::ReleaseVelocity),
+        track: Some(track),
+        tick: Some(tick),
+    }] = differences
+    else {
+        return Ok(None);
+    };
+    for note in replay.notes()? {
+        if note.track != *track
+            || note.start + note.duration != *tick
+            || !note.release_velocity.is_some_and(|velocity| velocity != 0)
+        {
+            continue;
+        }
+        let Some(target) = after
+            .iter()
+            .find(|target| target.id == note.id && target.release_velocity == Some(0))
+        else {
+            continue;
+        };
+        let Some(release) = origins[note.track][note.off_event] else {
+            continue;
+        };
+        if let Some(original) = before
+            .iter()
+            .find(|original| original.track == note.track && original.off_event == release)
+        {
+            return Ok(Some([
+                Edit::DeleteNote {
+                    id: original.id.clone(),
+                },
+                add_note(target),
+            ]));
+        }
+    }
+    Ok(None)
 }
 
 /// Keep the full strike and release messages in order at each note address.
