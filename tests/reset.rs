@@ -170,12 +170,19 @@ fn reads_a_controller_as_reset_after_a_reset_all_controllers() {
     assert_eq!(
         common::human_output(&["inspect", path, "--bars", "4:4"]),
         "\
+tempo at tick 4320: 120 bpm (500000 us per quarter), stated at tick 0
+
 no programs stated
 
 channel 0  CC11 (expression controller)          reset at bar 3 beat 1+120 (Reset All Controllers)
 channel 1  CC64 (damper pedal on/off (sustain))  0
 
 channel 0  bend  0
+
+channel 0  pressure 0, stated at tick 3000
+
+bar 4 beat 1  track 1  channel 0  C5 release velocity 0 → D5 strike
+bar 4 beat 1  track 3  channel 2  G2 release velocity 0 → G2 strike
 
 bar 4 beat 1  track 1  D5  velocity 70  duration 1440  t1:c0:p74:s4320:n0
 bar 4 beat 1  track 2  F4  velocity 60  duration 480   t2:c1:p65:s4320:n0
@@ -587,7 +594,7 @@ fn a_reset_ends_only_what_is_in_force() {
     assert_eq!(
         common::human_output(&["inspect", path, "--bars", "1:1"])
             .lines()
-            .nth(2),
+            .find(|line| line.starts_with("channel 0  CC1 ")),
         Some("channel 0  CC1 (modulation wheel or lever)  100"),
         "the reset written before the statement at one Tick ends nothing"
     );
