@@ -2083,3 +2083,162 @@ fn reports_a_written_damper_order_change_alongside_an_unranked_release() {
     assert_eq!(self_comparison["unranked_sites"], unranked);
     assert_eq!(self_comparison["rank_disagreements"], serde_json::json!([]));
 }
+
+#[test]
+fn a_release_and_strike_are_compared_when_only_one_history_leaves_the_key_up() {
+    use common::{build_state_tracks, control_change, release, strike};
+
+    let dir = tempfile::tempdir().unwrap();
+    let earlier = strike(0, 60);
+    let off = release(480, 60);
+    let all_notes_off = control_change(480, 123, 0);
+    let on = strike(480, 60);
+    let later = release(960, 60);
+    let before = build_state_tracks(
+        &dir.path().join("before.mid"),
+        &[vec![earlier, all_notes_off, on, off, later]],
+    );
+    let after = build_state_tracks(
+        &dir.path().join("after.mid"),
+        &[vec![earlier, off, all_notes_off, on, later]],
+    );
+
+    for (first, second, release_first) in [(&before, &after, false), (&after, &before, true)] {
+        let difference = diff_json(first, second);
+        let ranks = difference["rank_disagreements"].as_array().unwrap();
+        assert_eq!(ranks.len(), 1, "{difference}");
+        assert_eq!(ranks[0]["tick"], 480);
+        assert_eq!(ranks[0]["pair"], "release_and_strike");
+        assert_eq!(
+            ranks[0]["relations"][0]["before_statement_first"],
+            release_first
+        );
+        assert_eq!(
+            ranks[0]["relations"][0]["after_statement_first"],
+            !release_first
+        );
+    }
+}
+
+#[test]
+fn all_sound_off_leaves_the_key_up_for_a_later_release_and_strike() {
+    use common::{build_state_tracks, control_change, release, strike};
+
+    let dir = tempfile::tempdir().unwrap();
+    for (cut, pitch, ranked) in [(120, 60, true), (123, 60, true), (120, 61, false)] {
+        let prefix = [strike(0, 60), control_change(240, cut, 0)];
+        let lift = release(480, pitch);
+        let on = strike(480, 60);
+        let tail = [release(960, 60), release(1440, 60)];
+        let before = build_state_tracks(
+            &dir.path().join("before.mid"),
+            &[prefix.into_iter().chain([lift, on]).chain(tail).collect()],
+        );
+        let after = build_state_tracks(
+            &dir.path().join("after.mid"),
+            &[prefix.into_iter().chain([on, lift]).chain(tail).collect()],
+        );
+        let difference = diff_json(&before, &after);
+        let ranks = difference["rank_disagreements"].as_array().unwrap();
+        assert_eq!(
+            ranks.len(),
+            usize::from(ranked),
+            "CC{cut}, {pitch}: {difference}"
+        );
+        if ranked {
+            assert_eq!(ranks[0]["tick"], 480);
+            assert_eq!(ranks[0]["pair"], "release_and_strike");
+        }
+    }
+}
+
+#[test]
+fn a_third_tracks_release_can_lift_a_key_at_the_same_tick() {
+    use common::{build_note_event_take, inspect_json};
+
+    let dir = tempfile::tempdir().unwrap();
+    for (lift_tick, pitch, ranked) in [(480, 60, true), (479, 60, true), (480, 61, false)] {
+        let tracks = |strike_tick| {
+            [
+                vec![(0, 0x90, 60, 80), (lift_tick, 0x80, 60, 17)],
+                vec![(480, 0x80, pitch, 35)],
+                vec![(strike_tick, 0x90, 60, 90), (960, 0x80, 60, 99)],
+            ]
+        };
+        let together = build_note_event_take(&dir.path().join("together.mid"), &tracks(480));
+        let listing: serde_json::Value = serde_json::from_str(&inspect_json(&together)).unwrap();
+        let sites = listing["unranked"].as_array().unwrap();
+        assert_eq!(
+            sites.iter().any(|site| {
+                site["tick"] == 480
+                    && site["track"] == 1
+                    && site["against_track"] == 2
+                    && site["state"] == "release"
+            }),
+            ranked,
+            "lift at {lift_tick}, pitch {pitch}: {sites:?}"
+        );
+
+        let separate = build_note_event_take(&dir.path().join("separate.mid"), &tracks(720));
+        let edits = common::edit_set(
+            dir.path(),
+            "move",
+            r#"{"kind":"move_note","id":"t2:c0:p60:s720:n0","delta_ticks":-240}"#,
+        );
+        let output = dir.path().join("output.mid");
+        let mut command = common::mid();
+        command
+            .arg("apply")
+            .args([&separate, &edits])
+            .arg("-o")
+            .arg(&output);
+        if ranked {
+            command
+                .assert()
+                .failure()
+                .stderr(predicates::str::contains("tick 480"))
+                .stderr(predicates::str::contains(
+                    "release and strike of the same key",
+                ))
+                .stderr(predicates::str::contains("and 2"));
+            assert!(!output.exists());
+        } else {
+            command.assert().success();
+        }
+    }
+}
+
+#[test]
+fn a_release_without_a_local_strike_has_rank_against_the_damper() {
+    use common::{build_state_tracks, control_change, release, strike};
+
+    let dir = tempfile::tempdir().unwrap();
+    let first_track = vec![strike(0, 60), release(1440, 60)];
+    let damper_up = control_change(1, 64, 0);
+    let damper_down = control_change(480, 64, 127);
+    let lift = release(480, 60);
+    let finish = control_change(960, 64, 0);
+    let before = build_state_tracks(
+        &dir.path().join("before.mid"),
+        &[
+            first_track.clone(),
+            vec![damper_up, lift, damper_down, finish],
+        ],
+    );
+    let after = build_state_tracks(
+        &dir.path().join("after.mid"),
+        &[first_track, vec![damper_up, damper_down, lift, finish]],
+    );
+    let difference = diff_json(&before, &after);
+    let ranks = difference["rank_disagreements"].as_array().unwrap();
+    assert_eq!(ranks.len(), 1, "{difference}");
+    assert_eq!(ranks[0]["tick"], 480);
+    assert_eq!(ranks[0]["pair"], "damper_after_release");
+    assert_eq!(
+        ranks[0]["relations"][0]["other_statement"]["kind"],
+        "release"
+    );
+    assert_eq!(ranks[0]["relations"][0]["other_statement"]["key"], 60);
+    assert_eq!(ranks[0]["relations"][0]["before_statement_first"], false);
+    assert_eq!(ranks[0]["relations"][0]["after_statement_first"], true);
+}

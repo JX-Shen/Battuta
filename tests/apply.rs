@@ -2110,3 +2110,56 @@ fn apply_still_reports_the_first_construction_conflict_in_traversal_order() {
     );
     assert!(!output.exists());
 }
+
+#[test]
+fn deleting_the_held_note_can_expose_a_release_and_strike_across_tracks() {
+    let dir = tempfile::tempdir().unwrap();
+    for (pitch, repeat_velocity, refuses) in
+        [(60, false, true), (60, true, true), (61, false, false)]
+    {
+        let input = common::build_note_event_take(
+            &dir.path().join("history.mid"),
+            &[
+                vec![(0, 0x90, 60, 80), (15, 0x80, 60, 0)],
+                vec![(10, 0x80, pitch, 17)],
+                vec![(10, 0x90, 60, 90), (20, 0x80, 60, 99)],
+            ],
+        );
+        let mut edits = vec![r#"{"kind":"delete_note","id":"t0:c0:p60:s0:n0"}"#];
+        if repeat_velocity {
+            edits.push(r#"{"kind":"set_velocity","id":"t2:c0:p60:s10:n0","velocity":90}"#);
+        }
+        let edits = edit_set(dir.path(), "delete", &edits.join(","));
+        let output = dir.path().join("output.mid");
+        let bytes = std::fs::read(&input).unwrap();
+        let mut command = mid();
+        command
+            .arg("apply")
+            .args([&input, &edits])
+            .arg("-o")
+            .arg(&output);
+        if refuses {
+            command
+                .assert()
+                .failure()
+                .stderr(predicates::str::contains("tick 10"))
+                .stderr(predicates::str::contains("tracks 1 and 2"))
+                .stderr(predicates::str::contains(
+                    "release and strike of the same key",
+                ));
+            assert!(!output.exists());
+        } else {
+            command.assert().success();
+            let expected = common::build_note_event_take(
+                &dir.path().join("expected.mid"),
+                &[
+                    vec![],
+                    vec![(10, 0x80, 61, 17)],
+                    vec![(10, 0x90, 60, 90), (20, 0x80, 60, 99)],
+                ],
+            );
+            assert_eq!(event_stream(&output), event_stream(&expected));
+        }
+        assert_eq!(std::fs::read(&input).unwrap(), bytes);
+    }
+}

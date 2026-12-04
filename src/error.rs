@@ -568,7 +568,10 @@ pub enum Error {
         state: String,
     },
 
-    #[error("causal events on tracks {stating} and {against} at tick {tick}, channel {channel}, have no Rank between them ({pair:?})")]
+    #[error(
+        "causal events on tracks {stating} and {against} at tick {tick}, channel {channel}, have no Rank between them ({name})",
+        name = .pair.named()
+    )]
     CausalPairUnranked {
         tick: u32,
         channel: u8,

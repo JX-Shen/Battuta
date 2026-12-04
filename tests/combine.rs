@@ -2757,3 +2757,39 @@ fn combine_help_names_exactly_the_kinds_combine_takes_up() {
         "`mid combine --help` names other kinds than combine takes up"
     );
 }
+
+#[test]
+fn two_deletions_can_expose_a_release_and_strike_across_tracks() {
+    let dir = tempfile::tempdir().unwrap();
+    let common = common::build_note_event_take(
+        &dir.path().join("common.mid"),
+        &[
+            vec![],
+            vec![(0, 0x90, 60, 80), (15, 0x80, 60, 0)],
+            vec![(2, 0x90, 60, 80), (17, 0x80, 60, 0)],
+            vec![(10, 0x80, 60, 17)],
+            vec![(10, 0x90, 60, 90), (20, 0x80, 60, 99)],
+        ],
+    );
+    let left = side(dir.path(), "left", &common, &[delete("t1:c0:p60:s0:n0")]);
+    let right = side(dir.path(), "right", &common, &[delete("t2:c0:p60:s2:n0")]);
+    let unchanged = side(dir.path(), "unchanged", &common, &[]);
+    for alternative in [&left, &right] {
+        let output = dir.path().join("one-deletion.mid");
+        let outcome = combine(&common, [alternative, &unchanged], &output);
+        assert!(outcome.success, "{}", outcome.stderr);
+        assert_eq!(
+            common::event_stream(&output),
+            common::event_stream(&alternative.take)
+        );
+    }
+    let refusal = refused(dir.path(), &common, [&left, &right], "core_invalid");
+    let detail = refusal["detail"].as_str().unwrap();
+    for evidence in [
+        "tick 10",
+        "tracks 3 and 4",
+        "release and strike of the same key",
+    ] {
+        assert!(detail.contains(evidence), "{detail}");
+    }
+}

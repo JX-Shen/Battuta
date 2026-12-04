@@ -1,5 +1,6 @@
 //! A Tick's channel events in the order each track states them (#118).
 
+use crate::rank::KeyHistory;
 use crate::{Result, Take, FIRST_CHANNEL_MODE};
 use midly::{MidiMessage, TrackEventKind};
 use serde::Serialize;
@@ -13,8 +14,7 @@ pub struct TrackChannelEvents {
     pub track_names: Arc<[String]>,
     pub tick: u32,
     pub events: Vec<ChannelEvent>,
-    /// Whether a channel message and a note on this track form a causal pair.
-    #[serde(skip)]
+    /// Whether a note on this track participates in a causal pair (#133).
     pub orders_with_note: bool,
 }
 
@@ -93,11 +93,12 @@ impl Take {
     /// The sequence retains identical statements.
     pub fn channel_events_at(&self, tick: u32) -> Result<Vec<TrackChannelEvents>> {
         let smf = self.smf()?;
+        let keys = KeyHistory::read(&smf);
         let mut found = Vec::new();
         for (track, events) in smf.tracks.iter().enumerate() {
             let mut at = 0;
             let mut opening = Vec::new();
-            for event in events {
+            for (order, event) in events.iter().enumerate() {
                 at += event.delta.as_int();
                 if at > tick {
                     break;
@@ -111,6 +112,7 @@ impl Take {
                 let kind = ChannelEventKind::from_midi(message);
                 let channel = channel.as_int();
                 opening.push((
+                    order,
                     ChannelEvent {
                         channel,
                         event: kind,
@@ -121,20 +123,29 @@ impl Take {
             if opening.is_empty() {
                 continue;
             }
-            let orders_with_note = opening
-                .iter()
-                .filter(|(event, _)| !event.event.is_note())
-                .any(|(_, message)| {
-                    opening
-                        .iter()
-                        .filter(|(event, _)| event.event.is_note())
-                        .any(|(_, note)| crate::rank::midi_rank_pair(message, note).is_some())
-                });
+            let orders_with_note =
+                opening
+                    .iter()
+                    .enumerate()
+                    .any(|(index, (order, event, kind))| {
+                        opening[index + 1..]
+                            .iter()
+                            .any(|(other_order, other, other_kind)| {
+                                (event.event.is_note() || other.event.is_note())
+                                    && keys
+                                        .rank_pair_at(
+                                            tick,
+                                            (track, *order, *kind),
+                                            (track, *other_order, *other_kind),
+                                        )
+                                        .is_some()
+                            })
+                    });
             found.push(TrackChannelEvents {
                 track,
                 track_names: crate::take::track_names(events),
                 tick,
-                events: opening.into_iter().map(|(event, _)| event).collect(),
+                events: opening.into_iter().map(|(_, event, _)| event).collect(),
                 orders_with_note,
             });
         }

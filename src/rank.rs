@@ -906,7 +906,10 @@ impl KeyHistory {
                 false,
             ),
             MidiMessage::Controller { controller, .. }
-                if Part::controller(controller.as_int()) == Some(Part::AllNotesOff) =>
+                if matches!(
+                    Part::controller(controller.as_int()),
+                    Some(Part::AllSoundOff | Part::AllNotesOff)
+                ) =>
             {
                 (self.cuts.entry(channel).or_default(), false)
             }
@@ -918,7 +921,7 @@ impl KeyHistory {
             .push(KeyWrite { track, order, held });
     }
 
-    /// Whether the history states that the key is up before the pair (#111).
+    /// Whether the history supplies an unheld key before the pair (#111, #133).
     fn unheld(
         &self,
         tick: u32,
@@ -927,8 +930,12 @@ impl KeyHistory {
         first: (usize, usize),
         second: (usize, usize),
     ) -> bool {
+        if self.sequential && first.0 != second.0 {
+            return false;
+        }
         let histories = [self.notes.get(&(channel, key)), self.cuts.get(&channel)];
         let mut prefix = BTreeMap::<usize, KeyWrite>::new();
+        let mut another_track_strikes = false;
         for write in histories
             .into_iter()
             .flatten()
@@ -950,9 +957,15 @@ impl KeyHistory {
                         *latest = *write;
                     }
                 }
-                None if write.held => return false,
+                None if write.held => another_track_strikes = true,
+                // The earlier events of this track can run up to this release
+                // before either member of the pair. Its place is open (#133).
+                None => return true,
                 _ => {}
             }
+        }
+        if another_track_strikes {
+            return false;
         }
         if !prefix.is_empty() {
             return prefix.values().all(|write| !write.held);
@@ -1025,33 +1038,26 @@ impl KeyHistory {
         first: (usize, usize, MidiMessage),
         second: (usize, usize, MidiMessage),
     ) -> Option<RankedPairKind> {
-        if self.sequential && first.0 != second.0 {
-            return None;
-        }
-        let (strike, release) = if is_strike(&first.2) {
-            (first.2, second.2)
-        } else {
-            (second.2, first.2)
-        };
-        let (
-            MidiMessage::NoteOn { key, vel },
-            MidiMessage::NoteOff { key: lifted, .. } | MidiMessage::NoteOn { key: lifted, .. },
-        ) = (strike, release)
-        else {
-            return None;
-        };
-        (vel.as_int() != 0
-            && !is_strike(&release)
-            && key == lifted
-            && self.unheld(
-                tick,
-                channel,
-                key.as_int(),
-                (first.0, first.1),
-                (second.0, second.1),
-            ))
-        .then_some(RankedPairKind::ReleaseAndStrike)
+        let key = release_strike_key(first.2, second.2)?;
+        self.unheld(tick, channel, key, (first.0, first.1), (second.0, second.1))
+            .then_some(RankedPairKind::ReleaseAndStrike)
     }
+}
+
+fn release_strike_key(first: MidiMessage, second: MidiMessage) -> Option<u8> {
+    let (strike, release) = if is_strike(&first) {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    let (
+        MidiMessage::NoteOn { key, vel },
+        MidiMessage::NoteOff { key: lifted, .. } | MidiMessage::NoteOn { key: lifted, .. },
+    ) = (strike, release)
+    else {
+        return None;
+    };
+    (vel.as_int() != 0 && !is_strike(&release) && key == lifted).then_some(key.as_int())
 }
 
 pub(crate) fn cross_track_pairs<'a, T: Copy>(
@@ -1078,7 +1084,13 @@ pub(crate) fn cross_track_pairs<'a, T: Copy>(
     for (tick, groups) in sites {
         pairs(
             &groups,
-            |first, second| first.0 != second.0 && relevant(first.2, second.2),
+            |first, second| {
+                // Deleting an earlier strike can change the claim even when
+                // neither member of this pair was written (#133).
+                first.0 != second.0
+                    && (relevant(first.2, second.2)
+                        || release_strike_key(first.1, second.1).is_some())
+            },
             |channel, a, b, first, second| {
                 keys.rank_at(
                     tick,
@@ -1211,12 +1223,12 @@ pub(crate) fn release_order_changes(
         let Some(other) = theirs.get(&site) else {
             continue;
         };
-        for (pair, direction) in claim.relations {
+        for (pair, relation) in claim.relations {
             if let (Participant::Statement(release), Participant::Statement(_)) = pair {
                 if other
                     .relations
                     .get(&pair)
-                    .is_some_and(|new| *new != direction)
+                    .is_some_and(|new| relation.disagrees(*new))
                 {
                     changes.insert((release.track, site.0));
                 }
@@ -1232,14 +1244,25 @@ type Claims = BTreeMap<(u32, u8, RankedPairKind), Claim>;
 struct Claim {
     unranked: bool,
     follows_convention: bool,
-    /// The two participants -> whether the first participant preceded the other.
-    relations: BTreeMap<(Participant, Participant), bool>,
+    relations: BTreeMap<(Participant, Participant), Relation>,
+}
+
+#[derive(Clone, Copy)]
+struct Relation {
+    first: bool,
+    causal: bool,
+}
+
+impl Relation {
+    fn disagrees(self, other: Self) -> bool {
+        (self.causal || other.causal) && self.first != other.first
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Participant {
     Statement(Statement),
-    Note(Option<usize>),
+    Note(usize),
 }
 
 fn claims(smf: &midly::Smf<'_>, notes: &[Note], releases_only: bool) -> Claims {
@@ -1295,10 +1318,12 @@ fn claims(smf: &midly::Smf<'_>, notes: &[Note], releases_only: bool) -> Claims {
                         occurrence: *occurrence,
                     };
                     *occurrence += 1;
-                    (
-                        Participant::Note(note_events.get(&(track, at)).copied()),
-                        Some(statement),
-                    )
+                    let participant = note_events
+                        .get(&(track, at))
+                        .map_or(Participant::Statement(statement), |&note| {
+                            Participant::Note(note)
+                        });
+                    (participant, Some(statement))
                 }
                 _ => {
                     let (controller, kind, key, value) = match message {
@@ -1356,28 +1381,32 @@ fn claims(smf: &midly::Smf<'_>, notes: &[Note], releases_only: bool) -> Claims {
         pairs(
             &groups,
             |_, _| true,
-            |channel, a, b, first, second| {
-                keys.rank_at(
-                    tick,
-                    channel,
-                    (first.0, first.1, a),
-                    (second.0, second.1, b),
-                )
-            },
+            // Keep the written order even when this Take's history leaves
+            // the key held. The other Take may rank that same pair (#133).
+            |_, a, b, _, _| release_strike_key(a, b).map(|_| RankedPairKind::ReleaseAndStrike),
             |channel,
              pair,
              &(track, at, (state, strike)),
              &(other_track, other_at, (note, release))| {
-                let (at, state, other_at, note) = if pair == RankedPairKind::ReleaseAndStrike {
-                    (
-                        other_at,
-                        Participant::Statement(release.expect("a release")),
-                        at,
-                        Participant::Statement(strike.expect("a strike")),
-                    )
-                } else {
-                    (at, state, other_at, note)
-                };
+                let (at, state, other_at, note, causal) =
+                    if pair == RankedPairKind::ReleaseAndStrike {
+                        let release = release.expect("a release");
+                        let key = release.key.expect("a release has a key");
+                        let causal =
+                            keys.unheld(tick, channel, key, (track, at), (other_track, other_at));
+                        (
+                            other_at,
+                            Participant::Statement(release),
+                            at,
+                            Participant::Statement(strike.expect("a strike")),
+                            causal,
+                        )
+                    } else {
+                        (at, state, other_at, note, true)
+                    };
+                if track != other_track && !causal {
+                    return;
+                }
                 let claim = claims
                     .entry((tick, channel, pair))
                     .or_insert_with(|| Claim {
@@ -1391,7 +1420,9 @@ fn claims(smf: &midly::Smf<'_>, notes: &[Note], releases_only: bool) -> Claims {
                 }
                 let first = at < other_at;
                 claim.follows_convention &= pair.placement_order() == Some(first);
-                claim.relations.insert((state, note), first);
+                claim
+                    .relations
+                    .insert((state, note), Relation { first, causal });
             },
         );
     }
@@ -1413,8 +1444,7 @@ pub(crate) fn rank_differences(
     let before_claims = claims(&before.smf()?, before_notes, false);
     let after_claims = claims(&after.smf()?, after_notes, false);
     let matched = |participant| match participant {
-        Participant::Note(Some(index)) => matched_to[index].map(|at| Participant::Note(Some(at))),
-        Participant::Note(None) => None,
+        Participant::Note(index) => matched_to[index].map(Participant::Note),
         Participant::Statement(_) => Some(participant),
     };
     let describe = |statement: Statement, show_controller: bool| -> Result<RankedStatement> {
@@ -1459,22 +1489,21 @@ pub(crate) fn rank_differences(
             continue;
         };
         let mut relations = Vec::new();
-        for (&(first, second), &before_first) in &mine.relations {
+        for (&(first, second), &before) in &mine.relations {
             let Some((after_first, after_second)) = matched(first).zip(matched(second)) else {
                 continue;
             };
-            let Some(&after_first_in_order) = theirs.relations.get(&(after_first, after_second))
-            else {
+            let Some(&after) = theirs.relations.get(&(after_first, after_second)) else {
                 continue;
             };
-            if before_first == after_first_in_order {
+            if !before.disagrees(after) {
                 continue;
             }
             relations.push(match (first, second, after_second) {
                 (
                     Participant::Statement(statement),
-                    Participant::Note(Some(note)),
-                    Participant::Note(Some(after_note)),
+                    Participant::Note(note),
+                    Participant::Note(after_note),
                 ) => RankRelationChange::StatementNote {
                     statement: describe(
                         statement,
@@ -1482,15 +1511,15 @@ pub(crate) fn rank_differences(
                     )?,
                     before_note: before_notes[note].id.clone(),
                     after_note: after_notes[after_note].id.clone(),
-                    before_state_first: before_first,
-                    after_state_first: after_first_in_order,
+                    before_state_first: before.first,
+                    after_state_first: after.first,
                 },
                 (Participant::Statement(statement), Participant::Statement(other_statement), _) => {
                     RankRelationChange::Statements {
                         statement: describe(statement, true)?,
                         other_statement: describe(other_statement, true)?,
-                        before_statement_first: before_first,
-                        after_statement_first: after_first_in_order,
+                        before_statement_first: before.first,
+                        after_statement_first: after.first,
                     }
                 }
                 _ => unreachable!("Rank relations start with a statement"),

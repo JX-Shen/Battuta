@@ -55,7 +55,7 @@ fn the_first_tick_lists_a_program_in_written_order_with_the_chord() {
         );
         assert_eq!(
             listing["first_tick_events"],
-            json!([{"track":1,"track_names":[],"tick":1920,"events":expected}]),
+            json!([{"track":1,"track_names":[],"tick":1920,"events":expected,"orders_with_note":true}]),
         );
         assert_eq!(
             listing["stated_programs"],
@@ -1136,5 +1136,53 @@ fn the_first_tick_lists_channel_mode_and_note_only_sequences() {
             let human = common::human_output(&["inspect", take.to_str().unwrap(), "--bars", "2:2"]);
             assert!(human.contains(human_order), "{human}");
         }
+    }
+}
+
+#[test]
+fn the_opening_marks_the_rank_of_an_unheld_keys_release_and_strike() {
+    let dir = tempfile::tempdir().unwrap();
+    for (pitch, swapped) in [(60, false), (60, true), (61, false)] {
+        let mut meeting = [common::release(1920, pitch), common::strike(1920, 60)];
+        if swapped {
+            meeting.reverse();
+        }
+        let events: Vec<_> = [
+            common::strike(1800, 60),
+            common::control_change(1860, 123, 0),
+        ]
+        .into_iter()
+        .chain(meeting)
+        .chain([common::release(2120, 60), common::release(2220, 60)])
+        .collect();
+        let take = common::build_take_setting(
+            &dir.path().join("opening.mid"),
+            480,
+            &[(0, 4, 4)],
+            &events,
+            &[],
+        );
+        let output = inspect_bars(&take, "2:2");
+        assert!(output.status.success(), "{:?}", output.stderr);
+        let listing: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let first = &listing["first_tick_events"][0];
+        assert_eq!(first["tick"], 1920);
+        assert_eq!(first["orders_with_note"], pitch == 60, "{first}");
+        let order = if swapped {
+            ["strike", "release"]
+        } else {
+            ["release", "strike"]
+        };
+        assert_eq!(first["events"][0]["kind"], order[0]);
+        assert_eq!(first["events"][1]["kind"], order[1]);
+
+        let human = common::human_output(&["inspect", take.to_str().unwrap(), "--bars", "2:2"]);
+        assert_eq!(
+            human
+                .lines()
+                .any(|line| line.contains("release") && line.contains("C4 strike")),
+            pitch == 60,
+            "{human}"
+        );
     }
 }

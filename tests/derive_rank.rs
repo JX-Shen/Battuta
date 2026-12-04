@@ -565,3 +565,51 @@ fn a_release_can_move_ahead_of_repeated_damper_statements() {
         .failure()
         .stdout(predicates::str::contains("event_order"));
 }
+
+#[test]
+fn a_release_and_strike_are_verified_against_both_takes_key_histories() {
+    use common::{build_state_tracks, control_change, event_stream, release, strike};
+
+    let dir = tempfile::tempdir().unwrap();
+    let earlier = strike(0, 60);
+    let off = release(480, 60);
+    let all_notes_off = control_change(480, 123, 0);
+    let on = strike(480, 60);
+    let later = release(960, 60);
+    let before = build_state_tracks(
+        &dir.path().join("before.mid"),
+        &[vec![earlier, all_notes_off, on, off, later]],
+    );
+    let after = build_state_tracks(
+        &dir.path().join("after.mid"),
+        &[vec![earlier, off, all_notes_off, on, later]],
+    );
+    let edits = dir.path().join("edits.json");
+    let result = mid()
+        .arg("derive")
+        .args([&before, &after])
+        .arg("-o")
+        .arg(&edits)
+        .arg("--json")
+        .output()
+        .unwrap();
+
+    if result.status.success() {
+        let replay = dir.path().join("replay.mid");
+        mid()
+            .arg("apply")
+            .args([&before, &edits])
+            .arg("-o")
+            .arg(&replay)
+            .assert()
+            .success();
+        assert_eq!(event_stream(&replay), event_stream(&after));
+    } else {
+        let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(
+            report["refusal"],
+            json!([{"kind":"event_order","track":0,"tick":480}])
+        );
+        assert!(!edits.exists());
+    }
+}
