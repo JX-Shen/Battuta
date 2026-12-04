@@ -1533,6 +1533,31 @@ pub fn not_compared(kinds: &[battuta::NotCompared]) -> String {
                 write!(disclosure, "\n  SysEx order on {named} at Tick {tick}")
                     .expect("writing to a string cannot fail");
             }
+            NotComparedLocation::WrittenOrder {
+                kind,
+                track,
+                before_track_names,
+                after_track_names,
+                tick,
+                channel,
+                pitch,
+            } => {
+                let label = if *kind == battuta::Uncompared::Text {
+                    "instrument name"
+                } else {
+                    uncompared(*kind)
+                };
+                let named = track_in_both(*track, before_track_names, after_track_names);
+                write!(disclosure, "\n  {label} order on {named} at Tick {tick}")
+                    .expect("writing to a string cannot fail");
+                if let Some(channel) = channel {
+                    write!(disclosure, ", channel {channel}")
+                        .expect("writing to a string cannot fail");
+                }
+                if let Some(pitch) = pitch {
+                    write!(disclosure, ", pitch {pitch}").expect("writing to a string cannot fail");
+                }
+            }
             _ => {}
         }
     }

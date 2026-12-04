@@ -81,6 +81,17 @@ pub enum NotComparedLocation {
         after_track_names: Arc<[String]>,
         tick: u32,
     },
+    WrittenOrder {
+        kind: Uncompared,
+        track: usize,
+        before_track_names: Arc<[String]>,
+        after_track_names: Arc<[String]>,
+        tick: u32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        channel: Option<u8>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pitch: Option<u8>,
+    },
 }
 
 /// The written MIDI form of an unpaired release.
@@ -208,6 +219,29 @@ pub(crate) fn not_compared(
         }
     }
 
+    let mut written_locations = BTreeMap::<_, Vec<_>>::new();
+    for (track, site) in written_order_changes(before_smf, after_smf) {
+        let [before_track_names, after_track_names] = names_at(track);
+        written_locations
+            .entry(site.kind)
+            .or_default()
+            .push(NotComparedLocation::WrittenOrder {
+                kind: site.kind,
+                track,
+                before_track_names,
+                after_track_names,
+                tick: site.tick,
+                channel: site.channel,
+                pitch: site.pitch,
+            });
+        found.entry(site.kind).or_insert_with(|| {
+            events_of(
+                before_events.get(&site.kind).map_or(0, count),
+                after_events.get(&site.kind).map_or(0, count),
+            )
+        });
+    }
+
     let notes_differing = before_notes
         .iter()
         .zip(matched_to)
@@ -233,10 +267,104 @@ pub(crate) fn not_compared(
                     &mut names_at,
                 ),
                 Uncompared::SysEx => std::mem::take(&mut sysex_locations),
-                _ => Vec::new(),
+                _ => written_locations.remove(&kind).unwrap_or_default(),
             },
         })
         .collect()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct WrittenOrderSite {
+    pub(crate) tick: u32,
+    pub(crate) kind: Uncompared,
+    channel: Option<u8>,
+    pitch: Option<u8>,
+}
+
+/// Same-site order and instrument-name scope that the replay must preserve (#134).
+pub(crate) fn written_order_changes(
+    before: &midly::Smf<'_>,
+    after: &midly::Smf<'_>,
+) -> Vec<(usize, WrittenOrderSite)> {
+    let mut changes = Vec::new();
+    for (track, (before, after)) in before.tracks.iter().zip(&after.tracks).enumerate() {
+        if before == after {
+            continue;
+        }
+        let before = written_sequences(before);
+        let after = written_sequences(after);
+        for (site, first) in before {
+            let Some(second) = after.get(&site) else {
+                continue;
+            };
+            if first == *second || first.len() != second.len() {
+                continue;
+            }
+            let mut content = HashMap::<_, (usize, usize)>::new();
+            for (event, _) in first {
+                content.entry(event).or_default().0 += 1;
+            }
+            for (event, _) in second {
+                content.entry(*event).or_default().1 += 1;
+            }
+            if content.values().all(|(before, after)| before == after) {
+                changes.push((track, site));
+            }
+        }
+    }
+    changes
+}
+
+type WrittenSequences<'a> = BTreeMap<WrittenOrderSite, Vec<(TrackEventKind<'a>, Option<u8>)>>;
+
+fn written_sequences<'a>(events: &[midly::TrackEvent<'a>]) -> WrittenSequences<'a> {
+    let mut sequences = WrittenSequences::new();
+    let mut tick = 0;
+    let mut prefix = None;
+    for event in events {
+        tick += event.delta.as_int();
+        let (kind, channel, pitch, scope) = match event.kind {
+            TrackEventKind::Meta(MetaMessage::MidiChannel(channel)) => {
+                prefix = Some(channel.as_int());
+                continue;
+            }
+            TrackEventKind::Meta(MetaMessage::TrackName(_)) => {
+                (Uncompared::TrackName, None, None, None)
+            }
+            TrackEventKind::Meta(MetaMessage::InstrumentName(_)) => {
+                (Uncompared::Text, None, None, prefix)
+            }
+            TrackEventKind::Midi { channel, message } => {
+                prefix = None;
+                match message {
+                    MidiMessage::ChannelAftertouch { .. } => (
+                        Uncompared::ChannelPressure,
+                        Some(channel.as_int()),
+                        None,
+                        None,
+                    ),
+                    MidiMessage::Aftertouch { key, .. } => (
+                        Uncompared::PolyphonicKeyPressure,
+                        Some(channel.as_int()),
+                        Some(key.as_int()),
+                        None,
+                    ),
+                    _ => continue,
+                }
+            }
+            _ => continue,
+        };
+        sequences
+            .entry(WrittenOrderSite {
+                tick,
+                kind,
+                channel,
+                pitch,
+            })
+            .or_default()
+            .push((event.kind, scope));
+    }
+    sequences
 }
 
 /// How many of each event, by track and Tick, of each kind not compared.
@@ -424,7 +552,7 @@ fn complete_sysex_at_tick<'a>(
 /// Whether the same payload occurrences at a site reversed a causal pair.
 /// Correspond identical copies in their written order (#126).
 fn sysex_order_changed(before: &[Cow<'_, [u8]>], after: &[Cow<'_, [u8]>]) -> bool {
-    if before.len() != after.len() || before == after {
+    if before == after {
         return false;
     }
     let mut after_positions = HashMap::<_, VecDeque<_>>::new();
@@ -434,19 +562,22 @@ fn sysex_order_changed(before: &[Cow<'_, [u8]>], after: &[Cow<'_, [u8]>]) -> boo
             .or_default()
             .push_back(index);
     }
-    let Some(positions) = before
+    let matched: Vec<_> = before
         .iter()
-        .map(|payload| after_positions.get_mut(payload.as_ref())?.pop_front())
-        .collect::<Option<Vec<_>>>()
-    else {
-        return false;
-    };
-    before.iter().enumerate().any(|(index, first)| {
-        before[index + 1..]
-            .iter()
-            .zip(&positions[index + 1..])
-            .any(|(second, &other)| {
-                positions[index] > other && crate::rank::sysex_tunings_conflict(first, second)
-            })
-    })
+        .filter_map(|payload| {
+            let index = after_positions.get_mut(payload.as_ref())?.pop_front()?;
+            Some((index, payload))
+        })
+        .collect();
+    matched
+        .iter()
+        .enumerate()
+        .any(|(index, (first_position, first))| {
+            matched[index + 1..]
+                .iter()
+                .any(|(second_position, second)| {
+                    first_position > second_position
+                        && crate::rank::sysex_tunings_conflict(first, second)
+                })
+        })
 }

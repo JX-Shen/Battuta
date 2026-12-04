@@ -845,3 +845,133 @@ fn derive_refuses_a_reversed_same_tick_tuning_when_its_value_is_in_the_continuat
         );
     }
 }
+
+#[test]
+fn an_independent_tuning_does_not_hide_a_reversed_pair() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = with_scale_tunings(dir.path(), "a", [LOWER_C, RAISE_C]);
+    let b = with_scale_tunings(dir.path(), "b", [RAISE_C, LOWER_C]);
+    let b = fixture_with(b.to_str().unwrap(), dir.path(), "extra", |tracks| {
+        add(tracks, 0, 400, TrackEventKind::SysEx(OTHER_CHANNEL));
+    });
+    let edits = dir.path().join("edits.json");
+    for (before, after, old_count, new_count) in [(&a, &b, 2, 3), (&b, &a, 3, 2)] {
+        let diff = diff_json(before.to_str().unwrap(), after);
+        assert_eq!(
+            diff["not_compared"],
+            json!([{"kind":"sysex", "before":old_count, "after":new_count, "locations":[
+                {"track":0, "tick":400, "before_track_names":[], "after_track_names":[]}
+            ]}])
+        );
+        mid()
+            .arg("diff")
+            .args([before, after])
+            .assert()
+            .success()
+            .stdout(predicates::str::contains(
+                "SysEx order on track 0 at Tick 400",
+            ));
+        let derive = mid()
+            .args(["derive", "--json"])
+            .args([before, after])
+            .arg("-o")
+            .arg(&edits)
+            .output()
+            .unwrap();
+        assert_eq!(derive.status.code(), Some(1));
+        let receipt: Value = serde_json::from_slice(&derive.stdout).unwrap();
+        assert_eq!(
+            receipt["refusal"],
+            json!([{"kind":"sysex_order", "track":0, "tick":400},
+                   {"kind":"sysex", "track":0, "tick":400}])
+        );
+        assert!(!edits.exists());
+    }
+    assert_eq!(
+        diff_json(b.to_str().unwrap(), &b)["not_compared"],
+        json!([])
+    );
+}
+
+#[test]
+fn written_pressure_name_and_instrument_scope_changes_are_disclosed() {
+    let dir = tempfile::tempdir().unwrap();
+    let channel_pressure =
+        |value: u8| on_channel_0(MidiMessage::ChannelAftertouch { vel: value.into() });
+    let key_pressure = |value: u8| {
+        on_channel_0(MidiMessage::Aftertouch {
+            key: 60.into(),
+            vel: value.into(),
+        })
+    };
+    let name = |value| TrackEventKind::Meta(MetaMessage::TrackName(value));
+    let prefix = |channel: u8| TrackEventKind::Meta(MetaMessage::MidiChannel(channel.into()));
+    let instrument = TrackEventKind::Meta(MetaMessage::InstrumentName(b"Viola"));
+    let cases = [
+        (
+            "channel_pressure",
+            "channel pressure",
+            vec![channel_pressure(20), channel_pressure(100)],
+            vec![channel_pressure(100), channel_pressure(20)],
+        ),
+        (
+            "polyphonic_key_pressure",
+            "polyphonic key pressure",
+            vec![key_pressure(20), key_pressure(100)],
+            vec![key_pressure(100), key_pressure(20)],
+        ),
+        (
+            "track_name",
+            "track name",
+            vec![name(b"Violin"), name(b"Vln I")],
+            vec![name(b"Vln I"), name(b"Violin")],
+        ),
+        (
+            "text",
+            "instrument name",
+            vec![prefix(0), instrument, prefix(1)],
+            vec![prefix(0), prefix(1), instrument],
+        ),
+    ];
+    for (kind, text, before, after) in cases {
+        let write = |label: &str, events: Vec<_>| {
+            common::build_state_tracks(
+                &dir.path().join(format!("{kind}-{label}.mid")),
+                &[events.into_iter().map(|event| (50, event)).collect()],
+            )
+        };
+        let a = write("a", before);
+        let b = write("b", after);
+        let edits = dir.path().join("edits.json");
+        for (before, after) in [(&a, &b), (&b, &a)] {
+            let result = diff_json(before.to_str().unwrap(), after);
+            let order = &result["not_compared"][0];
+            assert_eq!(order["kind"], kind);
+            assert_eq!(order["locations"][0]["tick"], 50);
+            mid()
+                .arg("diff")
+                .args([before, after])
+                .assert()
+                .success()
+                .stdout(predicates::str::contains(format!("{text} order")));
+            let derive = mid()
+                .args(["derive", "--json"])
+                .args([before, after])
+                .arg("-o")
+                .arg(&edits)
+                .output()
+                .unwrap();
+            assert_eq!(derive.status.code(), Some(1));
+            let receipt: Value = serde_json::from_slice(&derive.stdout).unwrap();
+            assert_eq!(
+                receipt["refusal"],
+                json!([{"kind":kind, "track":0, "tick":50}])
+            );
+            assert!(!edits.exists());
+        }
+        assert_eq!(
+            diff_json(a.to_str().unwrap(), &a)["not_compared"],
+            json!([])
+        );
+    }
+}
