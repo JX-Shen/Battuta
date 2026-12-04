@@ -344,15 +344,27 @@ fn serde_gives_up_every_kind_not_compared() {
 fn every_kind_not_compared_is_named_rather_than_no_differences() {
     let dir = tempfile::tempdir().expect("temp dir");
     for kind in kinds() {
-        let Example {
-            words,
-            count,
-            change,
-        } = example(&kind)
-            .unwrap_or_else(|| panic!("`{kind}` is not compared and has no example here"));
-        let take = fixture_with(common::EXPRESSIVE, dir.path(), &kind, change);
+        let (before, take, words, count) = if kind == "held_key_order" {
+            let (before, take) = held_key_order_takes(dir.path());
+            (
+                before,
+                take,
+                "held-key release and strike order",
+                Count::Events(1, 1),
+            )
+        } else {
+            let Example {
+                words,
+                count,
+                change,
+            } = example(&kind)
+                .unwrap_or_else(|| panic!("`{kind}` is not compared and has no example here"));
+            let take = fixture_with(common::EXPRESSIVE, dir.path(), &kind, change);
+            (PathBuf::from(common::EXPRESSIVE), take, words, count)
+        };
+        let before = before.to_str().expect("a path");
 
-        let mut diff = diff_json(common::EXPRESSIVE, &take);
+        let mut diff = diff_json(before, &take);
         for field in DETERMINATE {
             assert_eq!(
                 diff[field],
@@ -370,7 +382,7 @@ fn every_kind_not_compared_is_named_rather_than_no_differences() {
         );
 
         assert_eq!(
-            common::human_output(&["diff", common::EXPRESSIVE, take.to_str().expect("a path")])
+            common::human_output(&["diff", before, take.to_str().expect("a path")])
                 .lines()
                 .next()
                 .expect("a summary"),
@@ -543,6 +555,73 @@ fn a_take_compared_with_itself_still_has_no_differences() {
     );
     let diff = diff_json(common::EXPRESSIVE, Path::new(common::EXPRESSIVE));
     assert_eq!(diff["not_compared"], json!([]));
+}
+
+fn held_key_order_takes(dir: &Path) -> (PathBuf, PathBuf) {
+    let write = |name: &str, meeting: [(u32, u8, u8, u8); 2]| {
+        common::build_note_event_take(
+            &dir.join(name),
+            &[vec![
+                (0, 0x90, 60, 75),
+                meeting[0],
+                meeting[1],
+                (20, 0x80, 60, 99),
+            ]],
+        )
+    };
+    let release = (10, 0x80, 60, 17);
+    let strike = (10, 0x90, 60, 90);
+    (
+        write("held-release-first.mid", [release, strike]),
+        write("held-strike-first.mid", [strike, release]),
+    )
+}
+
+#[test]
+fn swapping_a_held_keys_release_and_strike_is_disclosed_outside_rank() {
+    let dir = tempfile::tempdir().unwrap();
+    let (release_first, strike_first) = held_key_order_takes(dir.path());
+    for (before, after) in [
+        (&release_first, &strike_first),
+        (&strike_first, &release_first),
+    ] {
+        let result = diff_json(before.to_str().unwrap(), after);
+        assert_eq!(result["rank_disagreements"], json!([]));
+        assert_eq!(
+            result["not_compared"],
+            json!([{
+                "kind": "held_key_order", "before": 1, "after": 1,
+                "locations": [{
+                    "kind": "held_key_order", "track": 0, "tick": 10, "channel": 0, "pitch": 60,
+                    "before_track_names": [], "after_track_names": []
+                }]
+            }])
+        );
+        mid()
+            .arg("diff")
+            .args([before, after])
+            .assert()
+            .success()
+            .stdout(predicates::str::contains(
+                "held-key release and strike order on track 0 at Tick 10, channel 0, pitch 60",
+            ));
+    }
+    assert_eq!(
+        diff_json(strike_first.to_str().unwrap(), &strike_first)["not_compared"],
+        json!([])
+    );
+    let changed = common::build_note_event_take(
+        &dir.path().join("new-velocity.mid"),
+        &[vec![
+            (0, 0x90, 60, 75),
+            (10, 0x90, 60, 91),
+            (10, 0x80, 60, 17),
+            (20, 0x80, 60, 99),
+        ]],
+    );
+    let result = diff_json(strike_first.to_str().unwrap(), &changed);
+    assert_eq!(result["not_compared"], json!([]));
+    assert_eq!(result["changed"][0]["after"]["velocity"], 91);
 }
 
 /// A determinate difference does not hide the disclosure: the row is printed,

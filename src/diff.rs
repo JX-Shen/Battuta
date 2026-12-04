@@ -545,8 +545,11 @@ pub fn diff_report(before: &Take, after: &Take, tolerance: Option<u32>) -> Resul
         .map(|(_, note)| note.clone())
         .collect();
 
-    let (rank_disagreements, unranked_sites) =
-        crate::rank::rank_differences(before, after, &before_notes, &after_notes, &matched_to)?;
+    let crate::rank::RankDifferences {
+        disagreements: rank_disagreements,
+        unranked: unranked_sites,
+        held_key_orders,
+    } = crate::rank::rank_differences(before, after, &before_notes, &after_notes, &matched_to)?;
 
     let (bends, unranked_bends) = bend_differences(before, after)?;
     let (programs, unranked_programs) = program_differences(before, after)?;
@@ -568,6 +571,7 @@ pub fn diff_report(before: &Take, after: &Take, tolerance: Option<u32>) -> Resul
         &before_notes,
         &after_notes,
         &matched_to,
+        held_key_orders,
     );
     let before_length = crate::take::length_ticks(&before_smf);
     let after_length = crate::take::length_ticks(&after_smf);

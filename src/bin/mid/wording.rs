@@ -1762,6 +1762,7 @@ pub fn not_compared(track_names: TrackNames, kinds: &[battuta::NotCompared]) -> 
                 let label = match kind {
                     battuta::Uncompared::Text => "instrument name",
                     battuta::Uncompared::Other => "standalone F7",
+                    battuta::Uncompared::HeldKeyOrder => "held-key release and strike",
                     _ => uncompared(*kind),
                 };
                 let named =
@@ -1792,6 +1793,7 @@ fn uncompared(kind: battuta::Uncompared) -> &'static str {
         Uncompared::ChannelMode => "channel mode message",
         Uncompared::ReleaseVelocity => "release velocity",
         Uncompared::UnpairedRelease => "unpaired release",
+        Uncompared::HeldKeyOrder => "held-key release and strike order",
         Uncompared::SysEx => "SysEx",
         Uncompared::Lyric => "lyric",
         Uncompared::Text => "text",

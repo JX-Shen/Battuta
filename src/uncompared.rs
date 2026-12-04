@@ -12,7 +12,7 @@ use crate::note::Note;
 use midly::{MetaMessage, MidiMessage, TrackEventKind};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::Hash;
 use std::sync::Arc;
 
@@ -37,6 +37,8 @@ pub enum Uncompared {
     ReleaseVelocity,
     /// A NoteOff or zero-velocity NoteOn with no pending same-track strike (#116).
     UnpairedRelease,
+    /// A written release/strike order on a key that was already held (#134).
+    HeldKeyOrder,
     #[serde(rename = "sysex")]
     SysEx,
     Lyric,
@@ -107,7 +109,8 @@ pub enum ReleaseMessage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 pub enum Counted {
-    /// How many events of the kind each Take holds.
+    /// How many events of the kind each Take holds. For `HeldKeyOrder`, how
+    /// many written sites each Take holds where that order changed.
     Events { before: usize, after: usize },
     /// How many matched notes differ in it: `ReleaseVelocity`, which is read
     /// through the notes rather than as events.
@@ -173,6 +176,7 @@ pub(crate) fn not_compared(
     before_notes: &[Note],
     after_notes: &[Note],
     matched_to: &[Option<usize>],
+    held_key_orders: BTreeSet<(usize, u32, u8, u8)>,
 ) -> Vec<NotCompared> {
     let before_events = events(before_smf, before_notes);
     let after_events = events(after_smf, after_notes);
@@ -234,6 +238,23 @@ pub(crate) fn not_compared(
     }
 
     let mut written_locations = BTreeMap::<_, Vec<_>>::new();
+    if !held_key_orders.is_empty() {
+        let sites = held_key_orders.len();
+        found.insert(Uncompared::HeldKeyOrder, events_of(sites, sites));
+    }
+    let held_key_locations = held_key_orders
+        .into_iter()
+        .map(|(track, tick, channel, pitch)| {
+            (
+                track,
+                WrittenOrderSite {
+                    tick,
+                    kind: Uncompared::HeldKeyOrder,
+                    channel: Some(channel),
+                    pitch: Some(pitch),
+                },
+            )
+        });
     let escape_locations = system_orders.into_iter().filter_map(|(track, tick, pair)| {
         (pair == SystemOrder::EscapeAndChannel).then_some((
             track,
@@ -248,6 +269,7 @@ pub(crate) fn not_compared(
     for (track, site) in written_order_changes(before_smf, after_smf)
         .into_iter()
         .chain(escape_locations)
+        .chain(held_key_locations)
     {
         let [before_names, after_names] = names_at(track);
         written_locations

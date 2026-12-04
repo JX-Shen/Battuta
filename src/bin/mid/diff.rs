@@ -20,6 +20,9 @@ use std::path::PathBuf;
 /// `notes_differing`. Releases with no paired strike on their own track
 /// are counted separately as `unpaired_release`, with track, Tick, channel
 /// and message for each differing release in `locations`.
+/// `held_key_order` counts sites where a release and strike of an already
+/// held key reverse their written order, with the track, Tick, channel and
+/// pitch in `locations`.
 ///
 /// Notes on the same track and channel can match when their start Ticks are
 /// within the tolerance. The assignment makes as many pairs as possible, then

@@ -1274,7 +1274,8 @@ pub(crate) fn departures(
     (ranked, departures)
 }
 
-/// Where replay flips a release/strike pair common to both event streams.
+/// Where replay flips a written release/strike pair common to both streams,
+/// including on a held key (#134).
 pub(crate) fn release_order_changes(
     before: &midly::Smf<'_>,
     after: &midly::Smf<'_>,
@@ -1291,7 +1292,7 @@ pub(crate) fn release_order_changes(
                 if other
                     .relations
                     .get(&pair)
-                    .is_some_and(|new| relation.disagrees(*new))
+                    .is_some_and(|new| relation.first != new.first)
                 {
                     changes.insert((release.track, site.0));
                 }
@@ -1314,12 +1315,6 @@ struct Claim {
 struct Relation {
     first: bool,
     causal: bool,
-}
-
-impl Relation {
-    fn disagrees(self, other: Self) -> bool {
-        (self.causal || other.causal) && self.first != other.first
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -1492,6 +1487,14 @@ fn claims(smf: &midly::Smf<'_>, notes: &[Note], releases_only: bool) -> Claims {
     claims
 }
 
+#[derive(Default)]
+pub(crate) struct RankDifferences {
+    pub(crate) disagreements: Vec<RankDisagreement>,
+    pub(crate) unranked: Vec<UnrankedSite>,
+    // Track, Tick, channel and pitch at each reversed written pair (#134).
+    pub(crate) held_key_orders: BTreeSet<(usize, u32, u8, u8)>,
+}
+
 /// Where the two Takes place a ranked pair in different orders, and where
 /// neither order could be read.
 ///
@@ -1503,7 +1506,7 @@ pub(crate) fn rank_differences(
     before_notes: &[Note],
     after_notes: &[Note],
     matched_to: &[Option<usize>],
-) -> Result<(Vec<RankDisagreement>, Vec<UnrankedSite>)> {
+) -> Result<RankDifferences> {
     let before_claims = claims(&before.smf()?, before_notes, false);
     let after_claims = claims(&after.smf()?, after_notes, false);
     let matched = |participant| match participant {
@@ -1528,8 +1531,7 @@ pub(crate) fn rank_differences(
             occurrence: statement.occurrence,
         })
     };
-    let mut disagreements = Vec::new();
-    let mut sites = Vec::new();
+    let mut result = RankDifferences::default();
     let all_sites: BTreeSet<_> = before_claims
         .keys()
         .chain(after_claims.keys())
@@ -1542,7 +1544,7 @@ pub(crate) fn rank_differences(
         let in_before = mine.is_some_and(|claim| claim.unranked);
         let in_after = theirs.is_some_and(|claim| claim.unranked);
         if in_before || in_after {
-            sites.push(UnrankedSite {
+            result.unranked.push(UnrankedSite {
                 tick,
                 channel,
                 pair,
@@ -1561,7 +1563,18 @@ pub(crate) fn rank_differences(
             let Some(&after) = theirs.relations.get(&(after_first, after_second)) else {
                 continue;
             };
-            if !before.disagrees(after) {
+            if before.first == after.first {
+                continue;
+            }
+            if !before.causal && !after.causal {
+                if let Participant::Statement(release) = first {
+                    result.held_key_orders.insert((
+                        release.track,
+                        tick,
+                        channel,
+                        release.key.expect("a release has a key"),
+                    ));
+                }
                 continue;
             }
             relations.push(match (first, second, after_second) {
@@ -1591,7 +1604,7 @@ pub(crate) fn rank_differences(
             });
         }
         if !relations.is_empty() {
-            disagreements.push(RankDisagreement {
+            result.disagreements.push(RankDisagreement {
                 tick,
                 channel,
                 pair,
@@ -1601,5 +1614,5 @@ pub(crate) fn rank_differences(
             });
         }
     }
-    Ok((disagreements, sites))
+    Ok(result)
 }

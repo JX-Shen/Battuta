@@ -638,6 +638,47 @@ fn a_release_and_strike_are_verified_against_both_takes_key_histories() {
 }
 
 #[test]
+fn derive_verifies_the_written_order_of_a_held_keys_release_and_strike() {
+    let dir = tempfile::tempdir().unwrap();
+    let release = (10, 0x80, 60, 17);
+    let strike = (10, 0x90, 60, 90);
+    let take = |name: &str, first, second| {
+        build_note_event_take(
+            &dir.path().join(name),
+            &[vec![(0, 0x90, 60, 75), first, second, (20, 0x80, 60, 99)]],
+        )
+    };
+    let release_first = take("release-first.mid", release, strike);
+    let strike_first = take("strike-first.mid", strike, release);
+    let edits = dir.path().join("edits.json");
+    let refusal = derive(&release_first, &strike_first, &edits).failure();
+    let report: Value = serde_json::from_slice(&refusal.get_output().stdout).unwrap();
+    assert_eq!(
+        report["refusal"],
+        json!([{"kind": "event_order", "track": 0, "tick": 10}])
+    );
+    assert!(!edits.exists());
+    derive(&strike_first, &strike_first, &edits).success();
+    assert_eq!(read_edits(&edits), json!({"edits": []}));
+
+    let replay = dir.path().join("replay.mid");
+    let result = derive(&strike_first, &release_first, &edits).success();
+    let report: Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
+    assert_eq!(report["replay"]["kind"], "event_for_event");
+    mid()
+        .arg("apply")
+        .args([&strike_first, &edits])
+        .arg("-o")
+        .arg(&replay)
+        .assert()
+        .success();
+    assert_eq!(
+        common::event_stream(&replay),
+        common::event_stream(&release_first)
+    );
+}
+
+#[test]
 fn derive_finds_a_release_round_trip_behind_an_independent_strike() {
     let dir = tempfile::tempdir().unwrap();
     let source = [
