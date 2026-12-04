@@ -19,7 +19,8 @@ use std::path::PathBuf;
 /// their candidates and source locations.
 ///
 /// In MIDI format 2 each track is an independent sequence. No shared timeline
-/// is computed, so the length is the largest Tick reached by any track.
+/// is computed. The length is the largest Tick reached by any track, and the
+/// final Tick of each complete sequence is given in `sequences`.
 /// In JSON, `timeline` is `independent_sequences`, `tempo` is null and
 /// `tempo_at` is omitted even if requested.
 ///
@@ -68,6 +69,8 @@ struct InfoJson<'a> {
     tempo_at: Option<&'a battuta::take::TempoAt>,
     #[serde(skip_serializing_if = "Option::is_none")]
     timeline: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sequences: Option<&'a [battuta::take::IndependentSequence]>,
 }
 
 pub fn run(args: Args) -> battuta::Result<()> {
@@ -76,6 +79,7 @@ pub fn run(args: Args) -> battuta::Result<()> {
     let info = &report.info;
     let track_name_bytes = take.track_name_bytes()?;
     let track_names = crate::wording::TrackNames::in_take(&track_name_bytes);
+    let sequences = take.independent_sequences()?;
     let tempo_at = match (info.independent_sequences, args.at) {
         (false, Some(tick)) => Some(take.tempo_at(tick)?),
         _ => None,
@@ -90,6 +94,7 @@ pub fn run(args: Args) -> battuta::Result<()> {
                 timeline: info
                     .independent_sequences
                     .then_some("independent_sequences"),
+                sequences: sequences.as_deref(),
             })
         );
         return Ok(());
@@ -99,8 +104,9 @@ pub fn run(args: Args) -> battuta::Result<()> {
         println!("{}", crate::wording::incomplete_take(truncated));
     }
 
-    if info.independent_sequences {
+    if let Some(sequences) = sequences {
         crate::wording::independent_sequences(info);
+        crate::wording::sequence_ends(&sequences);
         return Ok(());
     }
 

@@ -3,7 +3,7 @@
 mod common;
 
 use battuta::{Error, Take};
-use common::{event_stream, mid, program_change, tempo};
+use common::{control_change, event_stream, mid, program_change, tempo};
 use midly::{Format, Header, MetaMessage, MidiMessage, Smf, Timing, TrackEvent, TrackEventKind};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -336,5 +336,146 @@ fn derive_refuses_to_exchange_independent_sequences_that_differ_only_in_tempo() 
         } else {
             assert_derived_replays(&before, &after, &folder);
         }
+    }
+}
+
+fn success(command: &str, path: &Path, json: bool) -> String {
+    let mut child = mid();
+    child.arg(command).arg(path);
+    if json {
+        child.arg("--json");
+    }
+    let output = child.output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+fn info_names_the_absolute_end_of_each_independent_sequence() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = [tempo(80, 500_000), meta(80, MetaMessage::EndOfTrack)];
+    let second = [meta(120, MetaMessage::EndOfTrack)];
+    let path = write_take(
+        dir.path().join("independent.mid"),
+        Format::Sequential,
+        &[&first, &second],
+    );
+    let report: Value = serde_json::from_str(&success("info", &path, true)).unwrap();
+    assert_eq!(report["format"], 2);
+    assert_eq!(report["tracks"], 2);
+    assert_eq!(report["length_ticks"], 120);
+    assert_eq!(report["timeline"], "independent_sequences");
+    assert_eq!(
+        report["sequences"],
+        json!([{"sequence":0, "end_tick":80}, {"sequence":1, "end_tick":120}])
+    );
+    let human = success("info", &path, false);
+    assert!(
+        human.contains("sequence 0") && human.contains("ends at tick 80"),
+        "{human}"
+    );
+    assert!(
+        human.contains("sequence 1") && human.contains("ends at tick 120"),
+        "{human}"
+    );
+
+    for (format, tracks) in [
+        (Format::Parallel, vec![first.as_slice(), second.as_slice()]),
+        (Format::SingleTrack, vec![first.as_slice()]),
+    ] {
+        let path = write_take(dir.path().join("shared.mid"), format, &tracks);
+        let report: Value = serde_json::from_str(&success("info", &path, true)).unwrap();
+        let length = if format == Format::Parallel { 120 } else { 80 };
+        assert_eq!(report["length_ticks"], length);
+        assert!(report.get("sequences").is_none(), "{report}");
+    }
+}
+
+fn different_clocks() -> ([Event; 6], [Event; 7]) {
+    (
+        [
+            tempo(0, 500_000),
+            program_change(0, 7),
+            control_change(0, 11, 30),
+            strike(960, 60, 90),
+            release(1020, 60),
+            meta(1020, MetaMessage::EndOfTrack),
+        ],
+        [
+            tempo(0, 500_000),
+            program_change(0, 2),
+            control_change(0, 11, 90),
+            tempo(480, 1_000_000),
+            strike(960, 64, 90),
+            release(1020, 64),
+            meta(1080, MetaMessage::EndOfTrack),
+        ],
+    )
+}
+
+#[test]
+fn inspect_lists_written_events_without_merging_independent_sequences() {
+    let dir = tempfile::tempdir().unwrap();
+    let (first, second) = different_clocks();
+    let path = write_take(
+        dir.path().join("independent.mid"),
+        Format::Sequential,
+        &[&first, &second],
+    );
+    let human = success("inspect", &path, false);
+    assert!(human.contains("independent sequences"), "{human}");
+    assert!(human.contains("state readings are omitted"), "{human}");
+    assert!(!human.contains("(0:01.50)"), "{human}");
+    let output: Value = serde_json::from_str(&success("inspect", &path, true)).unwrap();
+    assert_eq!(output["state_readings_omitted"], true);
+    assert_eq!(
+        output["sequences"],
+        json!([{"sequence":0, "end_tick":1020}, {"sequence":1, "end_tick":1080}])
+    );
+    for field in [
+        "programs",
+        "controllers",
+        "bends",
+        "unranked",
+        "unranked_tempos",
+    ] {
+        assert_eq!(output[field], json!([]), "{field}");
+    }
+    assert_eq!(output["stated_programs"][0]["track"], 0);
+    assert_eq!(output["stated_programs"][0]["program"], 7);
+    assert_eq!(output["stated_programs"][1]["track"], 1);
+    assert_eq!(output["stated_programs"][1]["program"], 2);
+    assert_eq!(output["stated_controllers"][0]["value"], 30);
+    assert_eq!(output["stated_controllers"][1]["value"], 90);
+    assert_eq!(output["stated_tempos"][2]["track"], 1);
+    assert_eq!(output["stated_tempos"][2]["tick"], 480);
+    assert_eq!(output["notes"][0]["id"], "t0:c0:p60:s960:n0");
+    assert_eq!(output["notes"][1]["id"], "t1:c0:p64:s960:n0");
+
+    let parallel = write_take(
+        dir.path().join("parallel.mid"),
+        Format::Parallel,
+        &[&first, &second],
+    );
+    let human = success("inspect", &parallel, false);
+    assert_eq!(human.matches("tick 960 (0:01.50)").count(), 2, "{human}");
+    let whole: Value = serde_json::from_str(&success("inspect", &parallel, true)).unwrap();
+    assert_eq!(whole["programs"][0]["program"]["kind"], "indeterminate");
+    assert!(whole.get("state_readings_omitted").is_none(), "{whole}");
+
+    for (index, (track, elapsed)) in [
+        (first.as_slice(), "0:01.00"),
+        (second.as_slice(), "0:01.50"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = write_take(
+            dir.path().join(format!("single-{index}.mid")),
+            Format::SingleTrack,
+            &[track],
+        );
+        let human = success("inspect", &path, false);
+        assert!(human.contains(&format!("tick 960 ({elapsed})")), "{human}");
     }
 }

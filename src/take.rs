@@ -67,6 +67,16 @@ pub struct UnreleasedStrike {
     pub tick: u32,
 }
 
+/// One independent sequence in a Format 2 Take (#99, #138).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct IndependentSequence {
+    /// The track number, zero-based.
+    pub sequence: usize,
+    /// The local absolute Tick of a complete track's final End-of-Track event.
+    pub end_tick: Option<u32>,
+}
+
 /// What a Take is, before anything in it is looked at.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Info {
@@ -284,9 +294,32 @@ impl Take {
 pub(crate) fn length_ticks(smf: &Smf<'_>) -> u32 {
     smf.tracks
         .iter()
-        .map(|track| track.iter().map(|event| event.delta.as_int()).sum())
+        .map(|track| track_length(track))
         .max()
         .unwrap_or(0)
+}
+
+fn track_length(track: &[TrackEvent<'_>]) -> u32 {
+    track.iter().map(|event| event.delta.as_int()).sum()
+}
+
+pub(crate) fn sequence_ends(
+    smf: &Smf<'_>,
+    truncated: Option<&Truncated>,
+) -> Vec<IndependentSequence> {
+    let mut invalid = crate::track::invalid_track_ends(smf).peekable();
+    let cut = truncated.and_then(|fragment| fragment.truncated_track.map(|track| track.track));
+    smf.tracks
+        .iter()
+        .enumerate()
+        .map(|(sequence, track)| {
+            let invalid_end = invalid.next_if(|&(index, _)| index == sequence).is_some();
+            IndependentSequence {
+                sequence,
+                end_tick: (!invalid_end && cut != Some(sequence)).then(|| track_length(track)),
+            }
+        })
+        .collect()
 }
 
 pub(crate) fn tempo_timeline(stated: &[StatedTempo]) -> Timeline<u32> {
@@ -540,6 +573,15 @@ impl Take {
 
     pub(crate) fn described_path(&self) -> PathBuf {
         self.path.clone().unwrap_or_else(|| PathBuf::from("<take>"))
+    }
+
+    /// The independent sequences of a Format 2 Take, in track order (#138).
+    /// A fragment describes the sequences it can read. Other formats return `None`.
+    pub fn independent_sequences(&self) -> Result<Option<Vec<IndependentSequence>>> {
+        if self.parse_tracks()?.0.format != Format::Sequential {
+            return Ok(None);
+        }
+        Ok(Some(sequence_ends(&self.smf()?, self.truncated())))
     }
 
     /// Ticks per quarter note: the unit every Tick in this Take is counted in.

@@ -2020,6 +2020,22 @@ pub fn independent_sequences(info: &battuta::Info) {
     println!("Each track is an independent sequence. No shared timeline is computed.");
 }
 
+pub fn sequence_ends(sequences: &[battuta::take::IndependentSequence]) {
+    let rows: Vec<_> = sequences
+        .iter()
+        .map(|sequence| {
+            vec![
+                format!("sequence {}", sequence.sequence),
+                sequence.end_tick.map_or_else(
+                    || "end tick unavailable".to_string(),
+                    |end| format!("ends at tick {end}"),
+                ),
+            ]
+        })
+        .collect();
+    table(&rows);
+}
+
 pub fn incomplete_take(fact: &battuta::take::Truncated) -> String {
     let mut causes = Vec::new();
     if let Some(missing) = fact.missing_tracks {

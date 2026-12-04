@@ -116,6 +116,11 @@ use std::path::PathBuf;
 /// or a zero tempo have no Elapsed time either. `mid info` says which.
 /// `--json` carries Ticks only.
 ///
+/// In MIDI format 2, `sequences` gives the ending Tick of each independent
+/// sequence. Notes and written statements retain their track and local Tick.
+/// Shared state readings, Bars and Elapsed time are omitted. `--bars` requires
+/// a shared timeline.
+///
 /// In JSON, `truncated` gives the missing tracks or cut track chunk and any
 /// unreleased strikes if the file ends early, and is null otherwise.
 #[derive(clap::Args)]
@@ -177,6 +182,10 @@ struct Listing<'a> {
     held_in_indeterminate: Vec<battuta::NoteId>,
     truncated: Option<&'a battuta::take::Truncated>,
     first_tick_events: Vec<battuta::channel_event::TrackChannelEventsReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sequences: Option<&'a [battuta::take::IndependentSequence]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    state_readings_omitted: Option<bool>,
 }
 
 #[derive(serde::Serialize)]
@@ -193,14 +202,37 @@ pub fn run(args: Args) -> battuta::Result<()> {
         .map(|bars| take.tick_span(bars))
         .transpose()?
         .map_or(0, |span| span.start);
+    let sequences = take.independent_sequences()?;
+    let shared_timeline = sequences.is_none();
     let first_tick_events = take.channel_events_report_at(start)?;
     let notes = take.notes_in(args.bars)?;
     let held = take.held_voices(args.bars)?;
-    let programs = take.programs_in(args.bars)?;
-    let controllers = take.controllers_in(args.bars)?;
-    let bends = take.bends_in(args.bars)?;
-    let unranked = take.unranked(args.bars)?;
-    let unranked_tempos = take.unranked_tempos(args.bars)?;
+    let (programs, controllers, bends, unranked, unranked_tempos) = if shared_timeline {
+        (
+            take.programs_in(args.bars)?,
+            take.controllers_in(args.bars)?,
+            take.bends_in(args.bars)?,
+            take.unranked(args.bars)?,
+            take.unranked_tempos(args.bars)?,
+        )
+    } else {
+        (
+            battuta::Programs {
+                programs: Vec::new(),
+                stated: take.stated_programs()?,
+            },
+            battuta::Controllers {
+                controllers: Vec::new(),
+                stated: take.stated_controllers()?,
+            },
+            battuta::Bends {
+                bends: Vec::new(),
+                stated: take.stated_bends()?,
+            },
+            Vec::new(),
+            Vec::new(),
+        )
+    };
     let stated_tempos = take.stated_tempos_in(args.bars)?;
     let tempo_at = args.bars.map(|_| take.tempo_at(start)).transpose()?;
     let channel_pressure_at = args
@@ -236,6 +268,8 @@ pub fn run(args: Args) -> battuta::Result<()> {
                 held_in_indeterminate: held.indeterminate,
                 truncated: take.truncated(),
                 first_tick_events,
+                sequences: sequences.as_deref(),
+                state_readings_omitted: (!shared_timeline).then_some(true),
             })
         );
         return Ok(());
@@ -245,10 +279,41 @@ pub fn run(args: Args) -> battuta::Result<()> {
         println!("{}", crate::wording::incomplete_take(truncated));
     }
 
-    // Read once for the whole listing rather than per row: every Tick of a Take
-    // is placed against the same Bar lines and the same tempos.
-    let readings = crate::wording::Readings::of(&take).with_track_names(track_names);
+    // The position and Elapsed time exist only on a shared timeline (#138).
+    let readings = if shared_timeline {
+        crate::wording::Readings::of(&take).with_track_names(track_names)
+    } else {
+        crate::wording::Readings::none(track_names)
+    };
     let readings = &readings;
+
+    if let Some(sequences) = sequences {
+        println!("MIDI format 2 contains independent sequences. Shared Bars, Elapsed time and state readings are omitted.");
+        crate::wording::sequence_ends(&sequences);
+        println!();
+        for rows in [
+            programs
+                .stated
+                .iter()
+                .map(|event| crate::wording::stated_program(readings, event))
+                .collect::<Vec<_>>(),
+            controllers
+                .stated
+                .iter()
+                .map(|event| crate::wording::stated_controller(readings, event))
+                .collect(),
+            bends
+                .stated
+                .iter()
+                .map(|event| crate::wording::stated_bend(readings, event))
+                .collect(),
+        ] {
+            if !rows.is_empty() {
+                crate::wording::table(&rows);
+                println!();
+            }
+        }
+    }
 
     if let Some(tempo_at) = tempo_at {
         println!("{}\n", crate::wording::tempo_at(track_names, &tempo_at));
@@ -283,9 +348,10 @@ pub fn run(args: Args) -> battuta::Result<()> {
     // nothing to say nothing about — the note lines below are the whole of the
     // answer — and a Controller line there would be answering about channels the
     // Program block had just declined to mention.
-    let has_channels = !programs.programs.is_empty()
-        || !programs.stated.is_empty()
-        || !controllers.controllers.is_empty();
+    let has_channels = shared_timeline
+        && (!programs.programs.is_empty()
+            || !programs.stated.is_empty()
+            || !controllers.controllers.is_empty());
     if has_channels {
         if programs.stated.is_empty()
             && programs
@@ -486,7 +552,7 @@ pub fn run(args: Args) -> battuta::Result<()> {
         // A stable sort, so notes sharing a Tick keep the Take's own order among
         // themselves and two runs on one Take agree.
         let mut notes = notes;
-        notes.sort_by_key(|note| note.start);
+        notes.sort_by_key(|note| ((!shared_timeline).then_some(note.track), note.start));
 
         let stacked: std::collections::HashSet<_> = battuta::note::notes_in_stacks(&notes)
             .map(|note| &note.id)
