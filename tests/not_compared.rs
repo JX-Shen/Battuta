@@ -1803,3 +1803,166 @@ fn gm_system_on_and_program_are_compared_in_written_order() {
         .success();
     assert_eq!(event_stream(&replay), event_stream(&b));
 }
+
+const GM_SYSTEM_ON: &[u8] = &[0x7e, 0x7f, 0x09, 0x01, 0xf7];
+const GM2_SYSTEM_ON: &[u8] = &[0x7e, 0x7f, 0x09, 0x03, 0xf7];
+
+fn gm_statement_takes(
+    dir: &Path,
+    payload: &'static [u8],
+    statement: (u32, TrackEventKind<'static>),
+) -> [PathBuf; 2] {
+    use common::{build_state_tracks, release, strike};
+
+    let take = |name, first, second| {
+        build_state_tracks(
+            &dir.join(name),
+            &[vec![first, second, strike(720, 60), release(960, 60)]],
+        )
+    };
+    let gm = (480, TrackEventKind::SysEx(payload));
+    [
+        take("statement-first.mid", statement, gm),
+        take("reset-first.mid", gm, statement),
+    ]
+}
+
+#[test]
+fn diff_discloses_a_channel_statement_swapped_with_broadcast_gm_system_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let channel_pressure = (
+        480,
+        on_channel_0(MidiMessage::ChannelAftertouch { vel: u7::new(80) }),
+    );
+    let key_pressure = (
+        480,
+        on_channel_0(MidiMessage::Aftertouch {
+            key: u7::new(60),
+            vel: u7::new(80),
+        }),
+    );
+    for (reset, statement) in [
+        (GM_SYSTEM_ON, common::control_change(480, 11, 80)),
+        (GM2_SYSTEM_ON, common::pitch_bend_on(15, 480, 4096)),
+        (GM_SYSTEM_ON, channel_pressure),
+        (GM2_SYSTEM_ON, key_pressure),
+    ] {
+        let [a, b] = gm_statement_takes(dir.path(), reset, statement);
+        for (before, after) in [(&a, &b), (&b, &a)] {
+            assert_eq!(
+                diff_json(before.to_str().unwrap(), after)["not_compared"],
+                json!([{"kind":"sysex", "before":1, "after":1, "locations":[{
+                    "track":0, "tick":480, "before_track_names":[], "after_track_names":[]
+                }]}]),
+                "{statement:?}"
+            );
+            mid()
+                .arg("diff")
+                .args([before, after])
+                .assert()
+                .success()
+                .stdout(predicates::str::contains(
+                    "SysEx order on track 0 at Tick 480",
+                ));
+        }
+        assert_eq!(
+            diff_json(a.to_str().unwrap(), &a)["not_compared"],
+            json!([])
+        );
+    }
+}
+
+#[test]
+fn diff_leaves_addressed_and_unfinished_gm_messages_out_of_controller_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let expression = common::control_change(480, 11, 80);
+    for payload in [&[0x7e, 0x10, 0x09, 0x01, 0xf7][..], &GM_SYSTEM_ON[..4]] {
+        let [a, b] = gm_statement_takes(dir.path(), payload, expression);
+        for (before, after) in [(&a, &b), (&b, &a)] {
+            assert_eq!(
+                diff_json(before.to_str().unwrap(), after)["not_compared"],
+                json!([]),
+                "{payload:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn diff_has_no_reset_order_change_when_independent_controllers_swap_after_the_reset() {
+    let dir = tempfile::tempdir().unwrap();
+    let reset = (480, TrackEventKind::SysEx(GM_SYSTEM_ON));
+    let expression = common::control_change(480, 11, 80);
+    let volume_on_another_channel = (
+        480,
+        TrackEventKind::Midi {
+            channel: u4::new(15),
+            message: MidiMessage::Controller {
+                controller: u7::new(7),
+                value: u7::new(100),
+            },
+        },
+    );
+    let a = common::build_state_tracks(
+        &dir.path().join("a.mid"),
+        &[vec![reset, expression, volume_on_another_channel]],
+    );
+    let b = common::build_state_tracks(
+        &dir.path().join("b.mid"),
+        &[vec![reset, volume_on_another_channel, expression]],
+    );
+    assert_eq!(
+        diff_json(a.to_str().unwrap(), &b)["not_compared"],
+        json!([])
+    );
+}
+
+#[test]
+fn derive_replays_expression_after_broadcast_gm_system_on_and_refuses_the_reverse() {
+    let dir = tempfile::tempdir().unwrap();
+    let [expression_first, reset_first] = gm_statement_takes(
+        dir.path(),
+        GM_SYSTEM_ON,
+        common::control_change(480, 11, 80),
+    );
+    let edits = dir.path().join("edits.json");
+    let derive = |before, after| {
+        mid()
+            .args(["derive", "--json"])
+            .args([before, after])
+            .arg("-o")
+            .arg(&edits)
+            .output()
+            .unwrap()
+    };
+    let refusal = derive(&reset_first, &expression_first);
+    assert_eq!(refusal.status.code(), Some(1));
+    let refusal: Value = serde_json::from_slice(&refusal.stdout).unwrap();
+    assert_eq!(
+        refusal["refusal"],
+        json!([{"kind":"sysex_order", "track":0, "tick":480}])
+    );
+    assert!(!edits.exists());
+
+    let result = derive(&expression_first, &reset_first);
+    assert!(result.status.success(), "{result:?}");
+    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["replay"]["kind"], "event_for_event");
+    let result: Value = serde_json::from_slice(&std::fs::read(&edits).unwrap()).unwrap();
+    assert_eq!(
+        result["edits"],
+        json!([{"kind":"set_controller", "track":0, "channel":0, "tick":480, "controller":11, "value":80}])
+    );
+    let replay = dir.path().join("replay.mid");
+    mid()
+        .arg("apply")
+        .args([&expression_first, &edits])
+        .arg("-o")
+        .arg(&replay)
+        .assert()
+        .success();
+    assert_eq!(
+        common::event_stream(&replay),
+        common::event_stream(&reset_first)
+    );
+}

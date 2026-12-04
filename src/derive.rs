@@ -1320,8 +1320,8 @@ fn rank_changes(
             if old_events == new_events {
                 continue;
             }
-            let gm_before = programs_before_gm_reset(old_events);
-            let gm_after = programs_before_gm_reset(new_events);
+            let gm_before = statements_before_gm_reset(old_events);
+            let gm_after = statements_before_gm_reset(new_events);
             corrections.extend(
                 gm_before
                     .difference(&gm_after)
@@ -1398,19 +1398,26 @@ fn rank_changes(
     (corrections, refusals)
 }
 
-fn programs_before_gm_reset(events: &[TrackEventKind<'_>]) -> BTreeSet<Statement> {
+fn statements_before_gm_reset(events: &[TrackEventKind<'_>]) -> BTreeSet<Statement> {
     let mut seen = BTreeSet::new();
     let mut overwritten = BTreeSet::new();
-    let mut reset = false;
-    for event in events.iter().rev() {
+    let mut reset = None;
+    for &event in events.iter().rev() {
         match event {
-            TrackEventKind::SysEx(payload) if crate::rank::gm_system_on(payload) => reset = true,
-            TrackEventKind::Midi {
-                channel,
-                message: MidiMessage::ProgramChange { .. },
-            } => {
-                let statement = Statement::program(channel.as_int());
-                if seen.insert(statement) && reset {
+            TrackEventKind::SysEx(payload)
+                if crate::rank::gm_system_on(payload)
+                    && (reset.is_none() || payload[1] == 0x7f) =>
+            {
+                reset = Some(payload);
+            }
+            TrackEventKind::Midi { message, .. } => {
+                let Some(statement) = stated_by(&event) else {
+                    continue;
+                };
+                if seen.insert(statement)
+                    && reset
+                        .is_some_and(|payload| crate::rank::gm_system_on_resets(payload, message))
+                {
                     overwritten.insert(statement);
                 }
             }
@@ -1780,7 +1787,9 @@ fn event_differences(
             .into_iter()
             .map(|(track, tick, pair)| {
                 let kind = match pair {
-                    crate::uncompared::SystemOrder::ResetAndProgram => UnreachableKind::SysExOrder,
+                    crate::uncompared::SystemOrder::ResetAndStatement => {
+                        UnreachableKind::SysExOrder
+                    }
                     crate::uncompared::SystemOrder::EscapeAndChannel => UnreachableKind::EventOrder,
                 };
                 UnreachableDifference::at(kind, track, tick)

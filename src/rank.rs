@@ -730,6 +730,24 @@ pub(crate) fn gm_system_on(payload: &[u8]) -> bool {
     matches!(payload, [0x7e, device, 0x09, 0x01 | 0x03, 0xf7] if *device <= 0x7f)
 }
 
+/// Statements whose order is compared against General MIDI System On. #134, #143.
+pub(crate) fn gm_system_on_resets(payload: &[u8], message: MidiMessage) -> bool {
+    if !gm_system_on(payload) {
+        return false;
+    }
+    match message {
+        // #134 already compares Program order for device-specific resets.
+        MidiMessage::ProgramChange { .. } => true,
+        MidiMessage::Controller { controller, .. } => {
+            payload[1] == 0x7f && controller.as_int() < crate::controller::FIRST_CHANNEL_MODE
+        }
+        MidiMessage::PitchBend { .. }
+        | MidiMessage::ChannelAftertouch { .. }
+        | MidiMessage::Aftertouch { .. } => payload[1] == 0x7f,
+        _ => false,
+    }
+}
+
 /// Real-time Scale/Octave Tuning messages that disagree on a shared target
 /// do not commute. Uses CA-021/RP-020 and complete SMF SysEx payloads,
 /// including EOX (#113).

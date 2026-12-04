@@ -363,7 +363,7 @@ pub(crate) fn not_compared(
         .into_iter()
         .chain(split_sysex_changes(before_smf, after_smf))
         .chain(system_orders.iter().filter_map(|&(track, tick, pair)| {
-            (pair == SystemOrder::ResetAndProgram).then_some((track, tick))
+            (pair == SystemOrder::ResetAndStatement).then_some((track, tick))
         }))
         .collect::<std::collections::BTreeSet<_>>()
     {
@@ -1037,7 +1037,7 @@ pub(crate) fn complete_sysex<'a, Place: Copy>(
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum SystemOrder {
-    ResetAndProgram,
+    ResetAndStatement,
     EscapeAndChannel,
 }
 
@@ -1046,16 +1046,13 @@ pub(crate) fn system_order_changes(
     after: &midly::Smf<'_>,
 ) -> Vec<(usize, u32, SystemOrder)> {
     let mut changes = Vec::new();
-    let program = |event: &TrackEventKind<'_>| {
-        matches!(
-            event,
-            TrackEventKind::Midi {
-                message: MidiMessage::ProgramChange { .. },
-                ..
+    let resets =
+        |reset: &TrackEventKind<'_>, statement: &TrackEventKind<'_>| match (reset, statement) {
+            (TrackEventKind::SysEx(payload), TrackEventKind::Midi { message, .. }) => {
+                crate::rank::gm_system_on_resets(payload, *message)
             }
-        )
-    };
-    let reset = |event: &TrackEventKind<'_>| matches!(event, TrackEventKind::SysEx(_));
+            _ => false,
+        };
     let midi = |event: &TrackEventKind<'_>| matches!(event, TrackEventKind::Midi { .. });
     let escape = |event: &TrackEventKind<'_>| matches!(event, TrackEventKind::Escape(_));
     for (track, (before, after)) in before.tracks.iter().zip(&after.tracks).enumerate() {
@@ -1067,10 +1064,8 @@ pub(crate) fn system_order_changes(
             let Some(after) = after.get(&tick) else {
                 continue;
             };
-            if order_reversed(&before, after, |a, b| {
-                (reset(a) && program(b)) || (program(a) && reset(b))
-            }) {
-                changes.push((track, tick, SystemOrder::ResetAndProgram));
+            if order_reversed(&before, after, |a, b| resets(a, b) || resets(b, a)) {
+                changes.push((track, tick, SystemOrder::ResetAndStatement));
             }
             if order_reversed(&before, after, |a, b| {
                 (escape(a) && midi(b)) || (midi(a) && escape(b))
