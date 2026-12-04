@@ -1035,16 +1035,13 @@ fn derive_channel_state(
                         channel: i64::from(statement.channel),
                         controller: i64::from(controller),
                     });
-                    let distance = i64::from(tick) - i64::from(from);
-                    edits.extend(
-                        [distance, -distance].map(|delta_ticks| Edit::MoveController {
-                            track: track as i64,
-                            tick: i64::from(from),
-                            channel: i64::from(statement.channel),
-                            controller: i64::from(controller),
-                            delta_ticks,
-                        }),
-                    );
+                    edits.extend(controller_round_trip(
+                        track as i64,
+                        i64::from(from),
+                        i64::from(statement.channel),
+                        i64::from(controller),
+                        tick,
+                    ));
                     continue;
                 }
             }
@@ -1373,9 +1370,9 @@ fn controller_round_trip(
     tick: i64,
     channel: i64,
     controller: i64,
-    vacant: u32,
+    via: u32,
 ) -> [Edit; 2] {
-    let distance = i64::from(vacant) - tick;
+    let distance = i64::from(via) - tick;
     [distance, -distance].map(|delta_ticks| Edit::MoveController {
         track,
         channel,
