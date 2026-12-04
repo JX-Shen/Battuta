@@ -42,6 +42,9 @@ pub struct Diff {
     /// is in force (ADR-0007).
     pub controllers: Vec<ControllerDifference>,
 
+    /// The parameter values set by Data Entry and relative messages (#148).
+    pub parameters: Vec<crate::ParameterDifference>,
+
     /// Where the two Takes place a causally-dependent pair of events at one
     /// Tick in the two possible orders — ADR-0008's amendment. Same events,
     /// same Ticks, and a synthesiser that hears two different things.
@@ -425,6 +428,17 @@ impl Diff {
             || !self.unranked_programs.is_empty()
             || !self.unranked_controllers.is_empty()
             || !self.unranked_state_sites.is_empty()
+            || self.not_compared.iter().any(|entry| {
+                entry.locations.iter().any(|location| {
+                    matches!(
+                        location,
+                        crate::NotComparedLocation::ParameterData {
+                            unranked_parameter_data: true,
+                            ..
+                        }
+                    )
+                })
+            })
     }
 
     /// Whether the comparison has no determinate differences, including between
@@ -445,6 +459,7 @@ impl Diff {
             && self.changed.is_empty()
             && self.programs.is_empty()
             && self.controllers.is_empty()
+            && self.parameters.is_empty()
             && !self
                 .controller_candidate_differences
                 .iter()
@@ -552,6 +567,13 @@ pub fn diff(before: &Take, after: &Take, tolerance: Option<u32>) -> Result<Diff>
     let after_smf = after.smf()?;
     let sequences = crate::uncompared::independent_sequences(&before_smf, &after_smf);
     let shared_timeline = sequences.is_none();
+    let parameter_readings = shared_timeline
+        .then(|| [&before_smf, &after_smf].map(|smf| crate::parameter::Analysis::read(smf, None)));
+    let parameters = parameter_readings
+        .as_ref()
+        .map_or_else(Vec::new, |[before, after]| {
+            crate::parameter::differences(before, after)
+        });
     let (rank, bend, program, controller, tempo, unranked_state_sites) = if shared_timeline {
         (
             crate::rank::rank_differences(before, after, &before_notes, &after_notes, &matched_to)?,
@@ -588,6 +610,9 @@ pub fn diff(before: &Take, after: &Take, tolerance: Option<u32>) -> Result<Diff>
         &after_notes,
         &matched_to,
         held_key_orders,
+        parameter_readings
+            .as_ref()
+            .map(|[before, after]| [before, after]),
     );
     not_compared.extend(sequences);
     let length_ticks = if shared_timeline {
@@ -607,6 +632,7 @@ pub fn diff(before: &Take, after: &Take, tolerance: Option<u32>) -> Result<Diff>
         programs,
         unranked_programs,
         controllers,
+        parameters,
         unranked_controllers,
         rank_disagreements,
         unranked_sites,
@@ -1236,6 +1262,7 @@ fn controller_differences(before: &Take, after: &Take) -> Result<ControllerDiffe
         .iter()
         .chain(&after_stated)
         .map(|found| (found.stated.channel, found.stated.controller))
+        .filter(|&(_, controller)| !crate::parameter::is_parameter_controller(controller))
         .collect();
     pairs.sort_unstable();
     pairs.dedup();

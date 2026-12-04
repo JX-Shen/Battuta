@@ -42,6 +42,8 @@ pub struct ChannelEvent {
     /// The written release when this message releases a key (#137).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub release: Option<NoteRelease>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parameter_target: Option<crate::ParameterTarget>,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -162,6 +164,7 @@ impl Take {
     pub fn channel_events_at(&self, tick: u32) -> Result<Vec<TrackChannelEvents>> {
         let smf = self.smf()?;
         let keys = KeyHistory::read(&smf);
+        let parameters = crate::parameter::Analysis::read(&smf, Some(tick));
         let mut found = Vec::new();
         for (track, events) in smf.tracks.iter().enumerate() {
             let mut at = 0;
@@ -192,6 +195,7 @@ impl Take {
                         channel: channel.as_int(),
                         event: ChannelEventKind::from_midi(message),
                         release,
+                        parameter_target: parameters.target(track, order),
                     },
                     event.kind,
                 ));

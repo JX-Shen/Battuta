@@ -73,6 +73,9 @@ pub struct StatedController {
     pub controller: u8,
     pub tick: u32,
     pub value: u8,
+    /// The selection read by this Data Entry, Increment or Decrement (#148).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parameter_target: Option<crate::ParameterTarget>,
 }
 
 /// The Controllers of a passage: what each of its channels holds when it begins,
@@ -82,6 +85,7 @@ pub struct StatedController {
 pub struct Controllers {
     pub controllers: Vec<Controller>,
     pub stated: Vec<StatedController>,
+    pub parameters: Vec<crate::ParameterAt>,
 }
 
 /// The lowest control change number that is not a Controller.
@@ -238,10 +242,14 @@ impl Take {
     /// obliges an export to put a channel's control changes on the track whose
     /// notes play through it.
     pub fn stated_controllers(&self) -> Result<Vec<StatedController>> {
+        let parameters = crate::parameter::Analysis::read(&self.smf()?, None);
         Ok(self
             .controller_events()?
             .into_iter()
-            .map(|event| event.stated)
+            .map(|mut event| {
+                event.stated.parameter_target = parameters.target(event.stated.track, event.event);
+                event.stated
+            })
             .collect())
     }
 
@@ -303,6 +311,7 @@ impl Take {
                             controller: controller.as_int(),
                             tick,
                             value: value.as_int(),
+                            parameter_target: None,
                         },
                         event: index,
                     });
@@ -331,7 +340,15 @@ impl Take {
 
         let events = self.controller_events()?;
         let resets = self.reset_events()?;
-        let all: Vec<_> = events.iter().map(|event| event.stated.clone()).collect();
+        let parameters = crate::parameter::Analysis::read(&self.smf()?, end);
+        let all: Vec<_> = events
+            .iter()
+            .map(|event| {
+                let mut stated = event.stated.clone();
+                stated.parameter_target = parameters.target(stated.track, event.event);
+                stated
+            })
+            .collect();
 
         let mut addresses: Vec<_> = all
             .iter()
@@ -412,6 +429,7 @@ impl Take {
         Ok(Controllers {
             controllers,
             stated,
+            parameters: parameters.opening(start, end),
         })
     }
 }

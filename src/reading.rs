@@ -189,6 +189,7 @@ impl Take {
                     Controllers {
                         controllers: Vec::new(),
                         stated: self.stated_controllers()?,
+                        parameters: Vec::new(),
                     },
                     Bends {
                         bends: Vec::new(),

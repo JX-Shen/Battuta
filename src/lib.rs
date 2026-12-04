@@ -19,6 +19,7 @@ pub mod edit;
 pub mod elapsed;
 mod error;
 pub mod note;
+pub mod parameter;
 pub mod passage;
 pub mod program;
 pub mod rank;
@@ -51,6 +52,10 @@ pub use edit::{apply, apply_allowing, Edit, EditSet, Site};
 pub use elapsed::{ElapsedTimes, NoElapsedTime};
 pub use error::{Error, Result, SysExOrderAgainst};
 pub use note::{pitch_name, Note, NoteId, PitchName};
+pub use parameter::{
+    Parameter, ParameterAt, ParameterDifference, ParameterKind, ParameterReading, ParameterTarget,
+    ParameterValue,
+};
 pub use program::{gm_name, Program, Programs, StatedProgram, GM_PERCUSSION_CHANNEL};
 pub use rank::{RankDisagreement, RankedPairKind, UnrankedSite};
 pub use reading::{Candidate, Reading, UnrankedComparison, UnrankedSpan};

@@ -15,7 +15,9 @@
 
 use crate::error::Result;
 use crate::note::{Note, NoteId};
+use crate::parameter::{Operation as ParameterOperation, Selection as ParameterSelection};
 use crate::take::Take;
+use crate::{Parameter, ParameterKind, ParameterTarget};
 use midly::{num::u7, MidiMessage, TrackEventKind};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -336,15 +338,22 @@ impl Part {
     }
 
     fn controller(number: u8) -> Option<Self> {
+        if let Some(operation) = ParameterOperation::read(number, 0) {
+            return Some(match operation {
+                ParameterOperation::Select { .. } => Self::ParameterSelect(number),
+                ParameterOperation::Entry { .. } | ParameterOperation::Adjust { .. } => {
+                    Self::ParameterData(number)
+                }
+                ParameterOperation::ResetSelection => Self::ResetControllers,
+                ParameterOperation::SystemOn => unreachable!("System On is a system message"),
+            });
+        }
         Some(match number {
             0 | 32 => Self::BankSelect(number),
-            98..=101 => Self::ParameterSelect(number),
-            6 | 38 | 96 | 97 => Self::ParameterData(number),
             DAMPER => Self::Damper,
             SOSTENUTO => Self::Sostenuto,
             ALL_SOUND_OFF => Self::AllSoundOff,
             ALL_NOTES_OFF..=127 => Self::AllNotesOff, // #111
-            crate::controller::RESET_ALL_CONTROLLERS => Self::ResetControllers,
             _ if resets_controller(number) => Self::Controller(number),
             _ => return None,
         })
@@ -432,12 +441,6 @@ pub(crate) fn pedal_action(number: u8, value: u8) -> Option<PedalAction> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct Parameter {
-    registered: bool,
-    number: [u8; 2],
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Preset {
     bank: [u8; 2],
@@ -457,8 +460,7 @@ struct Voice {
 struct Channel {
     bank: [u8; 2],
     preset: Preset,
-    selectors: [[u8; 2]; 2],
-    selected: Option<usize>,
+    selection: ParameterSelection,
     parameters: BTreeMap<Parameter, [u8; 2]>,
     initial_parameter: [u8; 2],
     controls: [u8; 68],
@@ -511,8 +513,14 @@ impl Channel {
         Self {
             bank,
             preset,
-            selectors: [[0, if coarse { 2 } else { 0 }]; 2],
-            selected: Some(family),
+            selection: ParameterSelection::with_numbers(
+                [0, if coarse { 2 } else { 0 }],
+                if family == 0 {
+                    ParameterKind::Rpn
+                } else {
+                    ParameterKind::Nrpn
+                },
+            ),
             parameters: BTreeMap::new(),
             initial_parameter,
             controls,
@@ -568,10 +576,9 @@ impl Channel {
                         for (number, value) in RESET_CONTROLLERS {
                             if number < 98 {
                                 self.control(number, value);
-                            } else {
-                                self.select(number, value);
                             }
                         }
+                        self.selection.reset();
                         self.bend = RESET_BEND;
                         self.channel_pressure = RESET_PRESSURE;
                         self.key_pressure.fill(RESET_PRESSURE);
@@ -638,58 +645,38 @@ impl Channel {
     }
 
     fn select(&mut self, number: u8, value: u8) {
-        let family = usize::from(number < 100);
-        self.selectors[family][usize::from(number % 2 == 0)] = value;
-        self.selected = (self.selectors[family] != [127; 2]).then_some(family);
+        let Some(ParameterOperation::Select { kind, part, value }) =
+            ParameterOperation::read(number, value)
+        else {
+            unreachable!("not a parameter selection message")
+        };
+        self.selection.select(kind, part, value);
     }
 
     fn data(&mut self, number: u8, value: u8) -> Option<()> {
-        let Some(family) = self.selected else {
+        let ParameterTarget::Selected { parameter } = self.selection.target() else {
             return Some(());
-        };
-        let parameter = Parameter {
-            registered: family == 0,
-            number: self.selectors[family],
         };
         let original = self.initial_parameter;
         let mut data = self.parameters.get(&parameter).copied().unwrap_or(original);
-        match number {
-            6 => {
-                data[0] = value;
-            }
-            38 => {
-                if !parameter.registered || !matches!(parameter.number, [0, 2..=4]) {
-                    data[1] = value;
+        match ParameterOperation::read(number, value) {
+            Some(ParameterOperation::Entry { part, value }) => {
+                if part == 0 || !parameter.msb_only() {
+                    data[part] = value;
                 }
             }
-            96 | 97 => {
-                if !parameter.registered {
+            Some(ParameterOperation::Adjust { step }) => {
+                if parameter.kind == ParameterKind::Nrpn {
                     // RP-018 leaves the amount and component to the receiver.
                     // It cannot cancel a known effect on a different address.
                     return Some(());
                 }
-                let step = if number == 96 { 1 } else { -1 };
-                match parameter.number {
-                    [0, 1] => {
-                        let combined = u16::from(data[0]) * 128 + u16::from(data[1]);
-                        let updated = combined.checked_add_signed(step).filter(|&v| v < 16384)?;
-                        data = [(updated >> 7) as u8, (updated & 127) as u8];
-                    }
-                    [0, 2..=4] => {
-                        data[0] = data[0]
-                            .checked_add_signed(step as i8)
-                            .filter(|&v| v <= 127)?;
-                    }
-                    [0, 0] => {
-                        data[1] = data[1]
-                            .checked_add_signed(step as i8)
-                            .filter(|&v| v < 100)?;
-                    }
-                    _ => {
-                        data[1] = data[1]
-                            .checked_add_signed(step as i8)
-                            .filter(|&v| v <= 127)?;
-                    }
+                if parameter.msb == 0 && parameter.lsb <= 4 {
+                    data = parameter.step(data, step)?;
+                } else {
+                    data[1] = data[1]
+                        .checked_add_signed(step as i8)
+                        .filter(|&v| v <= 127)?;
                 }
             }
             _ => unreachable!("not a parameter data message"),

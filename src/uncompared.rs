@@ -143,6 +143,13 @@ pub enum NotComparedLocation {
         after_track_names: Arc<[String]>,
         tick: u32,
     },
+    ParameterData {
+        track: usize,
+        before_track_names: Arc<[String]>,
+        after_track_names: Arc<[String]>,
+        tick: u32,
+        unranked_parameter_data: bool,
+    },
 }
 
 impl NotComparedLocation {
@@ -325,6 +332,7 @@ pub(crate) fn not_compared(
     after_notes: &[Note],
     matched_to: &[Option<usize>],
     held_key_orders: BTreeSet<(usize, u32, u8, u8)>,
+    parameters: Option<[&crate::parameter::Analysis; 2]>,
 ) -> Vec<NotCompared> {
     let before_events = events(before_smf, before_notes);
     let after_events = events(after_smf, after_notes);
@@ -399,7 +407,7 @@ pub(crate) fn not_compared(
         kind,
         count,
         locations,
-    }) = message_context(before_smf, after_smf, &mut names_at)
+    }) = message_context(before_smf, after_smf, parameters, &mut names_at)
     {
         found.insert(kind, count);
         written_locations.insert(kind, locations);
@@ -570,43 +578,67 @@ fn track_end_disclosures(
     })
 }
 
-/// Disclose placement only. The state a message reads or leaves in force is #123.
+/// Disclose the context of individual messages left outside the comparison (#123).
 fn message_context(
     before_smf: &midly::Smf<'_>,
     after_smf: &midly::Smf<'_>,
+    parameters: Option<[&crate::parameter::Analysis; 2]>,
     names_at: &mut impl FnMut(usize) -> [Arc<[String]>; 2],
 ) -> Option<NotCompared> {
-    if before_smf.tracks == after_smf.tracks {
+    if before_smf.tracks == after_smf.tracks
+        && parameters.is_none_or(|sides| sides.iter().all(|side| side.unranked().is_empty()))
+    {
         return None;
     }
-    let [before, after] = [before_smf, after_smf].map(message_context_sites);
+    let [before_parameters, after_parameters] =
+        parameters.map_or([None, None], |sides| sides.map(Some));
+    let before = message_context_sites(before_smf, before_parameters);
+    let after = message_context_sites(after_smf, after_parameters);
     let sites: BTreeSet<_> = before.keys().chain(after.keys()).copied().collect();
     let locations: Vec<_> = sites
         .into_iter()
         .filter_map(|site @ (track, tick)| {
-            let [before, after] =
-                [&before, &after].map(|sites| sites.get(&site).copied().unwrap_or(&[]));
-            if !message_placement_differs(before, after) {
+            let [before, after] = [&before, &after].map(|sites| sites.get(&site));
+            let unranked = [before, after]
+                .into_iter()
+                .flatten()
+                .any(|site| site.unranked);
+            let writes_differ = before.zip(after).is_some_and(|(before, after)| {
+                before.messages.iter().any(|(position, message)| {
+                    after.messages.get(position).is_some_and(|other| {
+                        message.channel == other.channel
+                            && message.controller == other.controller
+                            && message != other
+                    })
+                })
+            });
+            if !unranked && !message_placement_differs(before, after) {
                 return None;
             }
             let [before_track_names, after_track_names] = names_at(track);
-            Some(NotComparedLocation::MessageContext {
-                track,
-                before_track_names,
-                after_track_names,
-                tick,
-            })
+            if unranked || writes_differ {
+                Some(NotComparedLocation::ParameterData {
+                    track,
+                    before_track_names,
+                    after_track_names,
+                    tick,
+                    unranked_parameter_data: unranked,
+                })
+            } else {
+                Some(NotComparedLocation::MessageContext {
+                    track,
+                    before_track_names,
+                    after_track_names,
+                    tick,
+                })
+            }
         })
         .collect();
     if locations.is_empty() {
         return None;
     }
-    let [before, after] = [before, after].map(|sites| {
-        sites
-            .values()
-            .map(|events| message_placements(events).count())
-            .sum()
-    });
+    let [before, after] =
+        [before, after].map(|sites| sites.values().map(|site| site.messages.len()).sum());
     Some(NotCompared {
         kind: Uncompared::MessageContext,
         count: Counted::Events { before, after },
@@ -614,32 +646,93 @@ fn message_context(
     })
 }
 
+struct ContextAt<'track, 'data> {
+    events: &'track [TrackEvent<'data>],
+    messages: BTreeMap<usize, ContextMessage>,
+    unranked: bool,
+}
+
+#[derive(PartialEq, Eq)]
+struct ContextMessage {
+    channel: u8,
+    controller: u8,
+    parameter_byte: Option<u8>,
+    parameter_target: Option<crate::ParameterTarget>,
+}
+
 fn message_context_sites<'track, 'data>(
     smf: &'track midly::Smf<'data>,
-) -> BTreeMap<(usize, u32), &'track [TrackEvent<'data>]> {
+    parameters: Option<&crate::parameter::Analysis>,
+) -> BTreeMap<(usize, u32), ContextAt<'track, 'data>> {
     let mut sites = BTreeMap::new();
     for (track, events) in smf.tracks.iter().enumerate() {
         let mut tick = 0;
+        let mut index = 0;
         for at_tick in events.chunk_by(|_, next| next.delta.as_int() == 0) {
             tick += at_tick[0].delta.as_int();
-            if message_placements(at_tick).next().is_some() {
-                sites.insert((track, tick), at_tick);
+            let messages = at_tick
+                .iter()
+                .enumerate()
+                .filter_map(|(position, event)| {
+                    if parameters.is_some_and(|read| read.covered(track, index + position)) {
+                        return None;
+                    }
+                    context_message(&event.kind, parameters.is_some()).map(|mut message| {
+                        message.parameter_target =
+                            parameters.and_then(|read| read.target(track, index + position));
+                        (position, message)
+                    })
+                })
+                .collect::<BTreeMap<_, _>>();
+            if !messages.is_empty() {
+                let unranked = parameters.is_some_and(|read| {
+                    messages
+                        .keys()
+                        .any(|&position| read.unranked().contains(&(track, index + position)))
+                });
+                sites.insert(
+                    (track, tick),
+                    ContextAt {
+                        events: at_tick,
+                        messages,
+                        unranked,
+                    },
+                );
             }
+            index += at_tick.len();
         }
     }
     sites
 }
 
-fn message_placement_differs(before: &[TrackEvent<'_>], after: &[TrackEvent<'_>]) -> bool {
-    if message_placements(before).ne(message_placements(after)) {
+fn message_placement_differs(
+    before: Option<&ContextAt<'_, '_>>,
+    after: Option<&ContextAt<'_, '_>>,
+) -> bool {
+    let (Some(before), Some(after)) = (before, after) else {
+        return before.is_some() || after.is_some();
+    };
+    if before.messages != after.messages {
         return true;
     }
-    let [before, after] =
-        [before, after].map(|events| events.iter().map(|event| event.kind).collect::<Vec<_>>());
-    let involves_context = |first: &TrackEventKind<'_>, second: &TrackEventKind<'_>| {
-        context_message_address(first).is_some() || context_message_address(second).is_some()
+    let indices: Vec<_> = (0..before.events.len()).collect();
+    let involves_context = |first: &usize, second: &usize| {
+        before.messages.contains_key(first) || before.messages.contains_key(second)
     };
-    if order_reversed(&before, &after, involves_context) {
+    let [before, after] = [before, after].map(|site| {
+        site.events
+            .iter()
+            .map(|event| event.kind)
+            .collect::<Vec<_>>()
+    });
+    if before == after {
+        return false;
+    }
+    if matched_order_reversed(
+        &indices,
+        exact_order_matches(&before, &after),
+        involves_context,
+    ) {
         return true;
     }
 
@@ -657,28 +750,32 @@ fn message_placement_differs(before: &[TrackEvent<'_>], after: &[TrackEvent<'_>]
             })
             .collect::<Vec<_>>()
     });
-    order_reversed(&before, &after, involves_context)
+    matched_order_reversed(
+        &indices,
+        exact_order_matches(&before, &after),
+        involves_context,
+    )
 }
 
-fn message_placements<'a>(
-    events: &'a [TrackEvent<'_>],
-) -> impl Iterator<Item = (usize, u8, u8)> + 'a {
-    events.iter().enumerate().filter_map(|(position, event)| {
-        context_message_address(&event.kind).map(|(channel, number)| (position, channel, number))
-    })
-}
-
-fn context_message_address(event: &TrackEventKind<'_>) -> Option<(u8, u8)> {
+fn context_message(event: &TrackEventKind<'_>, parameter_readings: bool) -> Option<ContextMessage> {
     let TrackEventKind::Midi {
         channel,
-        message: MidiMessage::Controller { controller, .. },
+        message: MidiMessage::Controller { controller, value },
     } = event
     else {
         return None;
     };
     let number = controller.as_int();
-    matches!(number, 0 | 32 | 6 | 38 | 96..=101 | 84 | 88 | FIRST_CHANNEL_MODE..=127)
-        .then_some((channel.as_int(), number))
+    let unresolved_data_value =
+        (parameter_readings && matches!(number, 6 | 38 | 98..=101)).then(|| value.as_int());
+    matches!(number, 0 | 32 | 6 | 38 | 96..=101 | 84 | 88 | FIRST_CHANNEL_MODE..=127).then_some(
+        ContextMessage {
+            channel: channel.as_int(),
+            controller: number,
+            parameter_byte: unresolved_data_value,
+            parameter_target: None,
+        },
+    )
 }
 
 fn damper_lift_locations(

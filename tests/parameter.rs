@@ -1,0 +1,628 @@
+//! #148 through `mid`, beginning with the authored tuning in a GS Take.
+
+mod common;
+
+use common::mid;
+use midly::num::{u28, u4, u7};
+use midly::{MidiMessage, Smf, TrackEvent, TrackEventKind};
+use serde_json::{json, Value};
+use std::path::Path;
+
+const WELCOME: &str = "fixtures/external/anomaria-welcome-to-natsu-island.mid";
+const BEETHOVEN: &str = "fixtures/external/mutopia-beethoven-op61.mid";
+
+fn fixture_track(
+    path: &Path,
+    fixture: &str,
+    track: usize,
+    change: impl FnOnce(&mut Vec<(u32, TrackEventKind<'_>)>),
+) {
+    let bytes = std::fs::read(fixture).unwrap();
+    let mut smf = Smf::parse(&bytes).unwrap();
+    let mut tick = 0;
+    let mut events: Vec<_> = smf.tracks[track]
+        .iter()
+        .map(|event| {
+            tick += event.delta.as_int();
+            (tick, event.kind)
+        })
+        .collect();
+    change(&mut events);
+    events.sort_by_key(|(tick, _)| *tick);
+    let mut previous = 0;
+    smf.tracks[track] = events
+        .into_iter()
+        .map(|(tick, kind)| {
+            let delta = u28::new(tick - previous);
+            previous = tick;
+            TrackEvent { delta, kind }
+        })
+        .collect();
+    smf.save(path).unwrap();
+}
+
+fn welcome_tuning(path: &Path, coarse_tick: u32) {
+    fixture_track(path, WELCOME, 1, |events| {
+        for (tick, kind) in events {
+            if let TrackEventKind::Midi {
+                channel,
+                message: MidiMessage::Controller { controller, value },
+            } = kind
+            {
+                if channel.as_int() == 5 && controller.as_int() == 6 && matches!(*tick, 5 | 23) {
+                    assert_eq!(*value, u7::new(64));
+                    *value = u7::new(65);
+                    if *tick == 23 {
+                        *tick = coarse_tick;
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn diff(before: &Path, after: &Path) -> Value {
+    let comparison = mid()
+        .args(["diff", "--json", "--tolerance", "0"])
+        .args([before, after])
+        .output()
+        .unwrap();
+    assert!(comparison.status.success(), "{:?}", comparison.stderr);
+    serde_json::from_slice(&comparison.stdout).unwrap()
+}
+
+#[test]
+fn welcome_data_moved_across_selection_changes_coarse_tuning() {
+    let dir = tempfile::tempdir().unwrap();
+    let before = dir.path().join("coarse.mid");
+    let after = dir.path().join("fine.mid");
+    welcome_tuning(&before, 23);
+    welcome_tuning(&after, 22);
+
+    let comparison = diff(&before, &after);
+    let differences = comparison["parameters"].as_array().unwrap_or_else(|| {
+        panic!("the authored coarse tuning has no parameter comparison: {comparison}")
+    });
+    assert_eq!(differences.len(), 1);
+    let change = &differences[0];
+    assert_eq!(change["channel"], 5);
+    assert_eq!(
+        change["parameter"],
+        json!({"kind": "rpn", "msb": 0, "lsb": 2})
+    );
+    assert_eq!(change["from"], 23);
+    assert_eq!(change["before"], json!({"msb": 65, "lsb": null}));
+    assert_eq!(change["after"], Value::Null);
+    assert_eq!(comparison["controllers"], json!([]));
+    assert_eq!(comparison["not_compared"], json!([]));
+}
+
+#[test]
+fn welcome_labels_its_written_data_entries() {
+    let output = mid()
+        .args(["inspect", WELCOME, "--json"])
+        .assert()
+        .success();
+    let report: Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+    for (tick, parameter, value) in [(5, 1, 64), (23, 2, 64), (128, 0, 12)] {
+        let entry = report["stated_controllers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|event| {
+                event["track"] == 1
+                    && event["channel"] == 5
+                    && event["tick"] == tick
+                    && event["controller"] == 6
+            })
+            .unwrap();
+        assert_eq!(entry["value"], value);
+        assert_eq!(
+            entry["parameter_target"],
+            json!({
+                "kind": "selected",
+                "parameter": {"kind": "rpn", "msb": 0, "lsb": parameter}
+            }),
+            "{entry}"
+        );
+    }
+}
+
+#[test]
+fn welcome_native_range_data_can_reach_the_earlier_coarse_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    let moved = dir.path().join("early-range.mid");
+    let range = TrackEventKind::Midi {
+        channel: u4::new(5),
+        message: MidiMessage::Controller {
+            controller: u7::new(6),
+            value: u7::new(12),
+        },
+    };
+    fixture_track(&moved, WELCOME, 1, |events| {
+        let event = events
+            .iter_mut()
+            .find(|event| **event == (128, range))
+            .unwrap();
+        event.0 = 125;
+    });
+    let report = diff(Path::new(WELCOME), &moved);
+    assert_eq!(
+        report["parameters"],
+        json!([
+            {
+                "channel": 5, "parameter": {"kind": "rpn", "msb": 0, "lsb": 0},
+                "from": 128, "until": 129,
+                "before": {"msb": 12, "lsb": null}, "after": null
+            },
+            {
+                "channel": 5, "parameter": {"kind": "rpn", "msb": 0, "lsb": 0},
+                "from": 129, "until": null,
+                "before": {"msb": 12, "lsb": 0}, "after": {"msb": null, "lsb": 0}
+            },
+            {
+                "channel": 5, "parameter": {"kind": "rpn", "msb": 0, "lsb": 2},
+                "from": 125, "until": null,
+                "before": {"msb": 64, "lsb": null}, "after": {"msb": 12, "lsb": null}
+            }
+        ])
+    );
+    assert_eq!(report["controllers"], json!([]));
+    assert_eq!(report["not_compared"], json!([]));
+}
+
+#[test]
+fn beethoven_restatement_compares_the_parameter_that_receives_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let take = |name: &str, restatement| {
+        let path = dir.path().join(name);
+        fixture_track(&path, BEETHOVEN, 1, |events| {
+            events.extend(
+                [
+                    (41088, 101, 0),
+                    (41112, 100, 2),
+                    (41136, 6, 64),
+                    (41160, 100, 1),
+                    (41184, 6, 76),
+                    (41196, 38, 0),
+                    (41232, 100, 2),
+                ]
+                .into_iter()
+                .chain(restatement)
+                .map(|(tick, controller, value)| {
+                    (
+                        tick,
+                        TrackEventKind::Midi {
+                            channel: u4::new(1),
+                            message: MidiMessage::Controller {
+                                controller: u7::new(controller),
+                                value: u7::new(value),
+                            },
+                        },
+                    )
+                }),
+            );
+        });
+        path
+    };
+    let before = take("original.mid", None);
+    let coarse = take("coarse.mid", Some((41256, 6, 76)));
+    let fine = take("fine.mid", Some((41208, 6, 76)));
+    let change = diff(&before, &coarse);
+    assert_eq!(
+        change["parameters"],
+        json!([{
+            "channel": 1, "parameter": {"kind": "rpn", "msb": 0, "lsb": 2},
+            "from": 41256, "until": null,
+            "before": {"msb": 64, "lsb": null}, "after": {"msb": 76, "lsb": null}
+        }])
+    );
+    assert_eq!(change["not_compared"], json!([]));
+    let same = diff(&before, &fine);
+    assert_eq!(same["parameters"], json!([]));
+    assert_eq!(same["controllers"], json!([]));
+    assert_eq!(same["not_compared"], json!([]));
+    let human = common::human_output(&["diff", before.to_str().unwrap(), coarse.to_str().unwrap()]);
+    assert!(human.contains("0 semitones -> +12 semitones"), "{human}");
+}
+
+#[test]
+fn repeat_increment_and_decrement_each_change_the_coarse_value() {
+    use common::{build_state_tracks, control_change, release, strike};
+    let dir = tempfile::tempdir().unwrap();
+    for (controller, once, twice) in [(96, 65, 66), (97, 63, 62)] {
+        let take = |name, repeated| {
+            let mut events = vec![
+                control_change(0, 101, 0),
+                control_change(0, 100, 2),
+                control_change(0, 6, 64),
+                control_change(3, controller, 127),
+            ];
+            if repeated {
+                events.push(control_change(5, controller, 127));
+            }
+            events.extend([strike(10, 60), release(20, 60)]);
+            build_state_tracks(&dir.path().join(name), &[events])
+        };
+        let before = take("once.mid", false);
+        let after = take("twice.mid", true);
+        let comparison = diff(&before, &after);
+        assert_eq!(
+            comparison["parameters"],
+            json!([{
+                "channel": 0, "parameter": {"kind": "rpn", "msb": 0, "lsb": 2},
+                "from": 5, "until": null,
+                "before": {"msb": once, "lsb": null}, "after": {"msb": twice, "lsb": null}
+            }])
+        );
+        assert_eq!(comparison["not_compared"], json!([]));
+    }
+}
+
+#[test]
+fn registered_relative_steps_follow_the_parameters_own_units() {
+    use common::{build_state_tracks, control_change};
+    let dir = tempfile::tempdir().unwrap();
+    for (parameter, controller, msb, lsb, next_msb, next_lsb) in [
+        (0, 96, 2, 99, 3, 0),
+        (0, 97, 2, 0, 1, 99),
+        (1, 96, 64, 127, 65, 0),
+        (1, 97, 64, 0, 63, 127),
+    ] {
+        let mut events = vec![
+            control_change(0, 101, 0),
+            control_change(0, 100, parameter),
+            control_change(0, 6, msb),
+            control_change(0, 38, lsb),
+        ];
+        let before = build_state_tracks(
+            &dir.path().join("before.mid"),
+            std::slice::from_ref(&events),
+        );
+        events.push(control_change(10, controller, 42));
+        let after = build_state_tracks(&dir.path().join("after.mid"), &[events]);
+        let comparison = diff(&before, &after);
+        assert_eq!(
+            comparison["parameters"],
+            json!([{
+                "channel": 0, "parameter": {"kind": "rpn", "msb": 0, "lsb": parameter},
+                "from": 10, "until": null,
+                "before": {"msb": msb, "lsb": lsb}, "after": {"msb": next_msb, "lsb": next_lsb}
+            }])
+        );
+    }
+}
+
+#[test]
+fn passage_opens_with_repeated_steps_and_keeps_values_after_reset() {
+    use common::{build_take_setting, control_change};
+    let dir = tempfile::tempdir().unwrap();
+    let path = build_take_setting(
+        &dir.path().join("opening.mid"),
+        480,
+        &[(0, 4, 4)],
+        &[
+            control_change(0, 101, 0),
+            control_change(0, 100, 2),
+            control_change(0, 6, 64),
+            control_change(1920, 96, 0),
+            control_change(1920, 96, 0),
+            control_change(1920, 121, 0),
+            control_change(1920, 6, 76),
+            control_change(1930, 101, 0),
+            control_change(1930, 100, 2),
+            control_change(1930, 97, 0),
+        ],
+        &[(2040, 840, 60)],
+    );
+    let args = ["inspect", path.to_str().unwrap(), "--bars", "2:2"];
+    let report: Value =
+        serde_json::from_str(&common::json_output(&[&args[..], &["--json"]].concat())).unwrap();
+    let rpn = json!({"kind": "selected", "parameter": {"kind": "rpn", "msb": 0, "lsb": 2}});
+    assert_eq!(
+        report["parameters"],
+        json!([{
+            "channel": 0, "parameter": {"kind": "rpn", "msb": 0, "lsb": 2}, "tick": 1920,
+            "kind": "determinate", "value": {"msb": 66, "lsb": null},
+        }])
+    );
+    let first = report["first_tick_events"][0]["events"].as_array().unwrap();
+    assert_eq!(first[0]["parameter_target"], rpn);
+    assert_eq!(first[1]["parameter_target"], rpn);
+    assert_eq!(first[3]["parameter_target"], json!({"kind": "disabled"}));
+    let human = common::human_output(&args);
+    assert_eq!(human.matches("CC96=0 to RPN (0,2)").count(), 2, "{human}");
+    assert!(
+        human.contains("CC6=76, parameter selection disabled"),
+        "{human}"
+    );
+}
+
+#[test]
+fn parallel_data_keeps_a_shared_selection_and_compares_independent_value_bytes() {
+    use common::{build_state_tracks, control_change};
+
+    let dir = tempfile::tempdir().unwrap();
+    let take = |name, value| {
+        build_state_tracks(
+            &dir.path().join(name),
+            &[
+                vec![
+                    control_change(0, 101, 0),
+                    control_change(0, 100, 1),
+                    control_change(1, 6, 64),
+                    control_change(1, 38, 0),
+                    control_change(10, 6, 65),
+                ],
+                vec![control_change(10, 38, value)],
+            ],
+        )
+    };
+    let before = take("before.mid", 8);
+    let after = take("after.mid", 9);
+    let comparison = diff(&before, &after);
+    assert_eq!(
+        comparison["parameters"],
+        json!([{
+            "channel": 0, "parameter": {"kind": "rpn", "msb": 0, "lsb": 1},
+            "from": 10, "until": null,
+            "before": {"msb": 65, "lsb": 8}, "after": {"msb": 65, "lsb": 9}
+        }])
+    );
+    assert_eq!(comparison["not_compared"], json!([]));
+}
+
+#[test]
+fn parallel_conflicting_writes_keep_the_target_and_disclose_the_unranked_value() {
+    use common::{build_state_tracks, control_change};
+    let dir = tempfile::tempdir().unwrap();
+    let path = build_state_tracks(
+        &dir.path().join("unranked.mid"),
+        &[
+            vec![
+                control_change(0, 101, 0),
+                control_change(0, 100, 2),
+                control_change(10, 6, 65),
+            ],
+            vec![control_change(10, 6, 66)],
+        ],
+    );
+    let report: Value = serde_json::from_str(&common::json_output(&[
+        "inspect",
+        path.to_str().unwrap(),
+        "--json",
+    ]))
+    .unwrap();
+    let targets: Vec<_> = report["stated_controllers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|statement| statement["controller"] == 6)
+        .map(|statement| &statement["parameter_target"])
+        .collect();
+    let coarse = json!({"kind": "selected", "parameter": {"kind": "rpn", "msb": 0, "lsb": 2}});
+    assert_eq!(targets, vec![&coarse; 2]);
+
+    let comparison = diff(&path, &path);
+    assert_eq!(comparison["parameters"], json!([]));
+    assert_eq!(
+        comparison["not_compared"],
+        json!([{
+            "kind": "message_context", "before": 2, "after": 2, "locations": [
+                {"track": 0, "tick": 10, "before_track_names": [], "after_track_names": [], "unranked_parameter_data": true},
+                {"track": 1, "tick": 10, "before_track_names": [], "after_track_names": [], "unranked_parameter_data": true}
+            ]
+        }])
+    );
+}
+
+#[test]
+fn nrpn_relative_messages_keep_the_target_when_the_amount_is_undeterminable() {
+    use common::{build_take_setting, control_change};
+    let dir = tempfile::tempdir().unwrap();
+    let take = |name, increment| {
+        let mut events = vec![
+            control_change(0, 6, 76),
+            control_change(10, 99, 1),
+            control_change(10, 98, 2),
+            control_change(10, 6, 16),
+            control_change(10, 38, 27),
+        ];
+        if increment {
+            events.push(control_change(15, 96, 17));
+        }
+        build_take_setting(
+            &dir.path().join(name),
+            480,
+            &[(0, 4, 4)],
+            &events,
+            &[(1940, 500, 60)],
+        )
+    };
+    let before = take("absolute.mid", false);
+    let after = take("relative.mid", true);
+    let report: Value = serde_json::from_str(&common::json_output(&[
+        "inspect",
+        after.to_str().unwrap(),
+        "--json",
+    ]))
+    .unwrap();
+    let events = report["stated_controllers"].as_array().unwrap();
+    assert_eq!(
+        events[0]["parameter_target"],
+        json!({"kind": "undeterminable"})
+    );
+    let nrpn = json!({"kind": "nrpn", "msb": 1, "lsb": 2});
+    let step = events.last().unwrap();
+    assert_eq!(step["controller"], 96);
+    assert_eq!(
+        step["parameter_target"],
+        json!({"kind": "selected", "parameter": nrpn})
+    );
+
+    let report: Value = serde_json::from_str(&common::json_output(&[
+        "inspect",
+        after.to_str().unwrap(),
+        "--bars",
+        "2:2",
+        "--json",
+    ]))
+    .unwrap();
+    assert_eq!(
+        report["parameters"],
+        json!([{
+            "channel": 0, "parameter": nrpn, "tick": 1920, "kind": "undeterminable",
+            "known": {"msb": null, "lsb": null}
+        }])
+    );
+    let comparison = diff(&before, &after);
+    assert_eq!(comparison["parameters"], json!([]));
+    assert_eq!(comparison["not_compared"][0]["kind"], "message_context");
+    assert_eq!(comparison["not_compared"][0]["locations"][0]["tick"], 15);
+}
+
+#[test]
+fn an_opaque_relative_step_that_changes_recipient_still_discloses_that_context() {
+    use common::{build_state_tracks, control_change};
+    let dir = tempfile::tempdir().unwrap();
+    let take = |name, number| {
+        build_state_tracks(
+            &dir.path().join(name),
+            &[vec![
+                control_change(0, 99, 1),
+                control_change(0, 98, number),
+                control_change(10, 96, 0),
+            ]],
+        )
+    };
+    let before = take("before.mid", 2);
+    let after = take("after.mid", 3);
+    let comparison = diff(&before, &after);
+    assert_eq!(comparison["parameters"], json!([]));
+    assert_eq!(
+        comparison["not_compared"],
+        json!([{
+            "kind": "message_context", "before": 1, "after": 1, "locations": [{
+                "track": 0, "tick": 10, "before_track_names": [], "after_track_names": [],
+                "unranked_parameter_data": false,
+            }]
+        }])
+    );
+}
+
+#[test]
+fn format_two_uses_no_shared_selection() {
+    use common::{build_state_tracks, control_change};
+    let dir = tempfile::tempdir().unwrap();
+    let shared = build_state_tracks(
+        &dir.path().join("shared.mid"),
+        &[
+            vec![control_change(0, 101, 0), control_change(0, 100, 2)],
+            vec![control_change(10, 6, 65)],
+        ],
+    );
+    let bytes = std::fs::read(shared).unwrap();
+    let mut smf = Smf::parse(&bytes).unwrap();
+    smf.header.format = midly::Format::Sequential;
+    let sequential = dir.path().join("sequential.mid");
+    smf.save(&sequential).unwrap();
+    let report: Value = serde_json::from_str(&common::json_output(&[
+        "inspect",
+        sequential.to_str().unwrap(),
+        "--json",
+    ]))
+    .unwrap();
+    assert_eq!(report["state_readings_omitted"], true);
+    assert_eq!(report["parameters"], json!([]));
+    assert_eq!(
+        report["stated_controllers"][2]["parameter_target"],
+        json!({"kind": "undeterminable"})
+    );
+    let comparison = diff(&sequential, &sequential);
+    assert_eq!(comparison["parameters"], json!([]));
+    assert_eq!(
+        comparison["not_compared"][0]["kind"],
+        "independent_sequences"
+    );
+}
+
+#[test]
+fn broadcast_system_on_ends_the_previous_selection_and_parameter_value() {
+    use common::{build_state_tracks, control_change, release, strike};
+    let dir = tempfile::tempdir().unwrap();
+    let complete = [(240, TrackEventKind::SysEx(&[0x7e, 0x7f, 0x09, 0x01, 0xf7]))];
+    let split = [
+        (240, TrackEventKind::SysEx(&[0x7e, 0x7f, 0x09])),
+        (240, TrackEventKind::Escape(&[0x01, 0xf7])),
+    ];
+    for packets in [&complete[..], &split] {
+        let take = |name, reselect| {
+            let mut events = vec![
+                control_change(0, 101, 0),
+                control_change(0, 100, 2),
+                control_change(0, 6, 64),
+            ];
+            events.extend_from_slice(packets);
+            if reselect {
+                events.extend([control_change(480, 101, 0), control_change(480, 100, 2)]);
+            }
+            events.extend([
+                control_change(480, 6, 76),
+                strike(600, 60),
+                release(1080, 60),
+            ]);
+            build_state_tracks(&dir.path().join(name), &[events])
+        };
+        let before = take("without-selection.mid", false);
+        let after = take("with-selection.mid", true);
+        let comparison = diff(&before, &after);
+        assert_eq!(
+            comparison["parameters"],
+            json!([{
+                "channel": 0, "parameter": {"kind": "rpn", "msb": 0, "lsb": 2},
+                "from": 480, "until": null,
+                "before": null, "after": {"msb": 76, "lsb": null}
+            }])
+        );
+        assert_eq!(comparison["not_compared"], json!([]));
+
+        let report: Value = serde_json::from_str(&common::json_output(&[
+            "inspect",
+            before.to_str().unwrap(),
+            "--json",
+        ]))
+        .unwrap();
+        let write = report["stated_controllers"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap();
+        assert_eq!(write["parameter_target"], json!({"kind": "disabled"}));
+    }
+}
+
+#[test]
+fn many_tracks_can_agree_on_one_selection_before_the_data_arrives() {
+    use common::{build_state_tracks, control_change};
+    let dir = tempfile::tempdir().unwrap();
+    let mut tracks = vec![vec![control_change(0, 101, 0), control_change(0, 100, 2)]; 5];
+    tracks[2].push(control_change(480, 6, 76));
+    let path = build_state_tracks(&dir.path().join("agreed.mid"), &tracks);
+    let report: Value = serde_json::from_str(&common::json_output(&[
+        "inspect",
+        path.to_str().unwrap(),
+        "--json",
+    ]))
+    .unwrap();
+    let write = report["stated_controllers"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap();
+    assert_eq!(
+        write["parameter_target"],
+        json!({
+            "kind": "selected", "parameter": {"kind": "rpn", "msb": 0, "lsb": 2}
+        })
+    );
+}

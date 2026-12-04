@@ -45,9 +45,14 @@ use std::path::PathBuf;
 /// so a phrase that dips and returns never rises above where it began, and one
 /// extreme would be blind to the dive. The number is MIDI's own signed reading
 /// and never semitones. The bend event carries no semitone range. A file can state one
-/// through RPN 0 Controllers, which remain part of the Piece and are reported
-/// as Controllers; `mid` does not convert them into a bend in semitones. Where
+/// through RPN 0, which appears with the other channel parameters. Where
 /// the file states no range, it depends on the Rig.
+///
+/// Data Entry, Increment and Decrement show the RPN or NRPN they address
+/// in written order. JSON carries this as `parameter_target` on each data
+/// message. `parameters` lists the values in force after the opening Tick.
+/// An unstated byte is null. A null selection disables further data messages
+/// until the file selects a parameter again.
 ///
 /// Reset All Controllers (CC121) resets the Controllers listed by RP-015 and
 /// leaves other Controller values in force. Affected Controllers read as reset
@@ -159,6 +164,7 @@ struct Listing<'a> {
     stated_programs: Vec<battuta::StatedProgram>,
     controllers: Vec<battuta::Controller>,
     stated_controllers: Vec<battuta::StatedController>,
+    parameters: Vec<battuta::ParameterAt>,
     /// How far each channel is bent where the passage begins, and where the
     /// passage bends one. Appended, and nothing above moved: a consumer reading
     /// the payload for the four lists before them still finds them where they
@@ -237,6 +243,7 @@ pub fn run(args: Args) -> battuta::Result<()> {
                 stated_programs: programs.stated,
                 controllers: controllers.controllers,
                 stated_controllers: controllers.stated,
+                parameters: controllers.parameters,
                 bends: bends.bends,
                 stated_bends: bends.stated,
                 unranked,
@@ -440,6 +447,16 @@ pub fn run(args: Args) -> battuta::Result<()> {
             println!();
             crate::wording::table(&rows);
         }
+        println!();
+    }
+
+    if !controllers.parameters.is_empty() {
+        let rows: Vec<_> = controllers
+            .parameters
+            .iter()
+            .map(|opening| crate::wording::parameter_at(readings, opening))
+            .collect();
+        crate::wording::table(&rows);
         println!();
     }
 

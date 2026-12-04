@@ -107,10 +107,17 @@ use std::path::PathBuf;
 /// accelerando written as forty tempo events is one row and not forty. A bend
 /// row is the same for one channel, in the raw signed units the file carries:
 /// the bend event carries no semitone range. A range stated through RPN 0
-/// remains part of the Piece and is compared as Controllers, without converting
-/// the bend to semitones. An unstated range depends on the Rig. A Take that
+/// remains part of the Piece and is compared with the other channel
+/// parameters. An unstated range depends on the Rig. A Take that
 /// states no tempo and one that states 120 are different Pieces here, as are a
 /// channel bent back to the centre and a channel never bent.
+///
+/// Parameter rows name the RPN or NRPN whose value in force differs.
+/// Repeating a Data Entry for the same parameter and value adds no difference.
+/// `parameters` in JSON gives the channel, selector numbers, the span's Ticks
+/// and the written value bytes on each side. Context the file leaves
+/// undeterminable is disclosed in `not_compared`.
+///
 /// Same-Tick ordering is compared too, and it is a layer under both of those.
 /// A file is a sequence, so *the same Tick* means *no time between* rather than
 /// *at once*, and two Takes holding the same events at the same Ticks can still
@@ -338,6 +345,9 @@ pub fn run(args: Args) -> battuta::Result<()> {
     // of #13's difficulty, settled by comparing what is in force (ADR-0007).
     for difference in &diff.controllers {
         rows.extend(crate::wording::controller_rows(readings, difference));
+    }
+    for difference in &diff.parameters {
+        rows.push(crate::wording::parameter_difference(readings, difference));
     }
     // Bends beside the Controller rows, because they are the same kind of fact
     // about the same channel — what the expression is doing — and a reader

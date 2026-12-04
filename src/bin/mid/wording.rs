@@ -1025,7 +1025,92 @@ pub fn stated_controller(readings: &Readings, stated: &StatedController) -> Vec<
         ),
         channel(stated.channel),
         controller_number(stated.controller),
-        stated.value.to_string(),
+        parameter_data(stated.value.to_string(), stated.parameter_target),
+    ]
+}
+
+fn parameter_address(parameter: battuta::Parameter) -> String {
+    let family = match parameter.kind {
+        battuta::ParameterKind::Rpn => "RPN",
+        battuta::ParameterKind::Nrpn => "NRPN",
+        _ => "parameter",
+    };
+    format!("{family} ({},{})", parameter.msb, parameter.lsb)
+}
+
+fn parameter_data(written: String, target: Option<battuta::ParameterTarget>) -> String {
+    use battuta::ParameterTarget::*;
+    match target {
+        Some(Selected { parameter }) => format!("{written} to {}", parameter_address(parameter)),
+        Some(Disabled) => format!("{written}, parameter selection disabled"),
+        Some(Undeterminable) => format!("{written}, parameter undeterminable"),
+        _ => written,
+    }
+}
+
+fn parameter_value(
+    parameter: battuta::Parameter,
+    value: Option<battuta::ParameterValue>,
+) -> String {
+    let Some(value) = value else {
+        return "unstated".to_string();
+    };
+    if let Some(semitones) = parameter.coarse_tuning_semitones(value) {
+        return if semitones == 0 {
+            "0 semitones".to_string()
+        } else {
+            format!("{semitones:+} semitones")
+        };
+    }
+    let byte = |value: Option<u8>| value.map_or_else(|| "unstated".to_string(), |v| v.to_string());
+    if parameter.kind == battuta::ParameterKind::Rpn && parameter.msb == 0 {
+        match (parameter.lsb, value.msb, value.lsb) {
+            (0, Some(msb), Some(lsb)) => return format!("{msb} semitones, {lsb} cents"),
+            (0, Some(msb), None) => return format!("{msb} semitones, cents unstated"),
+            _ => {}
+        }
+    }
+    format!("MSB {}, LSB {}", byte(value.msb), byte(value.lsb))
+}
+
+pub fn parameter_at(readings: &Readings, opening: &battuta::ParameterAt) -> Vec<String> {
+    use battuta::ParameterReading::*;
+    let value = match opening.reading {
+        Determinate { value } => parameter_value(opening.parameter, Some(value)),
+        Undeterminable { known } if known.msb.is_some() || known.lsb.is_some() => {
+            format!(
+                "undeterminable (known {})",
+                parameter_value(opening.parameter, Some(known))
+            )
+        }
+        Undeterminable { .. } => "undeterminable".to_string(),
+        _ => "unstated".to_string(),
+    };
+    vec![
+        at(readings, opening.tick),
+        channel(opening.channel),
+        parameter_address(opening.parameter),
+        value,
+    ]
+}
+
+pub fn parameter_difference(
+    readings: &Readings,
+    change: &battuta::ParameterDifference,
+) -> Vec<String> {
+    vec![
+        "parameter".to_string(),
+        at(readings, change.from),
+        channel(change.channel),
+        parameter_address(change.parameter),
+        format!(
+            "{} -> {}",
+            parameter_value(change.parameter, change.before),
+            parameter_value(change.parameter, change.after)
+        ),
+        change
+            .until
+            .map_or_else(String::new, |end| format!("until {}", at(readings, end))),
     ]
 }
 
@@ -1538,17 +1623,18 @@ pub fn first_tick_events(
                     )
             });
             let has_other_messages = events.iter().any(|event| {
-                matches!(
-                    event.event,
-                    ChannelMode { .. }
-                        | ResetAllControllers
-                        | ChannelPressure { .. }
-                        | PolyphonicKeyPressure { .. }
-                        | Controller {
-                            controller: 96 | 97,
-                            ..
-                        }
-                )
+                event.parameter_target.is_some()
+                    || matches!(
+                        event.event,
+                        ChannelMode { .. }
+                            | ResetAllControllers
+                            | ChannelPressure { .. }
+                            | PolyphonicKeyPressure { .. }
+                            | Controller {
+                                controller: 96 | 97,
+                                ..
+                            }
+                    )
             });
             if !found.orders_with_note
                 && !has_other_messages
@@ -1564,7 +1650,10 @@ pub fn first_tick_events(
                     let cell = match event.event {
                         Program { program: value } => program(event.channel, Some(value)),
                         Controller { controller, value } | ChannelMode { controller, value } => {
-                            format!("CC{controller}={value}")
+                            parameter_data(
+                                format!("CC{controller}={value}"),
+                                event.parameter_target,
+                            )
                         }
                         ChannelPressure { value } => format!("channel pressure {value}"),
                         PolyphonicKeyPressure { pitch: key, value } => {
@@ -1905,6 +1994,23 @@ pub fn not_compared(track_names: TrackNames, kinds: &[battuta::NotCompared]) -> 
                     "\n  message placement differs on {named} at Tick {tick}"
                 )
                 .expect("writing to a string cannot fail");
+            }
+            NotComparedLocation::ParameterData {
+                track,
+                before_track_names,
+                after_track_names,
+                tick,
+                unranked_parameter_data,
+            } => {
+                let named =
+                    track_in_both(*track, before_track_names, after_track_names, track_names);
+                let status = if *unranked_parameter_data {
+                    "parameter data is unranked"
+                } else {
+                    "parameter data is undeterminable"
+                };
+                write!(disclosure, "\n  {status} on {named} at Tick {tick}")
+                    .expect("writing to a string cannot fail");
             }
             _ => {}
         }
