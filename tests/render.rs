@@ -1240,6 +1240,46 @@ fi
 }
 
 #[test]
+fn a_render_checks_f7_through_the_carried_tail() {
+    use midly::{MetaMessage, Smf, TrackEventKind};
+
+    for (duration, reaches_escape) in [(480, false), (2400, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let source = common::build_take_setting(
+            &dir.path().join("source.mid"),
+            480,
+            &[(0, 4, 4)],
+            &[
+                (2400, TrackEventKind::Escape(&[0xf8])),
+                (3840, TrackEventKind::Meta(MetaMessage::Marker(b"end"))),
+            ],
+            &[(240, duration, 60)],
+        );
+        let input = source.to_str().unwrap();
+        let selected = render(dir.path(), &[input, "--bars", "1:1"]);
+        assert_eq!(
+            selected.output.status.success(),
+            !reaches_escape,
+            "{}",
+            selected.stderr()
+        );
+        if reaches_escape {
+            assert!(selected.stderr().contains("passage track 1, tick 2400"));
+            assert!(selected.stderr().contains("cannot read MIDI event F7"));
+            assert!(!selected.handed.exists());
+        } else {
+            let bytes = std::fs::read(selected.handed).unwrap();
+            let handoff = Smf::parse(&bytes).unwrap();
+            assert!(handoff
+                .tracks
+                .iter()
+                .flatten()
+                .all(|event| { !matches!(event.kind, TrackEventKind::Escape(_)) }));
+        }
+    }
+}
+
+#[test]
 fn f7_events_are_refused_before_starting_the_rig() {
     use midly::{MetaMessage, Smf, TrackEvent, TrackEventKind};
     use std::os::unix::fs::PermissionsExt;
@@ -1289,7 +1329,7 @@ fn f7_events_are_refused_before_starting_the_rig() {
         smf.save(&take).unwrap();
 
         for name in ["play", "render"] {
-            for bars in [None, Some("1:2"), Some("2:2")] {
+            for bars in [None, Some("1:2")] {
                 let mut command = mid();
                 command
                     .arg(name)

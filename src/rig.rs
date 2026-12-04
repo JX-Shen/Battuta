@@ -135,20 +135,6 @@ pub(crate) fn take_for_rig(path: &Path) -> Result<(Take, usize)> {
     take.require_complete()?;
     take.require_shared_timeline()?;
     let smf = take.smf()?;
-    // FluidSynth 2.6.0 refuses SMF F7 events, including continuations (#109).
-    for (track, events) in smf.tracks.iter().enumerate() {
-        let mut tick = 0;
-        for event in events {
-            tick += event.delta.as_int();
-            if matches!(event.kind, midly::TrackEventKind::Escape(_)) {
-                return Err(Error::RigCannotReadF7 {
-                    path: path.to_path_buf(),
-                    track,
-                    tick,
-                });
-            }
-        }
-    }
     let declared = take.declared_track_count()?;
     let actual = smf.tracks.len();
     if actual != declared {
@@ -171,6 +157,26 @@ pub(crate) fn take_for_rig(path: &Path) -> Result<(Take, usize)> {
         });
     }
     Ok((take, actual))
+}
+
+/// FluidSynth refuses SMF F7 events, including continuations in its actual input (#109, #136).
+pub(crate) fn check_rig_escapes(source: &Take, passage: Option<&Take>) -> Result<()> {
+    let smf = passage.unwrap_or(source).smf()?;
+    for (track, events) in smf.tracks.iter().enumerate() {
+        let mut tick = 0;
+        for event in events {
+            tick += event.delta.as_int();
+            if matches!(event.kind, midly::TrackEventKind::Escape(_)) {
+                let path = source.described_path();
+                return Err(if passage.is_some() {
+                    Error::RigCannotReadPassageF7 { path, track, tick }
+                } else {
+                    Error::RigCannotReadF7 { path, track, tick }
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn check_track_count(path: &Path, tracks: usize, version: &str) -> Result<()> {
@@ -228,8 +234,10 @@ pub fn play_with_note_overlaps(
     let passage = bars
         .map(|bars| parsed.passage_with_note_overlaps(bars))
         .transpose()?;
+    let selected = passage.as_ref().map(|(take, _)| take);
+    check_rig_escapes(&parsed, selected)?;
     let rig = Rig::select(rig)?;
-    let input = TemporaryTake::holding(&parsed, passage.as_ref().map(|(take, _)| take))?;
+    let input = TemporaryTake::holding(&parsed, selected)?;
     let soundfont = rig.snapshot()?;
     if tracks > FLUIDSYNTH_2_6_0_MAX_TRACKS {
         match fluidsynth_version() {

@@ -85,6 +85,14 @@ pub enum Error {
         track: usize,
         tick: u32,
     },
+    #[error(
+        "{path}: passage track {track}, tick {tick}: the current Rig cannot read MIDI event F7"
+    )]
+    RigCannotReadPassageF7 {
+        path: PathBuf,
+        track: usize,
+        tick: u32,
+    },
 
     #[error(
         "{path} states a time signature this version cannot represent: \

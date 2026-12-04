@@ -14,7 +14,7 @@ use crate::bars::BarRange;
 use crate::edit::same_file;
 use crate::error::{Error, Result};
 use crate::passage::PassageNoteOverlap;
-use crate::rig::{check_track_count, fluidsynth_version, take_for_rig, Rig};
+use crate::rig::{check_rig_escapes, check_track_count, fluidsynth_version, take_for_rig, Rig};
 use crate::temporary::{Synthesiser, TemporaryFile, TemporaryTake};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -102,6 +102,8 @@ pub fn render_with_note_overlaps(
     let passage = bars
         .map(|bars| parsed.passage_with_note_overlaps(bars))
         .transpose()?;
+    let selected = passage.as_ref().map(|(take, _)| take);
+    check_rig_escapes(&parsed, selected)?;
     let rig = Rig::select(rig)?;
     if same_file(&rig.soundfont, output) {
         return Err(Error::RenderOverInput {
@@ -128,7 +130,7 @@ pub fn render_with_note_overlaps(
         fluidsynth: version,
     };
 
-    let input = TemporaryTake::holding(&parsed, passage.as_ref().map(|(take, _)| take))?;
+    let input = TemporaryTake::holding(&parsed, selected)?;
 
     let written = |source: std::io::Error| Error::Write {
         path: output.to_path_buf(),
