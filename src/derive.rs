@@ -177,7 +177,7 @@ fn derive_at_same_coordinates(
         &mut edits,
     );
     let (corrections, new_orders) = rank_changes(input, target);
-    let replaceable_controllers = derive_channel_state(input, target, &corrections, &mut edits);
+    let carried_controllers = derive_channel_state(input, target, &corrections, &mut edits);
     derive_tempos(input, target, &mut edits);
 
     let verification = Verification {
@@ -192,7 +192,7 @@ fn derive_at_same_coordinates(
         EditSet { edits },
         differences,
         blocked,
-        &replaceable_controllers,
+        &carried_controllers,
         true,
     )?;
     Ok((
@@ -219,7 +219,7 @@ impl Verification<'_, '_> {
         mut edit_set: EditSet,
         mut differences: Vec<UnreachableDifference>,
         mut blocked: BlockedNotes,
-        replaceable_controllers: &BTreeSet<ChannelAddress>,
+        carried_controllers: &BTreeMap<ChannelAddress, u8>,
         try_resizes: bool,
     ) -> Result<(EditSet, ReplayPrecision)> {
         let Self {
@@ -312,7 +312,7 @@ impl Verification<'_, '_> {
             },
             |track, tick, statement| {
                 let address = (track, tick, statement);
-                if replaceable_controllers.contains(&address) {
+                if carried_controllers.contains_key(&address) {
                     misplaced_controllers.insert(address);
                 }
             },
@@ -337,15 +337,21 @@ impl Verification<'_, '_> {
             return Ok((edit_set, replay_precision(&re_read, target)));
         }
         if blocked.differences.is_empty() && !misplaced_controllers.is_empty() {
-            let candidate = replace_controllers(&edit_set, &misplaced_controllers);
-            if let Ok(verified) = self.replay(
-                candidate,
-                structural.clone(),
-                blocked.clone(),
-                &BTreeSet::new(),
-                try_resizes,
-            ) {
-                return Ok(verified);
+            let takes = [input, &re_read, target];
+            let placements =
+                related_controller_placements(takes, misplaced_controllers, carried_controllers);
+            if !placements.is_empty() {
+                let candidate =
+                    add_controller_round_trips(&edit_set, &placements, carried_controllers, &takes);
+                if let Ok(verified) = self.replay(
+                    candidate,
+                    structural.clone(),
+                    blocked.clone(),
+                    &BTreeMap::new(),
+                    try_resizes,
+                ) {
+                    return Ok(verified);
+                }
             }
         }
         let matching_locks_strikes = edit_set
@@ -381,7 +387,7 @@ impl Verification<'_, '_> {
                     edit_set,
                     structural,
                     blocked.clone(),
-                    &BTreeSet::new(),
+                    &BTreeMap::new(),
                     false,
                 ) {
                     Ok(verified) => return Ok(verified),
@@ -981,8 +987,8 @@ fn derive_channel_state(
     after: &Smf<'_>,
     corrections: &BTreeMap<ChannelAddress, ChannelCorrection>,
     edits: &mut Vec<Edit>,
-) -> BTreeSet<ChannelAddress> {
-    let mut replaceable = BTreeSet::new();
+) -> BTreeMap<ChannelAddress, u8> {
+    let mut carried = BTreeMap::new();
     for (track, (before, after)) in before.tracks.iter().zip(&after.tracks).enumerate() {
         let mut addresses = BTreeMap::<_, ChannelValues>::new();
         for (tick, event) in events_at_ticks(before) {
@@ -1005,16 +1011,7 @@ fn derive_channel_state(
         }
 
         let mut kept = BTreeMap::new();
-        // A Controller move replaces a statement at its destination. Use a
-        // Tick where neither Take states the damper on that channel.
-        let mut vacant_damper_ticks = [0i64; 16];
         for (&(tick, statement), values) in &addresses {
-            if statement.state == ChannelState::Controller(64) {
-                let vacant = &mut vacant_damper_ticks[usize::from(statement.channel)];
-                if *vacant == i64::from(tick) {
-                    *vacant += 1;
-                }
-            }
             if let ([before], [(_, after)]) = (values.before.as_slice(), values.after.as_slice()) {
                 if before == after && !corrections.contains_key(&(track, tick, statement)) {
                     kept.entry(statement).or_insert(tick);
@@ -1112,34 +1109,9 @@ fn derive_channel_state(
             // Setting an occupied Controller keeps its Rank. Moving the
             // removed statement places it before its reader (#120).
             let correction = corrections.get(&(track, tick, statement));
-            // The matching shadowed prefixes give a sole statement in both Takes.
-            let mut changes_sole_controller = held == 1
-                && previous != Some(value)
-                && matches!(statement.state, ChannelState::Controller(_));
-            if held > 0 && correction.is_some() {
-                if let ChannelState::Controller(controller) = statement.state {
-                    let vacant = vacant_damper_ticks[usize::from(statement.channel)];
-                    // The return leg must leave no other statement to replace.
-                    if held == 1
-                        && correction == Some(&ChannelCorrection::MoveDamper)
-                        && vacant <= i64::from(u32::MAX)
-                    {
-                        let distance = vacant - i64::from(tick);
-                        edits.extend([distance, -distance].map(|delta_ticks| {
-                            Edit::MoveController {
-                                track: track as i64,
-                                channel: i64::from(statement.channel),
-                                controller: i64::from(controller),
-                                tick: i64::from(tick),
-                                delta_ticks,
-                            }
-                        }));
-                        if previous != Some(value) {
-                            edits.push(set_channel_state(track, tick, statement, value));
-                        }
-                        continue;
-                    }
-                    let rpn_selector = matches!(controller, 100 | 101);
+            if let ChannelState::Controller(controller) = statement.state {
+                let rpn_selector = matches!(controller, 100 | 101);
+                if held > 0 && correction == Some(&ChannelCorrection::Restate) {
                     let sources = removed.entry((statement, value)).or_default();
                     let source = if rpn_selector || sources.len() == 1 {
                         sources.pop_front()
@@ -1157,19 +1129,17 @@ fn derive_channel_state(
                         });
                         continue;
                     }
-                    if held == 1 && (rpn_selector || controller == crate::rank::PORTAMENTO) {
-                        edits.push(Edit::DeleteController {
-                            track: track as i64,
-                            tick: i64::from(tick),
-                            channel: i64::from(statement.channel),
-                            controller: i64::from(controller),
-                        });
-                        changes_sole_controller = false;
+                }
+                // The return leg must leave no shadowed statement to replace.
+                // Keep the existing order-only damper, RPN and portamento replays (#143).
+                let repairs_order = correction == Some(&ChannelCorrection::MoveDamper)
+                    || rpn_selector
+                    || controller == crate::rank::PORTAMENTO;
+                if let (1, Some(previous)) = (held, previous) {
+                    if previous != value || repairs_order {
+                        carried.insert((track, tick, statement), previous);
                     }
                 }
-            }
-            if changes_sole_controller {
-                replaceable.insert((track, tick, statement));
             }
             edits.push(set_channel_state(track, tick, statement, value));
         }
@@ -1177,7 +1147,7 @@ fn derive_channel_state(
             edits.remove(index);
         }
     }
-    replaceable
+    carried
 }
 
 fn channel_statement(event: &TrackEventKind<'_>) -> Option<(Statement, u8)> {
@@ -1219,31 +1189,198 @@ enum ChannelCorrection {
     MoveDamper,
 }
 
-/// Replace the sole changed statement where replay kept the wrong Rank (#143).
-fn replace_controllers(edit_set: &EditSet, addresses: &BTreeSet<ChannelAddress>) -> EditSet {
-    let mut edits = Vec::with_capacity(edit_set.edits.len() + addresses.len());
+/// A changed neighbour can need to return along with the mismatched pair (#143).
+fn related_controller_placements(
+    takes: [&Smf<'_>; 3],
+    mut placements: BTreeSet<ChannelAddress>,
+    carried: &BTreeMap<ChannelAddress, u8>,
+) -> BTreeSet<ChannelAddress> {
+    let sites: BTreeSet<_> = placements
+        .iter()
+        .map(|&(track, tick, _)| (track, tick))
+        .collect();
+    let mut history = None;
+    for (track, tick) in sites {
+        let [source, current, target] =
+            takes.map(|take| events_at_site(&take.tracks[track], tick).1);
+        let mut candidates: Vec<_> = target
+            .iter()
+            .filter_map(|&event| {
+                let (statement, value) = channel_statement(&event)?;
+                let address = (track, tick, statement);
+                if carried.get(&address).is_none_or(|&old| old == value)
+                    && !placements.contains(&address)
+                {
+                    return None;
+                }
+                Some((address, event))
+            })
+            .collect();
+        let original: BTreeMap<_, _> = source.iter().filter_map(channel_statement).collect();
+        let final_values: BTreeMap<_, _> = target.iter().filter_map(channel_statement).collect();
+        let mut changes = [0; 16];
+        for (statement, value) in final_values {
+            if matches!(statement.state, ChannelState::Controller(_))
+                && original.get(&statement).is_some_and(|&old| {
+                    old != value || placements.contains(&(track, tick, statement))
+                })
+            {
+                changes[usize::from(statement.channel)] += 1;
+            }
+        }
+        if changes.into_iter().any(|count| count > 1) {
+            let mut blocked = controllers_crossing_readers(&source, &current, &target);
+            if candidates.iter().any(|&((_, _, statement), _)| {
+                statement.state == ChannelState::Controller(crate::rank::PORTAMENTO)
+                    && changes[usize::from(statement.channel)] > 1
+            }) {
+                let history = history
+                    .get_or_insert_with(|| crate::rank::history_order_changes(takes[1], takes[2]));
+                blocked.extend(history.iter().filter_map(|order| {
+                    (order.pair == RankedPairKind::PortamentoAndStrike
+                        && (order.track, order.tick) == (track, tick)
+                        && order.strike_is_in(&source))
+                    .then_some(Statement::controller(
+                        order.channel,
+                        crate::rank::PORTAMENTO,
+                    ))
+                }));
+            }
+            candidates.retain(|(address @ (_, _, statement), _)| {
+                if changes[usize::from(statement.channel)] > 1 && blocked.contains(statement) {
+                    placements.remove(address);
+                    return false;
+                }
+                true
+            });
+        }
+        let (mut placed, mut pending): (Vec<_>, Vec<_>) = candidates
+            .into_iter()
+            .partition(|(address, _)| placements.contains(address));
+        let mut next = 0;
+        while let Some(&(_, event)) = placed.get(next) {
+            pending.retain(|&(address, other)| {
+                if crate::rank::midi_rank_pair(&event, &other).is_some() {
+                    placements.insert(address);
+                    placed.push((address, other));
+                    false
+                } else {
+                    true
+                }
+            });
+            next += 1;
+        }
+    }
+    placements
+}
+
+/// A multi-statement placement cannot cross an unchanged reader (#143).
+fn controllers_crossing_readers(
+    source: &[TrackEventKind<'_>],
+    current: &[TrackEventKind<'_>],
+    target: &[TrackEventKind<'_>],
+) -> BTreeSet<Statement> {
+    let (original_positions, _) = departures(source);
+    let (current_positions, old) = departures(current);
+    let (target_positions, new) = departures(target);
+    old.symmetric_difference(&new)
+        .flat_map(|&(pair, first, second)| [(pair, first, second), (pair, second, first)])
+        .filter_map(|(pair, state, reader)| {
+            if !pair.is_controller_reader(reader.message) {
+                return None;
+            }
+            let (current_state, current_reader) = (
+                *current_positions.get(&state)?,
+                *current_positions.get(&reader)?,
+            );
+            let (target_state, target_reader) = (
+                *target_positions.get(&state)?,
+                *target_positions.get(&reader)?,
+            );
+            let original_reader = *original_positions.get(&reader)?;
+            if (current_state < current_reader) == (target_state < target_reader)
+                || source[original_reader] != target[target_reader]
+                || current[current_reader] != target[target_reader]
+            {
+                return None;
+            }
+            stated_by(&target[target_state])
+        })
+        .collect()
+}
+
+/// Move and return a changed statement with its input origin intact (#143).
+fn add_controller_round_trips(
+    edit_set: &EditSet,
+    addresses: &BTreeSet<ChannelAddress>,
+    carried: &BTreeMap<ChannelAddress, u8>,
+    takes: &[&Smf<'_>],
+) -> EditSet {
+    let mut edits = Vec::with_capacity(edit_set.edits.len() + 2 * addresses.len());
+    let mut vacant_ticks = BTreeMap::new();
     for edit in &edit_set.edits {
         if let Edit::SetController {
             track,
             channel,
             controller,
             tick,
-            ..
+            value,
         } = *edit
         {
             let statement = Statement::controller(channel as u8, controller as u8);
-            if addresses.contains(&(track as usize, tick as u32, statement)) {
-                edits.push(Edit::DeleteController {
-                    track,
-                    channel,
-                    controller,
-                    tick,
+            let address = (track as usize, tick as u32, statement);
+            if addresses.contains(&address) {
+                let vacant = vacant_ticks.entry((track, statement)).or_insert_with(|| {
+                    let occupied = takes
+                        .iter()
+                        .flat_map(|take| events_at_ticks(&take.tracks[track as usize]))
+                        .filter_map(|(tick, event)| {
+                            (stated_by(&event) == Some(statement)).then_some(tick)
+                        })
+                        .collect();
+                    vacant_controller_tick(&occupied)
                 });
+                if let Some(vacant) = *vacant {
+                    edits.extend(controller_round_trip(
+                        track, tick, channel, controller, vacant,
+                    ));
+                    if i64::from(carried[&address]) == value {
+                        continue;
+                    }
+                }
             }
         }
         edits.push(edit.clone());
     }
     EditSet { edits }
+}
+
+fn vacant_controller_tick(occupied: &BTreeSet<u32>) -> Option<u32> {
+    let mut vacant = 0u32;
+    for &tick in occupied {
+        if tick != vacant {
+            break;
+        }
+        vacant = vacant.checked_add(1)?;
+    }
+    Some(vacant)
+}
+
+fn controller_round_trip(
+    track: i64,
+    tick: i64,
+    channel: i64,
+    controller: i64,
+    vacant: u32,
+) -> [Edit; 2] {
+    let distance = i64::from(vacant) - tick;
+    [distance, -distance].map(|delta_ticks| Edit::MoveController {
+        track,
+        channel,
+        controller,
+        tick,
+        delta_ticks,
+    })
 }
 
 fn planned_state_addresses(edits: &[Edit]) -> BTreeSet<(usize, u32, EventAddress)> {

@@ -324,10 +324,14 @@ fn a_changed_controller_can_follow_a_release_cut_or_increment() {
         derive(&before, &target, &edits)
             .success()
             .stdout(predicates::str::contains("event_for_event"));
+        let witness = read_edits(&edits);
+        let distance = witness["edits"][0]["delta_ticks"].as_i64().unwrap();
+        assert_ne!(distance, 0);
         assert_eq!(
-            read_edits(&edits),
+            witness,
             json!({"edits": [
-                {"kind":"delete_controller", "track":0, "channel":0, "controller":controller, "tick":480},
+                {"kind":"move_controller", "track":0, "channel":0, "controller":controller, "tick":480, "delta_ticks":distance},
+                {"kind":"move_controller", "track":0, "channel":0, "controller":controller, "tick":480, "delta_ticks":-distance},
                 {"kind":"set_controller", "track":0, "channel":0, "controller":controller, "tick":480, "value":wanted}
             ]}),
         );
@@ -340,6 +344,256 @@ fn a_changed_controller_can_follow_a_release_cut_or_increment() {
             .success();
         assert_eq!(event_stream(&replay), event_stream(&target));
     }
+}
+
+#[test]
+fn a_changed_sostenuto_keeps_its_carried_cross_track_release_relation() {
+    use common::{build_state_tracks, control_change, event_stream, release, strike};
+
+    let dir = tempfile::tempdir().unwrap();
+    let other = vec![strike(240, 67), release(480, 67)];
+    let before = build_state_tracks(
+        &dir.path().join("before.mid"),
+        &[
+            vec![
+                strike(240, 60),
+                control_change(480, 66, 127),
+                release(480, 60),
+            ],
+            other.clone(),
+        ],
+    );
+    let target = build_state_tracks(
+        &dir.path().join("target.mid"),
+        &[
+            vec![
+                strike(240, 60),
+                release(480, 60),
+                control_change(480, 66, 126),
+            ],
+            other,
+        ],
+    );
+    let edits = dir.path().join("edits.json");
+    let replay = dir.path().join("replay.mid");
+    derive(&before, &target, &edits)
+        .success()
+        .stdout(predicates::str::contains("event_for_event"));
+    let witness = read_edits(&edits);
+    let kinds: Vec<_> = witness["edits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|edit| edit["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        kinds,
+        ["move_controller", "move_controller", "set_controller"]
+    );
+    mid()
+        .arg("apply")
+        .args([&before, &edits])
+        .arg("-o")
+        .arg(&replay)
+        .assert()
+        .success();
+    assert_eq!(event_stream(&replay), event_stream(&target));
+}
+
+#[test]
+fn changed_parameter_data_can_return_in_target_order() {
+    use common::{build_state_tracks, control_change, event_stream, program_change};
+
+    let dir = tempfile::tempdir().unwrap();
+    let take = |name: &str, bank: Option<u8>, data: [(u8, u8); 3]| {
+        let mut events = vec![control_change(0, 101, 0), control_change(0, 100, 0)];
+        if let Some(bank) = bank {
+            events.extend([program_change(480, 40), control_change(480, 0, bank)]);
+        }
+        events.extend(data.map(|(number, value)| control_change(480, number, value)));
+        build_state_tracks(&dir.path().join(name), &[events])
+    };
+    let edits = dir.path().join("edits.json");
+    let replay = dir.path().join("replay.mid");
+    for (initial_bank, wanted_bank) in [(None, None), (Some(10), Some(11))] {
+        let before = take("before.mid", initial_bank, [(6, 4), (96, 0), (38, 17)]);
+        let target = take("target.mid", wanted_bank, [(96, 1), (6, 5), (38, 18)]);
+        derive(&before, &target, &edits)
+            .success()
+            .stdout(predicates::str::contains("event_for_event"));
+        if wanted_bank.is_some() {
+            assert!(read_edits(&edits)["edits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|edit| !(edit["kind"] == "move_controller" && edit["controller"] == 0)));
+        }
+        mid()
+            .arg("apply")
+            .args([&before, &edits])
+            .arg("-o")
+            .arg(&replay)
+            .assert()
+            .success();
+        assert_eq!(event_stream(&replay), event_stream(&target));
+    }
+}
+
+#[test]
+fn changed_bank_statements_cannot_cross_an_unchanged_program_reader() {
+    use common::{build_state_tracks, control_change, program_change, release, strike};
+
+    let dir = tempfile::tempdir().unwrap();
+    let program = program_change(480, 40);
+    let tail = [strike(600, 60), release(960, 60)];
+    let before = build_state_tracks(
+        &dir.path().join("before.mid"),
+        &[vec![
+            program,
+            control_change(480, 0, 8),
+            control_change(480, 32, 1),
+        ]
+        .into_iter()
+        .chain(tail)
+        .collect()],
+    );
+    let target = build_state_tracks(
+        &dir.path().join("target.mid"),
+        &[vec![
+            control_change(480, 0, 16),
+            control_change(480, 32, 2),
+            program,
+        ]
+        .into_iter()
+        .chain(tail)
+        .collect()],
+    );
+    let edits = dir.path().join("edits.json");
+    let previous = b"previous output";
+    std::fs::write(&edits, previous).unwrap();
+    let refusal = derive(&before, &target, &edits).failure();
+    let report: Value = serde_json::from_slice(&refusal.get_output().stdout).unwrap();
+    assert_eq!(
+        report["refusal"],
+        json!([{"kind": "event_order", "track": 0, "tick": 480}]),
+    );
+    assert_eq!(std::fs::read(&edits).unwrap(), previous);
+}
+
+#[test]
+fn changed_parameter_data_cannot_cross_an_unchanged_increment() {
+    use common::{build_state_tracks, control_change};
+
+    let dir = tempfile::tempdir().unwrap();
+    let selector = [control_change(0, 101, 0), control_change(0, 100, 0)];
+    let increment = control_change(480, 96, 0);
+    let before = build_state_tracks(
+        &dir.path().join("before.mid"),
+        &[[
+            &selector[..],
+            &[
+                control_change(480, 6, 4),
+                increment,
+                control_change(480, 38, 17),
+            ],
+        ]
+        .concat()],
+    );
+    let target = build_state_tracks(
+        &dir.path().join("target.mid"),
+        &[[
+            &selector[..],
+            &[
+                increment,
+                control_change(480, 6, 5),
+                control_change(480, 38, 18),
+            ],
+        ]
+        .concat()],
+    );
+    let edits = dir.path().join("edits.json");
+    let refusal = derive(&before, &target, &edits).failure();
+    let report: Value = serde_json::from_slice(&refusal.get_output().stdout).unwrap();
+    assert_eq!(
+        report["refusal"],
+        json!([{"kind": "event_order", "track": 0, "tick": 480}]),
+    );
+    assert!(!edits.exists());
+}
+
+#[test]
+fn changed_controllers_cannot_carry_portamento_across_an_unchanged_strike() {
+    use common::{build_state_tracks, control_change, release, strike};
+
+    let dir = tempfile::tempdir().unwrap();
+    let initial = [control_change(0, 65, 0), strike(240, 60)];
+    let reader = strike(480, 67);
+    let tail = [release(720, 60), release(960, 67)];
+    let before = build_state_tracks(
+        &dir.path().join("before.mid"),
+        &[[
+            &initial[..],
+            &[
+                control_change(480, 11, 100),
+                reader,
+                control_change(480, 65, 127),
+            ],
+            &tail,
+        ]
+        .concat()],
+    );
+    let target = build_state_tracks(
+        &dir.path().join("target.mid"),
+        &[[
+            &initial[..],
+            &[
+                control_change(480, 11, 96),
+                control_change(480, 65, 126),
+                reader,
+            ],
+            &tail,
+        ]
+        .concat()],
+    );
+    let edits = dir.path().join("edits.json");
+    let refusal = derive(&before, &target, &edits).failure();
+    let report: Value = serde_json::from_slice(&refusal.get_output().stdout).unwrap();
+    assert_eq!(
+        report["refusal"],
+        json!([{"kind": "event_order", "track": 0, "tick": 480}]),
+    );
+    assert!(!edits.exists());
+}
+
+#[test]
+fn a_shadowed_portamento_cannot_borrow_an_earlier_statement() {
+    use common::{build_state_tracks, control_change, release, strike};
+
+    let dir = tempfile::tempdir().unwrap();
+    let initial = [
+        control_change(0, 65, 0),
+        strike(240, 60),
+        control_change(480, 65, 0),
+    ];
+    let reader = strike(480, 67);
+    let portamento = control_change(480, 65, 127);
+    let tail = [release(720, 60), release(960, 67)];
+    let before = build_state_tracks(
+        &dir.path().join("before.mid"),
+        &[[&initial[..], &[reader, portamento], &tail].concat()],
+    );
+    let target = build_state_tracks(
+        &dir.path().join("target.mid"),
+        &[[&initial[..], &[portamento, reader], &tail].concat()],
+    );
+    let edits = dir.path().join("edits.json");
+    let refusal = derive(&before, &target, &edits).failure();
+    let report: Value = serde_json::from_slice(&refusal.get_output().stdout).unwrap();
+    assert_eq!(
+        report["refusal"],
+        json!([{"kind": "event_order", "track": 0, "tick": 480}]),
+    );
+    assert!(!edits.exists());
 }
 
 #[test]
