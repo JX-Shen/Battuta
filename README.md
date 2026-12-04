@@ -534,6 +534,11 @@ Also to [`midly`](https://github.com/negamartin/midly) and
 [FluidSynth](https://www.fluidsynth.org/), which do the parts this project has
 no intention of reinventing.
 
+## Support Battuta
+
+If Battuta has been useful to you, you can [leave a one-time tip](https://jxshen.me/tip/?project=battuta).
+Net proceeds will fund Battuta’s maintenance and development.
+
 ## License
 
 MIT
