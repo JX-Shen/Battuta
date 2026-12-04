@@ -58,7 +58,8 @@ use std::path::PathBuf;
 /// any channel. With no strike it inserts at the end of the Tick. Inserting
 /// beyond the track's End-of-Track advances it to the new statement's Tick.
 /// Later tempo statements are kept as written. Restoring a prior value must
-/// pass the same value-range and cross-track tempo conflict checks.
+/// pass the same range check and, where the tracks share a timeline, the same
+/// cross-track tempo conflict check.
 ///
 /// `delete_tempo` names the last tempo statement by Rank at a track and Tick
 /// in the input Take. An address with no original statement is refused, as is
@@ -187,6 +188,9 @@ use std::path::PathBuf;
 /// only what this Edit Set would write is refused. Nor is anything said where
 /// two tracks state one channel the *same* value at one Tick — both orders leave
 /// the channel where the Take says, so the order decides nothing.
+///
+/// Cross-track admission checks apply to tracks sharing a timeline. In MIDI
+/// Format 2 each track has its own timeline and channels.
 ///
 /// The two remedies are the two habits this ambiguity has always been avoided
 /// by: state it on the track that carries those notes, or at a Tick where that

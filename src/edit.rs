@@ -450,6 +450,7 @@ pub(crate) fn apply_checked(
 ) -> Result<(Take, Origins)> {
     let notes = take.notes()?;
     let mut smf = take.smf()?;
+    let shared_timeline = smf.header.format != Format::Sequential;
     // Every track is opened before the first Edit lands, and every Edit reaches
     // its events by the index its identity resolved to. Those indices stay valid
     // for the whole loop because nothing here ever shifts one — see `track`.
@@ -504,7 +505,9 @@ pub(crate) fn apply_checked(
         track.keep_carried_strike_order(number, conflict)?;
     }
     let expected = stay_distinct(&tracks, &sounding, conflict)?;
-    stay_rankable(&tracks, &smf, allowed, conflict)?;
+    if shared_timeline {
+        stay_rankable(&tracks, &smf, allowed, conflict)?;
+    }
     for (number, track) in tracks.iter().enumerate() {
         track.stay_placed(number, conflict)?;
     }
@@ -528,7 +531,7 @@ pub(crate) fn apply_checked(
         })
         .collect::<Result<_>>()?;
     let result = Take::from_smf(&smf)?;
-    if tempos_edited {
+    if shared_timeline && tempos_edited {
         tempos_stay_rankable(take, &result, conflict)?;
     }
     let found = result.notes()?;
