@@ -131,12 +131,8 @@ pub struct Audition {
 pub(crate) fn take_for_rig(path: &Path) -> Result<(Take, usize)> {
     let take = Take::read(path)?;
     take.require_complete()?;
+    take.require_shared_timeline()?;
     let smf = take.smf()?;
-    if smf.header.format == midly::Format::Sequential {
-        return Err(Error::NoSharedTimeline {
-            path: path.to_path_buf(),
-        });
-    }
     // FluidSynth 2.6.0 refuses SMF F7 events, including continuations (#109).
     for (track, events) in smf.tracks.iter().enumerate() {
         let mut tick = 0;

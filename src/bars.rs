@@ -172,6 +172,7 @@ impl Take {
 
     /// Ticks per Bar and Beats per Bar, including Bars with fractional Beat lines.
     pub(crate) fn bar_grid(&self, ppq: u16) -> Result<(u32, u32)> {
+        self.require_shared_timeline()?;
         if ppq == 0 {
             return Err(Error::ZeroPpq {
                 path: self.described_path(),

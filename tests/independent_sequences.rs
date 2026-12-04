@@ -1,0 +1,138 @@
+//! Format 2 has one local timeline per track (#138).
+
+mod common;
+
+use battuta::{Error, Take};
+use common::mid;
+use midly::{Format, Header, MetaMessage, MidiMessage, Smf, Timing, TrackEvent, TrackEventKind};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+
+type Event = (u32, TrackEventKind<'static>);
+
+fn write_take(path: PathBuf, format: Format, tracks: &[&[Event]]) -> PathBuf {
+    Smf {
+        header: Header::new(format, Timing::Metrical(480.into())),
+        tracks: tracks
+            .iter()
+            .map(|events| {
+                let mut previous = 0;
+                events
+                    .iter()
+                    .map(|&(tick, kind)| {
+                        let delta = (tick - previous).into();
+                        previous = tick;
+                        TrackEvent { delta, kind }
+                    })
+                    .collect()
+            })
+            .collect(),
+    }
+    .save(&path)
+    .unwrap();
+    path
+}
+
+fn meta(tick: u32, message: MetaMessage<'static>) -> Event {
+    (tick, TrackEventKind::Meta(message))
+}
+
+fn midi(tick: u32, message: MidiMessage) -> Event {
+    (
+        tick,
+        TrackEventKind::Midi {
+            channel: 0.into(),
+            message,
+        },
+    )
+}
+
+fn strike(tick: u32, pitch: u8, velocity: u8) -> Event {
+    midi(
+        tick,
+        MidiMessage::NoteOn {
+            key: pitch.into(),
+            vel: velocity.into(),
+        },
+    )
+}
+
+fn release(tick: u32, pitch: u8) -> Event {
+    midi(
+        tick,
+        MidiMessage::NoteOff {
+            key: pitch.into(),
+            vel: 0.into(),
+        },
+    )
+}
+
+fn inspect_bars(path: &Path) -> std::process::Output {
+    mid()
+        .arg("inspect")
+        .arg(path)
+        .args(["--bars", "2:2", "--json"])
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn bars_require_a_shared_timeline_even_when_sequences_state_the_same_signature() {
+    let dir = tempfile::tempdir().unwrap();
+    let bar_two = |pitch| {
+        [
+            meta(0, MetaMessage::TimeSignature(4, 2, 24, 8)),
+            strike(1920, pitch, 90),
+            release(2040, pitch),
+            meta(2050, MetaMessage::EndOfTrack),
+        ]
+    };
+    let first = bar_two(60);
+    let second = bar_two(64);
+    let path = write_take(
+        dir.path().join("independent.mid"),
+        Format::Sequential,
+        &[&first, &second],
+    );
+    let bars = "2:2".parse().unwrap();
+    let take = Take::read(&path).unwrap();
+    assert!(matches!(
+        take.tick_span(bars),
+        Err(Error::NoSharedTimeline { .. })
+    ));
+    assert!(matches!(
+        take.passage(bars),
+        Err(Error::NoSharedTimeline { .. })
+    ));
+    assert!(take.bar_lines().is_none());
+    let output = inspect_bars(&path);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("without a shared timeline"));
+
+    for (format, tracks) in [
+        (Format::Parallel, vec![first.as_slice(), second.as_slice()]),
+        (Format::SingleTrack, vec![first.as_slice()]),
+    ] {
+        let path = write_take(dir.path().join("shared.mid"), format, &tracks);
+        let take = Take::read(&path).unwrap();
+        let span = take.tick_span(bars).unwrap();
+        assert_eq!((span.start, span.end), (1920, 3840), "{format:?}");
+        assert!(take.passage(bars).is_ok(), "{format:?}");
+        let output = inspect_bars(&path);
+        assert!(output.status.success(), "{output:?}");
+        let listing: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let ids: Vec<_> = listing["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|note| note["id"].clone())
+            .collect();
+        let expected = if format == Format::Parallel {
+            vec![json!("t0:c0:p60:s1920:n0"), json!("t1:c0:p64:s1920:n0")]
+        } else {
+            vec![json!("t0:c0:p60:s1920:n0")]
+        };
+        assert_eq!(ids, expected, "{format:?}");
+    }
+}

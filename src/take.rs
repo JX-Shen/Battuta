@@ -345,12 +345,27 @@ impl Take {
         Ok(())
     }
 
-    /// The declared track count and the remaining SMF chunks.
-    fn file_layout(&self) -> Result<(usize, &[u8])> {
-        let (_, tracks) = midly::parse(&self.bytes).map_err(|source| Error::Malformed {
+    /// Require one timeline across the tracks, as Format 2 does not have (#99, #138).
+    pub(crate) fn require_shared_timeline(&self) -> Result<()> {
+        let (header, _) = self.parse_tracks()?;
+        if header.format == Format::Sequential {
+            return Err(Error::NoSharedTimeline {
+                path: self.described_path(),
+            });
+        }
+        Ok(())
+    }
+
+    fn parse_tracks(&self) -> Result<(midly::Header, midly::TrackIter<'_>)> {
+        midly::parse(&self.bytes).map_err(|source| Error::Malformed {
             path: self.described_path(),
             source,
-        })?;
+        })
+    }
+
+    /// The declared track count and the remaining SMF chunks.
+    fn file_layout(&self) -> Result<(usize, &[u8])> {
+        let (_, tracks) = self.parse_tracks()?;
         // Before iteration, midly's hint is the count stated in MThd.
         Ok((tracks.size_hint().0, tracks.unread()))
     }
