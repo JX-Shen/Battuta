@@ -660,6 +660,49 @@ fn diff_discloses_format_sequence_count_and_local_ends() {
 }
 
 #[test]
+fn diff_distinguishes_premature_ends_from_valid_sequence_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let normal = [tempo(80, 500_000), meta(120, MetaMessage::EndOfTrack)];
+    let premature = [
+        meta(80, MetaMessage::EndOfTrack),
+        tempo(80, 500_000),
+        meta(120, MetaMessage::EndOfTrack),
+    ];
+    let second = [meta(160, MetaMessage::EndOfTrack)];
+    let original = write_take(
+        dir.path().join("original.mid"),
+        Format::Sequential,
+        &[&normal, &second],
+    );
+    let malformed = write_take(
+        dir.path().join("malformed.mid"),
+        Format::Sequential,
+        &[&premature, &second],
+    );
+    let report: Value = serde_json::from_str(&diff_output(&original, &malformed, true)).unwrap();
+    let sequence = sequence_disclosure(&report);
+    assert_eq!(
+        sequence["before_sequences"],
+        json!([{"sequence": 0, "end_tick": 120}, {"sequence": 1, "end_tick": 160}])
+    );
+    assert_eq!(
+        sequence["after_sequences"],
+        json!([{"sequence": 0, "end_tick": null}, {"sequence": 1, "end_tick": 160}])
+    );
+    let disclosures = report["not_compared"].as_array().unwrap();
+    assert_eq!(disclosures.len(), 2, "{report}");
+    let fault = disclosures
+        .iter()
+        .find(|entry| entry["kind"] == "premature_end_of_track")
+        .unwrap();
+    assert_eq!(
+        fault["locations"],
+        json!([{"track": 0, "before_track_names": [], "after_track_names": [],
+        "before": null, "after": {"tick": 80, "events_after": 2}}])
+    );
+}
+
+#[test]
 fn diff_names_where_written_state_changes_without_comparing_shared_readings() {
     let dir = tempfile::tempdir().unwrap();
     let sequence = |signature, program, changed_clock| {

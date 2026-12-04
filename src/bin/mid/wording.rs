@@ -1807,6 +1807,29 @@ pub fn not_compared(track_names: TrackNames, kinds: &[battuta::NotCompared]) -> 
                 )
                 .expect("writing to a string cannot fail");
             }
+            NotComparedLocation::PrematureEndOfTrack {
+                track: number,
+                before_track_names,
+                after_track_names,
+                before,
+                after,
+            } => {
+                for (side, names, bytes, fault) in [
+                    ("before", before_track_names, track_names.before, before),
+                    ("after", after_track_names, track_names.after, after),
+                ] {
+                    if let Some(fault) = fault {
+                        let named = track(*number, names, bytes);
+                        let following = if fault.events_after == 1 {
+                            "event follows"
+                        } else {
+                            "events follow"
+                        };
+                        write!(disclosure, "\n  premature end of track on {side} {named} at Tick {} ({} {following})", fault.tick, fault.events_after)
+                            .expect("writing to a string cannot fail");
+                    }
+                }
+            }
             NotComparedLocation::WrittenOrder {
                 kind,
                 track,
@@ -1902,6 +1925,7 @@ fn uncompared(kind: battuta::Uncompared) -> &'static str {
         Uncompared::Text => "text",
         Uncompared::TrackName => "track name",
         Uncompared::EndOfTrack => "end of track",
+        Uncompared::PrematureEndOfTrack => "premature end of track",
         Uncompared::Other => "other event",
         Uncompared::IndependentSequences => {
             "shared state, Rank, Bars and Elapsed time for independent sequences"

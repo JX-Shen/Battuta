@@ -38,10 +38,18 @@ use midly::num::{u24, u28, u7};
 use midly::{MetaMessage, MidiMessage, Smf, TrackEvent, TrackEventKind};
 use std::collections::BTreeSet;
 
+/// The first End-of-Track on a track that continues past it (#134).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[non_exhaustive]
+pub struct PrematureTrackEnd {
+    pub tick: u32,
+    pub events_after: usize,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum TrackEnding {
     Final { tick: u32, last_event_tick: u32 },
-    Premature { tick: u32 },
+    Premature(PrematureTrackEnd),
     Missing { tick: u32 },
 }
 
@@ -58,7 +66,10 @@ impl TrackEnding {
                         last_event_tick,
                     }
                 } else {
-                    Self::Premature { tick }
+                    Self::Premature(PrematureTrackEnd {
+                        tick,
+                        events_after: events.len() - index - 1,
+                    })
                 };
             }
         }
@@ -68,7 +79,7 @@ impl TrackEnding {
     pub(crate) fn final_tick(self) -> Option<u32> {
         match self {
             Self::Final { tick, .. } => Some(tick),
-            Self::Premature { .. } | Self::Missing { .. } => None,
+            Self::Premature(_) | Self::Missing { .. } => None,
         }
     }
 }
@@ -81,7 +92,8 @@ pub(crate) fn invalid_track_ends<'a>(take: &'a Smf<'_>) -> impl Iterator<Item = 
         .enumerate()
         .filter_map(|(track, events)| match TrackEnding::read(events) {
             TrackEnding::Final { .. } => None,
-            TrackEnding::Premature { tick } | TrackEnding::Missing { tick } => Some((track, tick)),
+            TrackEnding::Premature(PrematureTrackEnd { tick, .. })
+            | TrackEnding::Missing { tick } => Some((track, tick)),
         })
 }
 

@@ -9,7 +9,7 @@
 
 use crate::controller::FIRST_CHANNEL_MODE;
 use crate::note::{Note, NoteId};
-use crate::track::TrackEnding;
+use crate::track::{PrematureTrackEnd, TrackEnding};
 use midly::{MetaMessage, MidiMessage, TrackEventKind};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -50,6 +50,8 @@ pub enum Uncompared {
     TrackName,
     /// Changed absolute track ends with space after the last event on at least one side (#134).
     EndOfTrack,
+    /// Tracks with events after their first End-of-Track (#134).
+    PrematureEndOfTrack,
     /// Every other meta event, and escaped bytes.
     Other,
     /// Shared-timeline readings omitted when either Take has independent sequences (#138).
@@ -115,6 +117,13 @@ pub enum NotComparedLocation {
         before_tick: Option<u32>,
         after_tick: Option<u32>,
     },
+    PrematureEndOfTrack {
+        track: usize,
+        before_track_names: Arc<[String]>,
+        after_track_names: Arc<[String]>,
+        before: Option<PrematureTrackEnd>,
+        after: Option<PrematureTrackEnd>,
+    },
     /// Format, track count and local sequence endpoints. The reported track numbers
     /// have different written Time Signature, Tempo or channel-state statements.
     IndependentSequences {
@@ -171,7 +180,7 @@ pub enum ReleaseMessage {
 pub enum Counted {
     /// How many events of the kind each Take holds. For `HeldKeyOrder` and
     /// `DamperLift`, counts written sites. For `EndOfTrack`, counts valid ends
-    /// after their track's last event.
+    /// after their track's last event. For `PrematureEndOfTrack`, counts tracks.
     Events { before: usize, after: usize },
     /// How many matched notes differ in it: `ReleaseVelocity`, which is read
     /// through the notes rather than as events.
@@ -369,9 +378,14 @@ pub(crate) fn not_compared(
     }
 
     let mut written_locations = BTreeMap::<_, Vec<_>>::new();
-    if let Some((count, locations)) = track_end_locations(before_smf, after_smf, &mut names_at) {
-        found.insert(Uncompared::EndOfTrack, count);
-        written_locations.insert(Uncompared::EndOfTrack, locations);
+    for NotCompared {
+        kind,
+        count,
+        locations,
+    } in track_end_disclosures(before_smf, after_smf, &mut names_at)
+    {
+        found.insert(kind, count);
+        written_locations.insert(kind, locations);
     }
     if let Some((count, locations)) = damper_lift_locations(
         before_smf,
@@ -468,13 +482,15 @@ pub(crate) fn not_compared(
         .collect()
 }
 
-fn track_end_locations(
+fn track_end_disclosures(
     before_smf: &midly::Smf<'_>,
     after_smf: &midly::Smf<'_>,
     names_at: &mut impl FnMut(usize) -> [Arc<[String]>; 2],
-) -> Option<(Counted, Vec<NotComparedLocation>)> {
-    let mut locations = Vec::new();
-    let mut counts = [0, 0];
+) -> impl Iterator<Item = NotCompared> {
+    let mut moved_ends = Vec::new();
+    let mut premature_ends = Vec::new();
+    let mut trailing_counts = [0, 0];
+    let mut premature_counts = [0, 0];
     for track in 0..before_smf.tracks.len().max(after_smf.tracks.len()) {
         let endings = [before_smf, after_smf].map(|smf| {
             smf.tracks
@@ -484,8 +500,27 @@ fn track_end_locations(
         let trailing = endings.map(|ending| {
             matches!(ending, Some(TrackEnding::Final { tick, last_event_tick }) if tick > last_event_tick)
         });
-        for (count, trailing) in counts.iter_mut().zip(trailing) {
+        for (count, trailing) in trailing_counts.iter_mut().zip(trailing) {
             *count += usize::from(trailing);
+        }
+        let premature = endings.map(|ending| match ending {
+            Some(TrackEnding::Premature(fault)) => Some(fault),
+            _ => None,
+        });
+        if premature.iter().any(Option::is_some) {
+            for (count, fault) in premature_counts.iter_mut().zip(premature) {
+                *count += usize::from(fault.is_some());
+            }
+            let [before, after] = premature;
+            let [before_track_names, after_track_names] = names_at(track);
+            premature_ends.push(NotComparedLocation::PrematureEndOfTrack {
+                track,
+                before_track_names,
+                after_track_names,
+                before,
+                after,
+            });
+            continue;
         }
         let [before_tick, after_tick] =
             endings.map(|ending| ending.and_then(TrackEnding::final_tick));
@@ -497,7 +532,7 @@ fn track_end_locations(
                 .all(|ending| ending.is_none_or(|end| end.final_tick().is_some()))
         {
             let [before_track_names, after_track_names] = names_at(track);
-            locations.push(NotComparedLocation::EndOfTrack {
+            moved_ends.push(NotComparedLocation::EndOfTrack {
                 track,
                 before_track_names,
                 after_track_names,
@@ -506,8 +541,21 @@ fn track_end_locations(
             });
         }
     }
-    let [before, after] = counts;
-    (!locations.is_empty()).then_some((Counted::Events { before, after }, locations))
+    [
+        (Uncompared::EndOfTrack, trailing_counts, moved_ends),
+        (
+            Uncompared::PrematureEndOfTrack,
+            premature_counts,
+            premature_ends,
+        ),
+    ]
+    .into_iter()
+    .filter(|(_, _, locations)| !locations.is_empty())
+    .map(|(kind, [before, after], locations)| NotCompared {
+        kind,
+        count: Counted::Events { before, after },
+        locations,
+    })
 }
 
 fn damper_lift_locations(

@@ -288,6 +288,9 @@ fn example(kind: &str) -> Option<Example> {
             let (tick, _) = tracks[0].last_mut().expect("track 0 has an end");
             *tick += 480;
         }),
+        "premature_end_of_track" => example("premature end of track", 0, 1, |tracks| {
+            add(tracks, 0, 0, TrackEventKind::Meta(MetaMessage::EndOfTrack));
+        }),
         // `FF 21 01 00`, a MIDI port, on track 1 at Tick 0.
         "other" => example("other event", 0, 1, |tracks| {
             add(
@@ -410,6 +413,74 @@ fn a_valid_track_end_is_compared_at_its_absolute_tick() {
         assert_eq!(diff["changed"][0]["changes"], json!(["duration"]));
         assert_eq!(diff["not_compared"], json!([]));
     }
+}
+
+#[test]
+fn a_premature_track_end_is_reported_on_each_side_that_writes_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = Path::new(common::FIXTURE);
+    let early_end = |name, tick| {
+        fixture_with(common::FIXTURE, dir.path(), name, |tracks| {
+            add(
+                tracks,
+                2,
+                tick,
+                TrackEventKind::Meta(MetaMessage::EndOfTrack),
+            );
+        })
+    };
+    let at_release = early_end("at-release", 475);
+    let after_release = early_end("after-release", 476);
+    for (before, after, before_tick, after_tick) in [
+        (original, at_release.as_path(), None, Some(475)),
+        (at_release.as_path(), original, Some(475), None),
+        (original, after_release.as_path(), None, Some(476)),
+        (after_release.as_path(), original, Some(476), None),
+        (
+            at_release.as_path(),
+            at_release.as_path(),
+            Some(475),
+            Some(475),
+        ),
+    ] {
+        let diff = diff_json(before.to_str().unwrap(), after);
+        let premature =
+            |tick: Option<u32>| tick.map(|tick| json!({"tick": tick, "events_after": 47}));
+        assert_eq!(
+            diff["not_compared"],
+            json!([{
+                "kind": "premature_end_of_track", "before": usize::from(before_tick.is_some()),
+                "after": usize::from(after_tick.is_some()),
+                "locations": [{"track": 2, "before_track_names": [], "after_track_names": [],
+                    "before": premature(before_tick), "after": premature(after_tick)}]
+            }])
+        );
+        for field in ["added", "removed", "changed"] {
+            assert_eq!(diff[field], json!([]), "{field}");
+        }
+        let human =
+            common::human_output(&["diff", before.to_str().unwrap(), after.to_str().unwrap()]);
+        for (side, tick) in [("before", before_tick), ("after", after_tick)] {
+            if let Some(tick) = tick {
+                assert!(human.contains(&format!("premature end of track on {side} track 2 at Tick {tick} (47 events follow)")), "{human}");
+            }
+        }
+    }
+
+    let cropped = fixture_with(common::FIXTURE, dir.path(), "cropped", |tracks| {
+        tracks[2].retain(|&(tick, _)| tick <= 475);
+        tracks[2].push(track_end(475));
+    });
+    let diff = diff_json(common::FIXTURE, &cropped);
+    assert_eq!(diff["removed"].as_array().unwrap().len(), 23);
+    assert_eq!(
+        diff["not_compared"],
+        json!([{
+            "kind": "end_of_track", "before": 3, "after": 2,
+            "locations": [{"track": 2, "before_track_names": [], "after_track_names": [],
+                "before_tick": 11516, "after_tick": 475}]
+        }])
+    );
 }
 
 fn two_independent_sequences(dir: &Path) -> PathBuf {
