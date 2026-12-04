@@ -3,7 +3,7 @@ use crate::error::{Error, Result};
 use crate::note::{Note, NoteId};
 use crate::reading::{Candidate, Reading, Timeline};
 use crate::take::Take;
-use crate::track::{invalid_track_ends, ChannelState, Placement, Rewrite, Statement};
+use crate::track::{invalid_track_ends, ChannelState, Placement, Rewrite, Stated, Statement};
 use midly::num::{u24, u4, u7};
 use midly::{Format, MetaMessage, MidiMessage, TrackEventKind};
 use serde::{Deserialize, Serialize};
@@ -880,54 +880,8 @@ fn stay_rankable(
         .iter()
         .map(|track| track.stated().collect())
         .collect();
-    let mut statements: BTreeMap<Statement, Vec<_>> = BTreeMap::new();
-    let mut resets: BTreeMap<u8, Vec<_>> = BTreeMap::new();
-    for (track, stated) in final_statements.iter().enumerate() {
-        for (order, state) in stated.iter().enumerate() {
-            let reset = state.statement.state == ChannelState::Controller(RESET_ALL_CONTROLLERS);
-            let candidate = (
-                order,
-                Candidate {
-                    track,
-                    track_names: Vec::new().into(),
-                    tick: state.tick,
-                    value: (!reset).then_some(state.value),
-                },
-            );
-            if reset {
-                resets
-                    .entry(state.statement.channel)
-                    .or_default()
-                    .push(candidate);
-            } else if !matches!(state.statement.state, ChannelState::Controller(number) if number >= FIRST_CHANNEL_MODE)
-            {
-                statements
-                    .entry(state.statement)
-                    .or_default()
-                    .push(candidate);
-            }
-        }
-    }
-    let timelines: BTreeMap<_, _> = statements
-        .into_iter()
-        .map(|(statement, mut values)| {
-            let timeline = if let ChannelState::Controller(number) = statement.state {
-                if crate::rank::resets_controller(number) {
-                    values.extend(
-                        resets
-                            .get(&statement.channel)
-                            .into_iter()
-                            .flatten()
-                            .cloned(),
-                    );
-                }
-                crate::controller::timeline(&crate::controller::ordered_effects(values))
-            } else {
-                Timeline::read(values.into_iter().map(|(_, candidate)| candidate))
-            };
-            (statement, timeline)
-        })
-        .collect();
+    let timelines = channel_timelines(&final_statements);
+    let source_timelines = std::cell::OnceCell::new();
     for (stating, track) in tracks.iter().enumerate() {
         for (tick, statement) in track.affected_states() {
             if named(stating, statement.channel, tick) {
@@ -949,6 +903,33 @@ fn stay_rankable(
                 .iter()
                 .filter(|candidate| candidate.value != own.value)
             {
+                if matches!(statement.state, ChannelState::Controller(_)) {
+                    let source_timelines = source_timelines.get_or_init(|| {
+                        let source: Vec<_> = source
+                            .tracks
+                            .iter()
+                            .map(|events| {
+                                let mut tick = 0;
+                                events
+                                    .iter()
+                                    .filter_map(|event| {
+                                        tick += event.delta.as_int();
+                                        Stated::at(tick, &event.kind, false)
+                                    })
+                                    .collect()
+                            })
+                            .collect();
+                        channel_timelines(&source)
+                    });
+                    if let Some((_, Reading::Indeterminate { candidates })) = source_timelines
+                        .get(&statement)
+                        .and_then(|timeline| timeline.moment_at(tick))
+                    {
+                        if candidates.contains(own) && candidates.contains(other) {
+                            continue;
+                        }
+                    }
+                }
                 if own.value.is_none() || other.value.is_none() {
                     conflict(Error::ControllerUnrankedAgainstReset {
                         stating,
@@ -1025,13 +1006,66 @@ fn stay_rankable(
                     report(state.statement.state.named())?;
                 }
                 // A note can land on a carried Bend without editing it (#42).
-                if elsewhere.states_bend_at(note.channel, note.tick) {
+                if note.source_tick != Some(note.tick)
+                    && elsewhere.states_bend_at(note.channel, note.tick)
+                {
                     report("bend".to_string())?;
                 }
             }
         }
     }
     Ok(())
+}
+
+fn channel_timelines(by_track: &[Vec<Stated>]) -> BTreeMap<Statement, Timeline<Option<u8>>> {
+    let mut statements: BTreeMap<Statement, Vec<_>> = BTreeMap::new();
+    let mut resets: BTreeMap<u8, Vec<_>> = BTreeMap::new();
+    for (track, stated) in by_track.iter().enumerate() {
+        for (order, state) in stated.iter().enumerate() {
+            let reset = state.statement.state == ChannelState::Controller(RESET_ALL_CONTROLLERS);
+            let candidate = (
+                order,
+                Candidate {
+                    track,
+                    track_names: Vec::new().into(),
+                    tick: state.tick,
+                    value: (!reset).then_some(state.value),
+                },
+            );
+            if reset {
+                resets
+                    .entry(state.statement.channel)
+                    .or_default()
+                    .push(candidate);
+            } else if !matches!(state.statement.state, ChannelState::Controller(number) if number >= FIRST_CHANNEL_MODE)
+            {
+                statements
+                    .entry(state.statement)
+                    .or_default()
+                    .push(candidate);
+            }
+        }
+    }
+    statements
+        .into_iter()
+        .map(|(statement, mut values)| {
+            let timeline = if let ChannelState::Controller(number) = statement.state {
+                if crate::rank::resets_controller(number) {
+                    values.extend(
+                        resets
+                            .get(&statement.channel)
+                            .into_iter()
+                            .flatten()
+                            .cloned(),
+                    );
+                }
+                crate::controller::timeline(&crate::controller::ordered_effects(values))
+            } else {
+                Timeline::read(values.into_iter().map(|(_, candidate)| candidate))
+            };
+            (statement, timeline)
+        })
+        .collect()
 }
 
 /// One change, applied to the track the note it names is on.
@@ -1044,8 +1078,7 @@ fn change_note(track: &mut Rewrite, change: Change, note: &Note) -> Result<()> {
     }
     let lost = || Error::NoteEventsLost(note.id.to_string());
 
-    /// A note's two events, paired with which end of it each one is — the
-    /// pairing `Change::Transpose` and `Change::Move` both re-place by.
+    /// A note's two events, with the placement for each when it moves.
     fn both_events(note: &Note) -> [(usize, Placement); 2] {
         [
             (note.on_event, Placement::Strike),
@@ -1078,12 +1111,12 @@ fn change_note(track: &mut Rewrite, change: Change, note: &Note) -> Result<()> {
                     semitones,
                     landed,
                 })?;
-            // Re-place both events only when the pitch changes. #112.
             if pitch != current_pitch {
-                for (index, placement) in both_events(note) {
-                    track.set_key(index, pitch).ok_or_else(lost)?;
-                    track.place_again(index, placement);
-                }
+                track.set_key(note.on_event, pitch).ok_or_else(lost)?;
+                track.set_key(note.off_event, pitch).ok_or_else(lost)?;
+                // A strike enters a different occurrence address. Its release
+                // keeps the written place at the same Tick (#143).
+                track.place_again(note.on_event, Placement::Strike);
             }
         }
 
@@ -1386,6 +1419,9 @@ fn change_controller(
                 delta_ticks,
                 landed,
             })?;
+            if moved == from {
+                return Ok(());
+            }
             // The destination first, so that a move onto an address already
             // holding this Controller leaves the mover in force rather than
             // under it. Found before the mover is placed, or it would find the

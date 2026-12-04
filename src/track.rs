@@ -459,14 +459,9 @@ impl<'a> Rewrite<'a> {
     pub(crate) fn stated(&self) -> impl Iterator<Item = Stated> + '_ {
         let mut slots: Vec<_> = self.slots.iter().filter(|slot| slot.alive).collect();
         slots.sort_by_key(|slot| (slot.tick, slot.rank));
-        slots.into_iter().filter_map(|slot| {
-            Some(Stated {
-                tick: slot.tick,
-                statement: stated_by(&slot.kind)?,
-                value: valued(&slot.kind)?,
-                written: slot.written.is_some(),
-            })
-        })
+        slots
+            .into_iter()
+            .filter_map(|slot| Stated::at(slot.tick, &slot.kind, slot.written.is_some()))
     }
 
     /// Value addresses whose final role may have changed, including a removed
@@ -534,6 +529,7 @@ impl<'a> Rewrite<'a> {
                 Some(Struck {
                     tick: slot.tick,
                     channel: striking_channel(&slot.kind)?,
+                    source_tick: slot.source_tick,
                     written: slot.written.is_some(),
                 })
             })
@@ -1153,10 +1149,22 @@ pub(crate) struct Stated {
     pub(crate) written: bool,
 }
 
+impl Stated {
+    pub(crate) fn at(tick: u32, event: &TrackEventKind<'_>, written: bool) -> Option<Self> {
+        Some(Self {
+            tick,
+            statement: stated_by(event)?,
+            value: valued(event)?,
+            written,
+        })
+    }
+}
+
 /// One strike, seen from outside its own track. See `struck_notes`.
 pub(crate) struct Struck {
     pub(crate) tick: u32,
     pub(crate) channel: u8,
+    pub(crate) source_tick: Option<u32>,
     pub(crate) written: bool,
 }
 

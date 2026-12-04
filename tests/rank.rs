@@ -1833,8 +1833,8 @@ fn apply_resolves_carried_strikes_after_a_later_edit_vacates_the_pitch() {
             strike(0, 61),
             cut,
             strike(0, 62),
-            release(60, 62),
             release(60, 61),
+            release(60, 62),
         ],
     );
     let transpose = |id| json!({"kind": "transpose_note", "id": id, "semitones": 1});
@@ -1871,8 +1871,8 @@ fn placing_a_program_between_strike_edits_can_require_two_edit_sets() {
             strike(0, 61),
             cut,
             strike(0, 62),
-            release(60, 62),
             release(60, 61),
+            release(60, 62),
         ],
     );
     let transpose = |id| json!({"kind": "transpose_note", "id": id, "semitones": 1});

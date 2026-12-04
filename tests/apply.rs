@@ -2247,3 +2247,122 @@ fn newly_coincident_releases_across_tracks_cannot_change_messages_by_merge_order
         }
     }
 }
+
+#[test]
+fn a_zero_controller_move_preserves_its_place_after_the_program() {
+    use common::{build_state_tracks, control_change, program_change, release, strike};
+
+    let dir = tempfile::tempdir().unwrap();
+    let named = |name: &str| dir.path().join(format!("{name}.mid"));
+    let tail = [strike(600, 60), release(720, 60)];
+    let source = build_state_tracks(
+        &named("source"),
+        &[vec![program_change(480, 7), control_change(480, 0, 1)]
+            .into_iter()
+            .chain(tail)
+            .collect()],
+    );
+    let moved = build_state_tracks(
+        &named("moved"),
+        &[vec![control_change(479, 0, 1), program_change(480, 7)]
+            .into_iter()
+            .chain(tail)
+            .collect()],
+    );
+    for (delta, expected) in [(0, &source), (-1, &moved)] {
+        let request = format!(
+            r#"{{"kind":"move_controller","track":0,"channel":0,"controller":0,"tick":480,"delta_ticks":{delta}}}"#
+        );
+        let actual = common::apply_state_case(&source, &request, &[], true);
+        assert_eq!(event_stream(&actual), event_stream(expected));
+    }
+}
+
+#[test]
+fn transposing_a_note_keeps_the_release_after_the_damper() {
+    use common::{build_state_tracks, control_change, release, strike};
+
+    let dir = tempfile::tempdir().unwrap();
+    for pedal_tick in [479, 480] {
+        let events = |pitch| {
+            vec![
+                strike(120, pitch),
+                control_change(pedal_tick, 64, 122),
+                release(480, pitch),
+                strike(480, 57),
+                release(600, 57),
+                control_change(720, 64, 0),
+            ]
+        };
+        let source = build_state_tracks(&dir.path().join("source.mid"), &[events(62)]);
+        let expected = build_state_tracks(&dir.path().join("expected.mid"), &[events(63)]);
+        let actual = common::apply_state_case(
+            &source,
+            r#"{"kind":"transpose_note","id":"t0:c0:p62:s120:n0","semitones":1}"#,
+            &[],
+            true,
+        );
+        assert_eq!(event_stream(&actual), event_stream(&expected));
+    }
+}
+
+#[test]
+fn a_controller_pair_already_in_the_source_survives_a_restatement() {
+    use common::{build_state_tracks, control_change, release, strike};
+
+    let dir = tempfile::tempdir().unwrap();
+    let source = |first| {
+        build_state_tracks(
+            &dir.path().join("controllers.mid"),
+            &[
+                vec![control_change(240, 11, first)],
+                vec![
+                    control_change(240, 11, 90),
+                    strike(480, 60),
+                    release(600, 60),
+                ],
+            ],
+        )
+    };
+    let set = |value| {
+        format!(
+            r#"{{"kind":"set_controller","track":0,"channel":0,"controller":11,"tick":240,"value":{value}}}"#
+        )
+    };
+    let input = source(30);
+    for edits in [set(30), format!("{}, {}", set(40), set(30))] {
+        let output = common::apply_state_case(&input, &edits, &[], true);
+        assert_eq!(event_stream(&output), event_stream(&input));
+        std::fs::remove_file(output).unwrap();
+    }
+    common::apply_state_case(&input, &set(40), &[], false);
+    let output = common::apply_state_case(&input, &set(90), &[], true);
+    assert_eq!(event_stream(&output), event_stream(&source(90)));
+    std::fs::remove_file(output).unwrap();
+    common::apply_state_case(&source(90), &set(30), &[], false);
+}
+
+#[test]
+fn a_strike_returning_to_its_tick_keeps_a_carried_bend_relation() {
+    use common::{build_state_tracks, pitch_bend, release, strike};
+
+    let dir = tempfile::tempdir().unwrap();
+    let source = |at| {
+        build_state_tracks(
+            &dir.path().join("bend.mid"),
+            &[
+                vec![pitch_bend(480, -4096)],
+                vec![strike(at, 60), release(960, 60)],
+            ],
+        )
+    };
+    let moved = |at, delta| {
+        format!(r#"{{"kind":"move_note","id":"t1:c0:p60:s{at}:n0","delta_ticks":{delta}}}"#)
+    };
+    let input = source(480);
+    let edits = format!("{}, {}", moved(480, 1), moved(480, -1));
+    let output = common::apply_state_case(&input, &edits, &[], true);
+    assert_eq!(event_stream(&output), event_stream(&input));
+    std::fs::remove_file(output).unwrap();
+    common::apply_state_case(&source(479), &moved(479, 1), &[], false);
+}
