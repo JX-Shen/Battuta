@@ -1779,6 +1779,27 @@ pub fn not_compared(track_names: TrackNames, kinds: &[battuta::NotCompared]) -> 
                 write!(disclosure, "\n  damper lift on {named} at Tick {tick}, channel {channel} ends notes (before {}, after {})", ended(before_notes), ended(after_notes))
                      .expect("writing to a string cannot fail");
             }
+            NotComparedLocation::EndOfTrack {
+                track,
+                before_track_names,
+                after_track_names,
+                before_tick,
+                after_tick,
+            } => {
+                let named =
+                    track_in_both(*track, before_track_names, after_track_names, track_names);
+                let tick = |value: Option<u32>| match value {
+                    Some(tick) => format!("Tick {tick}"),
+                    None => "absent".to_string(),
+                };
+                write!(
+                    disclosure,
+                    "\n  end of track on {named} (before {}, after {})",
+                    tick(*before_tick),
+                    tick(*after_tick)
+                )
+                .expect("writing to a string cannot fail");
+            }
             NotComparedLocation::WrittenOrder {
                 kind,
                 track,

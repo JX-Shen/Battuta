@@ -9,6 +9,7 @@
 
 use crate::controller::FIRST_CHANNEL_MODE;
 use crate::note::{Note, NoteId};
+use crate::track::TrackEnding;
 use midly::{MetaMessage, MidiMessage, TrackEventKind};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -47,7 +48,7 @@ pub enum Uncompared {
     /// Every text meta event that is not a lyric or a track name.
     Text,
     TrackName,
-    /// Where a track ends, where that is later than the last event in it.
+    /// Changed absolute track ends with space after the last event on at least one side (#134).
     EndOfTrack,
     /// Every other meta event, and escaped bytes.
     Other,
@@ -107,6 +108,13 @@ pub enum NotComparedLocation {
         before_notes: Vec<NoteId>,
         after_notes: Vec<NoteId>,
     },
+    EndOfTrack {
+        track: usize,
+        before_track_names: Arc<[String]>,
+        after_track_names: Arc<[String]>,
+        before_tick: Option<u32>,
+        after_tick: Option<u32>,
+    },
     /// Format, track count and local sequence endpoints. The reported track numbers
     /// have different written Time Signature, Tempo or channel-state statements.
     IndependentSequences {
@@ -162,7 +170,8 @@ pub enum ReleaseMessage {
 #[serde(untagged)]
 pub enum Counted {
     /// How many events of the kind each Take holds. For `HeldKeyOrder` and
-    /// `DamperLift`, counts written sites.
+    /// `DamperLift`, counts written sites. For `EndOfTrack`, counts valid ends
+    /// after their track's last event.
     Events { before: usize, after: usize },
     /// How many matched notes differ in it: `ReleaseVelocity`, which is read
     /// through the notes rather than as events.
@@ -360,6 +369,10 @@ pub(crate) fn not_compared(
     }
 
     let mut written_locations = BTreeMap::<_, Vec<_>>::new();
+    if let Some((count, locations)) = track_end_locations(before_smf, after_smf, &mut names_at) {
+        found.insert(Uncompared::EndOfTrack, count);
+        written_locations.insert(Uncompared::EndOfTrack, locations);
+    }
     if let Some((count, locations)) = damper_lift_locations(
         before_smf,
         after_smf,
@@ -453,6 +466,48 @@ pub(crate) fn not_compared(
             },
         })
         .collect()
+}
+
+fn track_end_locations(
+    before_smf: &midly::Smf<'_>,
+    after_smf: &midly::Smf<'_>,
+    names_at: &mut impl FnMut(usize) -> [Arc<[String]>; 2],
+) -> Option<(Counted, Vec<NotComparedLocation>)> {
+    let mut locations = Vec::new();
+    let mut counts = [0, 0];
+    for track in 0..before_smf.tracks.len().max(after_smf.tracks.len()) {
+        let endings = [before_smf, after_smf].map(|smf| {
+            smf.tracks
+                .get(track)
+                .map(|events| TrackEnding::read(events))
+        });
+        let trailing = endings.map(|ending| {
+            matches!(ending, Some(TrackEnding::Final { tick, last_event_tick }) if tick > last_event_tick)
+        });
+        for (count, trailing) in counts.iter_mut().zip(trailing) {
+            *count += usize::from(trailing);
+        }
+        let [before_tick, after_tick] =
+            endings.map(|ending| ending.and_then(TrackEnding::final_tick));
+        // Compare valid ends by absolute Tick (#134). An absent track has no end.
+        if trailing.contains(&true)
+            && before_tick != after_tick
+            && endings
+                .iter()
+                .all(|ending| ending.is_none_or(|end| end.final_tick().is_some()))
+        {
+            let [before_track_names, after_track_names] = names_at(track);
+            locations.push(NotComparedLocation::EndOfTrack {
+                track,
+                before_track_names,
+                after_track_names,
+                before_tick,
+                after_tick,
+            });
+        }
+    }
+    let [before, after] = counts;
+    (!locations.is_empty()).then_some((Counted::Events { before, after }, locations))
 }
 
 fn damper_lift_locations(
@@ -596,9 +651,8 @@ fn written_sequences<'a>(events: &[midly::TrackEvent<'a>]) -> WrittenSequences<'
 /// How many of each event, by track and Tick, of each kind not compared.
 type Events<'a> = HashMap<(usize, u32, TrackEventKind<'a>), usize>;
 
-/// Every event of a kind `diff` does not compare, counted by track, Tick and
-/// content. An end of track counts only where it falls after the event before
-/// it — #62.
+/// Events of a kind `diff` does not compare, counted by track, Tick and content.
+/// Track ends are read separately (#134).
 fn events<'a>(smf: &midly::Smf<'a>, notes: &[Note]) -> HashMap<Uncompared, Events<'a>> {
     let paired_releases: HashSet<_> = notes
         .iter()
@@ -608,8 +662,7 @@ fn events<'a>(smf: &midly::Smf<'a>, notes: &[Note]) -> HashMap<Uncompared, Event
     for (track, events) in smf.tracks.iter().enumerate() {
         let mut tick = 0u32;
         for (index, event) in events.iter().enumerate() {
-            let delta = event.delta.as_int();
-            tick += delta;
+            tick += event.delta.as_int();
             let release = matches!(
                 event.kind,
                 TrackEventKind::Midi { message, .. } if release_message(message).is_some()
@@ -620,7 +673,7 @@ fn events<'a>(smf: &midly::Smf<'a>, notes: &[Note]) -> HashMap<Uncompared, Event
                 uncompared(&event.kind)
             };
             if let Some(kind) = kind {
-                if kind == Uncompared::EndOfTrack && delta == 0 {
+                if kind == Uncompared::EndOfTrack {
                     continue;
                 }
                 *found

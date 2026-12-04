@@ -315,17 +315,17 @@ pub(crate) fn sequence_ends(
     smf: &Smf<'_>,
     truncated: Option<&Truncated>,
 ) -> Vec<IndependentSequence> {
-    let mut invalid = crate::track::invalid_track_ends(smf).peekable();
     let cut = truncated.and_then(|fragment| fragment.truncated_track.map(|track| track.track));
     smf.tracks
         .iter()
         .enumerate()
-        .map(|(sequence, track)| {
-            let invalid_end = invalid.next_if(|&(index, _)| index == sequence).is_some();
-            IndependentSequence {
-                sequence,
-                end_tick: (!invalid_end && cut != Some(sequence)).then(|| track_length(track)),
-            }
+        .map(|(sequence, track)| IndependentSequence {
+            sequence,
+            end_tick: if cut == Some(sequence) {
+                None
+            } else {
+                crate::track::TrackEnding::read(track).final_tick()
+            },
         })
         .collect()
 }

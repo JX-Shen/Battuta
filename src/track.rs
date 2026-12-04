@@ -38,21 +38,50 @@ use midly::num::{u24, u28, u7};
 use midly::{MetaMessage, MidiMessage, Smf, TrackEvent, TrackEventKind};
 use std::collections::BTreeSet;
 
+#[derive(Clone, Copy)]
+pub(crate) enum TrackEnding {
+    Final { tick: u32, last_event_tick: u32 },
+    Premature { tick: u32 },
+    Missing { tick: u32 },
+}
+
+impl TrackEnding {
+    pub(crate) fn read(events: &[TrackEvent<'_>]) -> Self {
+        let mut tick = 0;
+        for (index, event) in events.iter().enumerate() {
+            let last_event_tick = tick;
+            tick += event.delta.as_int();
+            if matches!(event.kind, TrackEventKind::Meta(MetaMessage::EndOfTrack)) {
+                return if index + 1 == events.len() {
+                    Self::Final {
+                        tick,
+                        last_event_tick,
+                    }
+                } else {
+                    Self::Premature { tick }
+                };
+            }
+        }
+        Self::Missing { tick }
+    }
+
+    pub(crate) fn final_tick(self) -> Option<u32> {
+        match self {
+            Self::Final { tick, .. } => Some(tick),
+            Self::Premature { .. } | Self::Missing { .. } => None,
+        }
+    }
+}
+
 /// Locate an invalid track end at the first nonfinal End-of-Track, or the
 /// last Tick of a track with no End-of-Track (#86, #94).
 pub(crate) fn invalid_track_ends<'a>(take: &'a Smf<'_>) -> impl Iterator<Item = (usize, u32)> + 'a {
     take.tracks
         .iter()
         .enumerate()
-        .filter_map(|(track, events)| {
-            let mut tick = 0;
-            for (index, event) in events.iter().enumerate() {
-                tick += event.delta.as_int();
-                if matches!(event.kind, TrackEventKind::Meta(MetaMessage::EndOfTrack)) {
-                    return (index + 1 != events.len()).then_some((track, tick));
-                }
-            }
-            Some((track, tick))
+        .filter_map(|(track, events)| match TrackEnding::read(events) {
+            TrackEnding::Final { .. } => None,
+            TrackEnding::Premature { tick } | TrackEnding::Missing { tick } => Some((track, tick)),
         })
 }
 

@@ -91,6 +91,10 @@ fn fixture_with(input: &str, dir: &Path, name: &str, change: impl FnOnce(&mut Tr
         })
         .collect();
     change(&mut tracks);
+    save_take(dir.join(format!("{name}.mid")), smf.header, tracks)
+}
+
+fn save_take(path: PathBuf, header: midly::Header, tracks: Tracks<'_>) -> PathBuf {
     let tracks = tracks
         .into_iter()
         .map(|events| {
@@ -105,13 +109,9 @@ fn fixture_with(input: &str, dir: &Path, name: &str, change: impl FnOnce(&mut Tr
                 .collect()
         })
         .collect();
-    let path = dir.join(format!("{name}.mid"));
-    midly::Smf {
-        header: smf.header,
-        tracks,
-    }
-    .save(&path)
-    .expect("the Take is written");
+    midly::Smf { header, tracks }
+        .save(&path)
+        .expect("the Take is written");
     path
 }
 
@@ -321,6 +321,95 @@ fn diff_json(before: &str, after: &Path) -> Value {
         "--json",
     ]))
     .expect("diff --json is JSON")
+}
+
+fn track_end(tick: u32) -> (u32, TrackEventKind<'static>) {
+    (tick, TrackEventKind::Meta(MetaMessage::EndOfTrack))
+}
+
+#[test]
+fn a_valid_track_end_is_compared_at_its_absolute_tick() {
+    let dir = tempfile::tempdir().unwrap();
+    let take = |name, events| {
+        save_take(
+            dir.path().join(name),
+            midly::Header::new(midly::Format::Parallel, midly::Timing::Metrical(480.into())),
+            vec![events, vec![track_end(160)]],
+        )
+    };
+    let quiet_tail = take("tail.mid", vec![common::tempo(0, 500_000), track_end(80)]);
+    let restated = take(
+        "restated.mid",
+        vec![
+            common::tempo(0, 500_000),
+            common::tempo(80, 500_000),
+            track_end(80),
+        ],
+    );
+    let moved = take(
+        "moved.mid",
+        vec![
+            common::tempo(0, 500_000),
+            common::tempo(100, 500_000),
+            track_end(100),
+        ],
+    );
+    for (before, after) in [
+        (&quiet_tail, &quiet_tail),
+        (&quiet_tail, &restated),
+        (&restated, &quiet_tail),
+    ] {
+        assert_eq!(
+            diff_json(before.to_str().unwrap(), after)["not_compared"],
+            json!([])
+        );
+        assert_eq!(
+            common::human_output(&["diff", before.to_str().unwrap(), after.to_str().unwrap()])
+                .trim(),
+            "no differences"
+        );
+    }
+    for (before, after, old_tick, new_tick, old_count, new_count) in [
+        (&quiet_tail, &moved, 80, 100, 2, 1),
+        (&moved, &quiet_tail, 100, 80, 1, 2),
+    ] {
+        let diff = diff_json(before.to_str().unwrap(), after);
+        assert!(diff["length_ticks"].is_null(), "{diff}");
+        assert_eq!(
+            diff["not_compared"],
+            json!([{
+                "kind": "end_of_track", "before": old_count, "after": new_count,
+                "locations": [{"track": 0, "before_track_names": [], "after_track_names": [],
+                    "before_tick": old_tick, "after_tick": new_tick}]
+            }])
+        );
+        let human =
+            common::human_output(&["diff", before.to_str().unwrap(), after.to_str().unwrap()]);
+        assert!(
+            human.contains(&format!(
+                "end of track on track 0 (before Tick {old_tick}, after Tick {new_tick})"
+            )),
+            "{human}"
+        );
+    }
+
+    let note_ends = |name, end| {
+        take(
+            name,
+            vec![
+                common::strike(10, 60),
+                common::release(end, 60),
+                track_end(end),
+            ],
+        )
+    };
+    let shorter = note_ends("shorter.mid", 20);
+    let longer = note_ends("longer.mid", 30);
+    for (before, after) in [(&shorter, &longer), (&longer, &shorter)] {
+        let diff = diff_json(before.to_str().unwrap(), after);
+        assert_eq!(diff["changed"][0]["changes"], json!(["duration"]));
+        assert_eq!(diff["not_compared"], json!([]));
+    }
 }
 
 fn two_independent_sequences(dir: &Path) -> PathBuf {
