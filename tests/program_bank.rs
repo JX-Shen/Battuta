@@ -528,16 +528,71 @@ fn a_strike_can_read_an_unranked_bank_even_when_its_tick_ends_determinate() {
     );
     let report = difference(&take, &take);
     assert_eq!(report["unranked_program_banks"], json!([]));
-    assert_eq!(
-        report["unranked_program_strikes"],
-        json!([{
-            "at": 100, "channel": 0, "before_note": "t0:c0:p60:s100:n0", "after_note": "t0:c0:p60:s100:n0",
-            "in_before": true, "in_after": true
-        }])
-    );
+    let strikes = report["unranked_program_strikes"].as_array().unwrap();
+    assert_eq!(strikes.len(), 1);
+    let strike = &strikes[0];
+    assert_eq!(strike["at"], 100);
+    assert_eq!(strike["channel"], 0);
+    assert_eq!(strike["before_note"], "t0:c0:p60:s100:n0");
+    assert_eq!(strike["after_note"], strike["before_note"]);
+    assert_eq!(strike["in_before"], true);
+    assert_eq!(strike["in_after"], true);
+    assert_eq!(strike["definite"], false);
+    assert_eq!(strike["before"], strike["after"]);
+    assert_eq!(strike["before"]["bank"]["msb"]["kind"], "indeterminate");
     let human = common::human_output(&["diff", take.to_str().unwrap(), take.to_str().unwrap()]);
     assert!(human.contains("no determinate differences"), "{human}");
     assert!(human.contains("t0:c0:p60:s100:n0"), "{human}");
+}
+
+#[test]
+fn a_strike_reports_a_known_difference_inside_an_unranked_selection() {
+    use common::{build_state_tracks, control_change, program_change, release, strike};
+
+    let dir = tempfile::tempdir().unwrap();
+    let take = |name, bank, programme| {
+        build_state_tracks(
+            &dir.path().join(name),
+            &[
+                vec![
+                    control_change(0, 32, 1),
+                    program_change(0, 5),
+                    control_change(470, 0, bank),
+                    program_change(480, programme),
+                    strike(480, 60),
+                    control_change(480, 0, 0),
+                    control_change(480, 32, 2),
+                    program_change(480, 20),
+                    release(960, 60),
+                ],
+                vec![control_change(480, 32, 2)],
+            ],
+        )
+    };
+    let before = take("before.mid", 0, 5);
+    let different_bank = take("different-bank.mid", 8, 5);
+    let different_program = take("different-program.mid", 0, 6);
+    for (after, bank, programme) in [(&different_bank, 8, 5), (&different_program, 0, 6)] {
+        let report = difference(&before, after);
+        assert_eq!(report["programs"], json!([]));
+        let strike = &report["unranked_program_strikes"][0];
+        assert_eq!(strike["at"], 480);
+        assert_eq!(strike["definite"], true);
+        assert_eq!(strike["before"]["program"], 5);
+        assert_eq!(strike["after"]["program"], programme);
+        assert_eq!(strike["before"]["bank"]["msb"]["value"], 0);
+        assert_eq!(strike["after"]["bank"]["msb"]["value"], bank);
+        let fine = &strike["after"]["bank"]["lsb"];
+        assert_eq!(fine["kind"], "indeterminate");
+        assert_eq!(fine["candidates"][0]["value"], 1);
+        assert_eq!(fine["candidates"][1]["value"], 2);
+
+        let human =
+            common::human_output(&["diff", before.to_str().unwrap(), after.to_str().unwrap()]);
+        assert!(human.contains("program strike differs"), "{human}");
+        assert!(human.contains("LSB indeterminate"), "{human}");
+        assert!(!human.contains("no determinate differences"), "{human}");
+    }
 }
 
 fn events_at_ticks<'a>(

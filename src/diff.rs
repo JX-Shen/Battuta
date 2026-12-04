@@ -422,8 +422,7 @@ pub struct ProgramStrikeDifference {
     pub after: Option<ProgramSelection>,
 }
 
-/// A matched strike whose selection remains unranked despite determinate
-/// continuing selections on both sides (#42, #147).
+/// A matched strike whose own selection leaves part of the comparison open (#42, #147).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
 pub struct UnrankedProgramStrike {
@@ -433,6 +432,28 @@ pub struct UnrankedProgramStrike {
     pub after_note: NoteId,
     pub in_before: bool,
     pub in_after: bool,
+    pub before: Option<ProgramStrikeReading>,
+    pub after: Option<ProgramStrikeReading>,
+    /// Whether the selections differ under every available reading.
+    pub definite: bool,
+}
+
+/// A known Program a strike reads, with the Bank bytes and sources it could read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct ProgramStrikeReading {
+    pub program: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bank: Option<Bank>,
+}
+
+impl ProgramStrikeReading {
+    fn stated((program, bank): (u8, &Bank)) -> Self {
+        Self {
+            program,
+            bank: (!bank.is_unstated()).then(|| bank.clone()),
+        }
+    }
 }
 
 /// One note of the before Take and the note of the after Take it was matched
@@ -509,6 +530,10 @@ impl Diff {
             && self.programs.is_empty()
             && self.program_strikes.is_empty()
             && !self.unranked_program_banks.iter().any(|bank| bank.definite)
+            && !self
+                .unranked_program_strikes
+                .iter()
+                .any(|strike| strike.definite)
             && self.controllers.is_empty()
             && self.parameters.is_empty()
             && !self
@@ -619,7 +644,7 @@ pub fn diff(before: &Take, after: &Take, tolerance: Option<u32>) -> Result<Diff>
     let sequences = crate::uncompared::independent_sequences(&before_smf, &after_smf);
     let shared_timeline = sequences.is_none();
     let contextual_readings =
-        shared_timeline.then(|| [&before_smf, &after_smf].map(crate::rank::ContextReadings::read));
+        shared_timeline.then(|| crate::rank::ContextReadings::read_pair([&before_smf, &after_smf]));
     let parameters = contextual_readings
         .as_ref()
         .map_or_else(Vec::new, |[before, after]| {
@@ -1405,12 +1430,15 @@ fn program_strike_differences(
         if mine.start != theirs.start {
             continue;
         }
-        let before_strike = before.at_strike(mine);
-        let after_strike = after.at_strike(theirs);
-        let before_end = before.at(mine.channel, mine.start);
-        let after_end = after.at(theirs.channel, theirs.start);
-        if let (Some(before), Some(after)) = (before_strike, after_strike) {
-            let continuing = before_strike == before_end && after_strike == after_end;
+        let (before_strike, after_strike) = (before.at_strike(mine), after.at_strike(theirs));
+        let (before_end, after_end) = (
+            before.active_at(mine.channel, mine.start),
+            after.active_at(theirs.channel, theirs.start),
+        );
+        let [before_value, after_value, before_end_value, after_end_value] =
+            [before_strike, after_strike, before_end, after_end].map(|reading| reading.selection());
+        if let (Some(before), Some(after)) = (before_value, after_value) {
+            let continuing = before_value == before_end_value && after_value == after_end_value;
             if before == after || continuing {
                 continue;
             }
@@ -1422,15 +1450,24 @@ fn program_strike_differences(
                 before,
                 after,
             });
-        } else if before_end.is_some() && after_end.is_some() {
-            found.unranked.push(UnrankedProgramStrike {
-                at: mine.start,
-                channel: mine.channel,
-                before_note: mine.id.clone(),
-                after_note: theirs.id.clone(),
-                in_before: before_strike.is_none(),
-                in_after: after_strike.is_none(),
-            });
+        } else {
+            let definite = before_strike.definitely_differs(after_strike);
+            let continuing = before_strike == before_end && after_strike == after_end;
+            if !continuing
+                && (definite || (before_end_value.is_some() && after_end_value.is_some()))
+            {
+                found.unranked.push(UnrankedProgramStrike {
+                    at: mine.start,
+                    channel: mine.channel,
+                    before_note: mine.id.clone(),
+                    after_note: theirs.id.clone(),
+                    in_before: before_value.is_none(),
+                    in_after: after_value.is_none(),
+                    before: before_strike.stated().map(ProgramStrikeReading::stated),
+                    after: after_strike.stated().map(ProgramStrikeReading::stated),
+                    definite,
+                });
+            }
         }
     }
     found

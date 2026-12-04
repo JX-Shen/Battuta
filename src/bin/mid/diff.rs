@@ -507,13 +507,16 @@ fn unranked_state_rows(
     }
     for strike in &diff.unranked_program_strikes {
         // The Rank row already names an unranked Program/strike relation here.
-        if diff.unranked_sites.iter().any(|site| {
-            site.tick == strike.at
-                && site.channel == strike.channel
-                && site.pair == battuta::RankedPairKind::ProgramBeforeStrike
-                && site.in_before == strike.in_before
-                && site.in_after == strike.in_after
-        }) {
+        if strike.before.is_none()
+            && strike.after.is_none()
+            && diff.unranked_sites.iter().any(|site| {
+                site.tick == strike.at
+                    && site.channel == strike.channel
+                    && site.pair == battuta::RankedPairKind::ProgramBeforeStrike
+                    && site.in_before == strike.in_before
+                    && site.in_after == strike.in_after
+            })
+        {
             continue;
         }
         let notes = match (strike.in_before, strike.in_after) {
@@ -528,12 +531,41 @@ fn unranked_state_rows(
             (false, true) => format!("after strike {}", strike.after_note),
             (false, false) => unreachable!("an unranked strike has at least one open reading"),
         };
-        rows.push(vec![
-            "program unranked".to_string(),
+        let mut row = vec![
+            if strike.definite {
+                "program strike differs (partly unranked)"
+            } else {
+                "program unranked"
+            }
+            .to_string(),
             crate::wording::at(readings, strike.at),
             crate::wording::channel(strike.channel),
             notes,
-        ]);
+        ];
+        if strike.before.is_some() || strike.after.is_some() {
+            let side =
+                |reading: Option<&battuta::ProgramStrikeReading>, unranked, names| match reading {
+                    Some(reading) => {
+                        let program =
+                            crate::wording::program(strike.channel, Some(reading.program));
+                        match &reading.bank {
+                            Some(bank) => format!(
+                                "{program}, {}",
+                                crate::wording::bank_reading(readings, names, bank)
+                            ),
+                            None => program,
+                        }
+                    }
+                    None if unranked => "program unranked".to_string(),
+                    None => "program unstated".to_string(),
+                };
+            row.push(format!(
+                "before {}, after {}",
+                side(strike.before.as_ref(), strike.in_before, track_names.before),
+                side(strike.after.as_ref(), strike.in_after, track_names.after)
+            ));
+        }
+        rows.push(row);
     }
     for item in &diff.controller_candidate_differences {
         rows.push(crate::wording::controller_candidate_difference(

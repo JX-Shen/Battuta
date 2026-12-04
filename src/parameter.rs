@@ -605,10 +605,56 @@ pub(crate) struct Analysis {
     outcomes: BTreeMap<Source, Outcome>,
     covered: BTreeSet<Source>,
     unranked: BTreeSet<Source>,
+    unresolved_channels: BTreeSet<u8>,
 }
 
 impl Analysis {
     pub(crate) fn read(smf: &Smf<'_>, through: Option<u32>) -> Self {
+        let analysis = Self::scan(smf, through, &[]);
+        if analysis.unresolved_channels.is_empty() {
+            return analysis;
+        }
+        let addresses = analysis.values.keys().copied().collect::<Vec<_>>();
+        analysis.watch_addresses(smf, through, addresses)
+    }
+
+    pub(crate) fn read_pair(takes: [&Smf<'_>; 2]) -> [Self; 2] {
+        let [before, after] = takes.map(|smf| Self::scan(smf, None, &[]));
+        if before.unresolved_channels.is_empty() && after.unresolved_channels.is_empty() {
+            return [before, after];
+        }
+        let addresses: BTreeSet<_> = before
+            .values
+            .keys()
+            .chain(after.values.keys())
+            .copied()
+            .collect();
+        let [mine, theirs] = takes;
+        [
+            before.watch_addresses(mine, None, addresses.iter().copied()),
+            after.watch_addresses(theirs, None, addresses),
+        ]
+    }
+
+    /// Unresolved data can reach an address before either Take states it (#148).
+    fn watch_addresses(
+        self,
+        smf: &Smf<'_>,
+        through: Option<u32>,
+        addresses: impl IntoIterator<Item = Address>,
+    ) -> Self {
+        let watched: Vec<_> = addresses
+            .into_iter()
+            .filter(|(channel, _)| self.unresolved_channels.contains(channel))
+            .collect();
+        if watched.is_empty() {
+            self
+        } else {
+            Self::scan(smf, through, &watched)
+        }
+    }
+
+    fn scan(smf: &Smf<'_>, through: Option<u32>, watched: &[Address]) -> Self {
         let mut analysis = Self::default();
         let mut moments = BTreeMap::<(u32, u8), Vec<Event>>::new();
         for (track, events) in smf.tracks.iter().enumerate() {
@@ -646,6 +692,7 @@ impl Analysis {
                 if smf.header.format == Format::Sequential {
                     if operation.is_data() {
                         analysis.record_outcome(
+                            channel.as_int(),
                             source,
                             Outcome::unresolved(ParameterTarget::Undeterminable, false),
                         );
@@ -660,9 +707,15 @@ impl Analysis {
         }
 
         let mut channels: [Channel; 16] = std::array::from_fn(|_| Channel::default());
+        for &(channel, parameter) in watched {
+            channels[usize::from(channel)]
+                .values
+                .entry(parameter)
+                .or_default();
+        }
         for ((tick, channel), events) in moments {
             let state = &mut channels[usize::from(channel)];
-            analysis.receive_tick(state, &events);
+            analysis.receive_tick(channel, state, &events);
             for (&parameter, &value) in &state.values {
                 let address = (channel, parameter);
                 if value == Value::default() && !analysis.values.contains_key(&address) {
@@ -680,7 +733,7 @@ impl Analysis {
         analysis
     }
 
-    fn receive_tick(&mut self, state: &mut Channel, events: &[Event]) {
+    fn receive_tick(&mut self, channel: u8, state: &mut Channel, events: &[Event]) {
         let one_track = events
             .first()
             .zip(events.last())
@@ -695,7 +748,7 @@ impl Analysis {
         {
             for &Event { source, operation } in events {
                 if let Some(outcome) = state.receive(operation) {
-                    self.record_outcome(source, outcome);
+                    self.record_outcome(channel, source, outcome);
                 }
             }
         } else if let Some(orders) = Orders::read(state, events) {
@@ -704,10 +757,10 @@ impl Analysis {
                 if let ParameterTarget::Selected { parameter } = outcome.target {
                     outcome.unranked |= orders.conflicts.contains(&parameter);
                 }
-                self.record_outcome(source, outcome);
+                self.record_outcome(channel, source, outcome);
             }
         } else {
-            self.unresolved_tick(state, events);
+            self.unresolved_tick(channel, state, events);
             return;
         }
         for event in events {
@@ -725,8 +778,11 @@ impl Analysis {
         }
     }
 
-    fn record_outcome(&mut self, source: Source, outcome: Outcome) {
+    fn record_outcome(&mut self, channel: u8, source: Source, outcome: Outcome) {
         self.outcomes.insert(source, outcome);
+        if outcome.target == ParameterTarget::Undeterminable {
+            self.unresolved_channels.insert(channel);
+        }
         if outcome.unranked {
             self.unranked.insert(source);
         } else if outcome.covered {
@@ -734,7 +790,8 @@ impl Analysis {
         }
     }
 
-    fn unresolved_tick(&mut self, state: &mut Channel, events: &[Event]) {
+    fn unresolved_tick(&mut self, channel: u8, state: &mut Channel, events: &[Event]) {
+        self.unresolved_channels.insert(channel);
         if events.iter().any(|event| !event.operation.is_data()) {
             state.selection = Selection {
                 current: Active::Unranked,
@@ -755,6 +812,7 @@ impl Analysis {
         }
         for event in events.iter().filter(|event| event.operation.is_data()) {
             self.record_outcome(
+                channel,
                 event.source,
                 Outcome::unresolved(state.selection.target(), true),
             );

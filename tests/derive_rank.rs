@@ -75,6 +75,12 @@ fn contextual_readers_with_the_same_effect_derive_an_empty_rank_equivalent_set()
             control_change(10, 96, 0),
             vec![strike(20, 60), release(30, 60)],
         ),
+        (
+            vec![control_change(0, 101, 127), control_change(0, 100, 127)],
+            control_change(10, 121, 0),
+            control_change(10, 6, 76),
+            vec![strike(20, 60), release(30, 60)],
+        ),
     ];
     let dir = tempfile::tempdir().unwrap();
     for (head, first, second, tail) in cases {
@@ -101,6 +107,62 @@ fn contextual_readers_with_the_same_effect_derive_an_empty_rank_equivalent_set()
                 })
             );
         }
+    }
+}
+
+#[test]
+fn an_equivalent_parameter_order_does_not_add_edits_to_a_velocity_change() {
+    use common::{build_state_tracks, control_change};
+    use midly::{MidiMessage, TrackEventKind};
+
+    let dir = tempfile::tempdir().unwrap();
+    let note = |message| TrackEventKind::Midi {
+        channel: 1.into(),
+        message,
+    };
+    let take = |name, order: [_; 2], velocity: u8| {
+        let events = [
+            control_change(0, 101, 0),
+            control_change(0, 100, 2),
+            control_change(0, 6, 64),
+        ]
+        .into_iter()
+        .chain(order)
+        .chain([
+            (
+                40,
+                note(MidiMessage::NoteOn {
+                    key: 60.into(),
+                    vel: velocity.into(),
+                }),
+            ),
+            (
+                100,
+                note(MidiMessage::NoteOff {
+                    key: 60.into(),
+                    vel: 0.into(),
+                }),
+            ),
+        ])
+        .collect();
+        build_state_tracks(&dir.path().join(name), &[events])
+    };
+    let select = control_change(40, 100, 2);
+    let data = control_change(40, 6, 76);
+    let before = take("before.mid", [select, data], 80);
+    let after = take("after.mid", [data, select], 100);
+    for (a, b, velocity) in [(&before, &after, 100), (&after, &before, 80)] {
+        let edits = dir.path().join("edits.json");
+        let result = derive(a, b, &edits).success();
+        let report: Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
+        assert_eq!(
+            read_edits(&edits),
+            json!({"edits": [{"kind": "set_velocity", "id": "t0:c1:p60:s40:n0", "velocity": velocity}]})
+        );
+        assert_eq!(
+            report["replay"],
+            json!({"kind": "rank_equivalent", "first_difference": {"track": 0, "tick": 40}})
+        );
     }
 }
 

@@ -25,8 +25,8 @@ enum Event {
 // The outer Option is absent wherever the Take settles no selection (#42).
 type Selected = Option<Option<ProgramSelection>>;
 
-#[derive(Clone, Default)]
-enum Active {
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(crate) enum Active {
     #[default]
     Unstated,
     Stated {
@@ -57,7 +57,7 @@ impl Active {
         }
     }
 
-    fn selection(&self) -> Selected {
+    pub(crate) fn selection(&self) -> Selected {
         match self {
             Self::Unstated => Some(None),
             Self::Stated { program, bank } => Some(Some(ProgramSelection {
@@ -67,13 +67,34 @@ impl Active {
             Self::Unranked => None,
         }
     }
+
+    pub(crate) fn stated(&self) -> Option<(u8, &Bank)> {
+        match self {
+            Self::Stated { program, bank } => Some((*program, bank)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn definitely_differs(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Stated { program, bank },
+                Self::Stated {
+                    program: other,
+                    bank: alternate,
+                },
+            ) => program != other || bank.definitely_differs(alternate),
+            (Self::Stated { .. }, Self::Unstated) | (Self::Unstated, Self::Stated { .. }) => true,
+            _ => false,
+        }
+    }
 }
 
 pub(crate) struct ProgramHistory {
     pub(crate) stated: Vec<StatedProgram>,
     continuing: [Vec<Moment>; 16],
     programme_reads: BTreeMap<(usize, usize), ProgramSelection>,
-    strikes: BTreeMap<(usize, usize), Selected>,
+    strikes: BTreeMap<(usize, usize), Active>,
 }
 
 struct Moment {
@@ -201,7 +222,7 @@ impl ProgramHistory {
                             }
                             Event::Strike(index) => {
                                 let reading = site.active(ProgramUse::Strike(position), earlier);
-                                strikes.insert((track, index), reading.selection());
+                                strikes.insert((track, index), reading);
                             }
                             Event::Bank { .. } | Event::SystemOn => {}
                         }
@@ -237,7 +258,7 @@ impl ProgramHistory {
         }
     }
 
-    fn active_at(&self, channel: u8, tick: u32) -> &Active {
+    pub(crate) fn active_at(&self, channel: u8, tick: u32) -> &Active {
         let moments = &self.continuing[usize::from(channel)];
         let index = moments.partition_point(|moment| moment.tick <= tick);
         index
@@ -266,10 +287,6 @@ impl ProgramHistory {
         self.programme_reads.get(&(track, event)).copied()
     }
 
-    pub(crate) fn at(&self, channel: u8, tick: u32) -> Selected {
-        self.active_at(channel, tick).selection()
-    }
-
     pub(crate) fn bank_at(&self, channel: u8, tick: u32) -> Option<&Bank> {
         match self.active_at(channel, tick) {
             Active::Stated { bank, .. } if !bank.is_unstated() => Some(bank),
@@ -277,8 +294,8 @@ impl ProgramHistory {
         }
     }
 
-    pub(crate) fn at_strike(&self, note: &Note) -> Selected {
-        self.read_strike(note.track, note.on_event, note.channel, note.start)
+    pub(crate) fn at_strike(&self, note: &Note) -> &Active {
+        self.strike_state(note.track, note.on_event, note.channel, note.start)
     }
 
     pub(crate) fn read_strike(
@@ -288,10 +305,13 @@ impl ProgramHistory {
         channel: u8,
         tick: u32,
     ) -> Selected {
+        self.strike_state(track, event, channel, tick).selection()
+    }
+
+    fn strike_state(&self, track: usize, event: usize, channel: u8, tick: u32) -> &Active {
         self.strikes
             .get(&(track, event))
-            .copied()
-            .unwrap_or_else(|| self.at(channel, tick))
+            .unwrap_or_else(|| self.active_at(channel, tick))
     }
 
     pub(crate) fn unranked_bank_sources(&self, sites: &mut BTreeSet<(usize, u32, u8, u8)>) {

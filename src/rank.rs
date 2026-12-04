@@ -1405,11 +1405,12 @@ pub(crate) struct ContextReadings {
 }
 
 impl ContextReadings {
-    pub(crate) fn read(smf: &midly::Smf<'_>) -> Self {
-        Self {
+    pub(crate) fn read_pair(takes: [&midly::Smf<'_>; 2]) -> [Self; 2] {
+        let [before, after] = ParameterAnalysis::read_pair(takes);
+        [(takes[0], before), (takes[1], after)].map(|(smf, parameters)| Self {
             programs: ProgramHistory::read(smf, true),
-            parameters: ParameterAnalysis::read(smf, None),
-        }
+            parameters,
+        })
     }
 
     fn meaning(&self, reader: ContextualReader) -> Option<ReaderMeaning> {
@@ -1431,10 +1432,11 @@ impl ContextReadings {
                 .read_strike(track, index, channel, tick)
                 .flatten()
                 .map(ReaderMeaning::Program),
-            RankedPairKind::ParameterSelectBeforeData => self
-                .parameters
-                .effect(track, index)
-                .map(ReaderMeaning::Parameter),
+            RankedPairKind::ParameterSelectBeforeData | RankedPairKind::ControllerResetAndData => {
+                self.parameters
+                    .effect(track, index)
+                    .map(ReaderMeaning::Parameter)
+            }
             _ => None,
         }
     }
@@ -1494,6 +1496,7 @@ impl RankedPairKind {
             Self::BankSelectBeforeProgram
                 | Self::ProgramBeforeStrike
                 | Self::ParameterSelectBeforeData
+                | Self::ControllerResetAndData
         )
     }
 }

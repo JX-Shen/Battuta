@@ -1439,7 +1439,7 @@ fn rank_changes(
 ) -> (BTreeMap<ChannelAddress, ChannelCorrection>, Vec<NewOrder>) {
     let mut corrections = BTreeMap::new();
     let mut refusals = Vec::new();
-    let readings = LazyCell::new(|| [before, after].map(ContextReadings::read));
+    let readings = LazyCell::new(|| ContextReadings::read_pair([before, after]));
     for (track, (source, target)) in before.tracks.iter().zip(&after.tracks).enumerate() {
         for (tick, [mine, theirs]) in event_sites(source, target, |_, _, _, _| true) {
             let (old_events, new_events) = (mine.events.as_slice(), theirs.events.as_slice());
@@ -1462,15 +1462,8 @@ fn rank_changes(
             );
             let (source_positions, old) = departures(old_events);
             let (target_positions, new) = departures(new_events);
-            let same_payloads = LazyCell::new(|| {
-                old_events.len() == new_events.len()
-                    && event_counts(old_events, new_events)
-                        .values()
-                        .all(|(old, new)| old == new)
-            });
             let equivalent = |departure: &Departure| {
                 departure.0.has_contextual_reader()
-                    && *same_payloads
                     && departure_positions(departure, [&source_positions, &target_positions])
                         .is_some_and(|positions| {
                             equivalent_departure(
@@ -1944,7 +1937,7 @@ fn event_differences(
     mut controller_out_of_order: impl FnMut(usize, u32, Statement),
 ) -> Vec<UnreachableDifference> {
     let mut differences = Vec::new();
-    let readings = LazyCell::new(|| [before, after].map(ContextReadings::read));
+    let readings = LazyCell::new(|| ContextReadings::read_pair([before, after]));
     for (track, (source, target)) in before.tracks.iter().zip(&after.tracks).enumerate() {
         for (tick, [mine, theirs]) in event_sites(source, target, |source, index, tick, event| {
             include(source, track, index, tick, event)

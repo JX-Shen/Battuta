@@ -259,6 +259,31 @@ fn a_same_tick_selector_can_swap_with_data_that_writes_to_the_same_parameter() {
 }
 
 #[test]
+fn a_reset_can_swap_with_data_that_has_no_selected_parameter_on_either_side() {
+    use common::{build_state_tracks, control_change};
+
+    let dir = tempfile::tempdir().unwrap();
+    let take = |name, pair: [_; 2]| {
+        let events = [control_change(0, 101, 127), control_change(0, 100, 127)]
+            .into_iter()
+            .chain(pair)
+            .collect();
+        build_state_tracks(&dir.path().join(name), &[events])
+    };
+    let reset = control_change(40, 121, 0);
+    let data = control_change(40, 6, 76);
+    let before = take("reset-first.mid", [reset, data]);
+    let after = take("data-first.mid", [data, reset]);
+    for (a, b) in [(&before, &after), (&after, &before)] {
+        assert_eq!(diff(a, b)["rank_disagreements"], json!([]));
+        assert_eq!(
+            common::human_output(&["diff", a.to_str().unwrap(), b.to_str().unwrap()]),
+            "no differences\n"
+        );
+    }
+}
+
+#[test]
 fn same_tick_reselection_to_a_different_recipient_keeps_the_order_comparison() {
     use common::{build_state_tracks, control_change, release, strike};
 
@@ -593,6 +618,107 @@ fn data_after_conflicting_selectors_is_unranked_until_the_selection_recovers() {
         json!([{
             "track": 0, "tick": 16, "before_track_names": [], "after_track_names": [],
             "unranked_parameter_data": true,
+        }])
+    );
+}
+
+#[test]
+fn an_unresolved_entry_can_reach_an_address_first_observed_in_a_comparison() {
+    use common::{build_state_tracks, control_change};
+
+    let dir = tempfile::tempdir().unwrap();
+    let reset = (80, TrackEventKind::SysEx(&[0x7e, 0x7f, 0x09, 0x01, 0xf7]));
+    let before = build_state_tracks(
+        &dir.path().join("ambiguous.mid"),
+        &[
+            vec![
+                control_change(0, 101, 0),
+                control_change(0, 100, 1),
+                control_change(30, 6, 76),
+                control_change(50, 121, 0),
+                control_change(60, 101, 0),
+                control_change(60, 100, 1),
+                control_change(60, 6, 64),
+                reset,
+            ],
+            vec![control_change(0, 100, 2)],
+        ],
+    );
+    let after = build_state_tracks(
+        &dir.path().join("determinate.mid"),
+        &[vec![
+            control_change(0, 101, 0),
+            control_change(0, 100, 1),
+            control_change(30, 6, 76),
+            control_change(35, 101, 1),
+            control_change(35, 6, 80),
+            control_change(50, 121, 0),
+            reset,
+            control_change(100, 101, 0),
+            control_change(100, 100, 2),
+            control_change(100, 6, 77),
+        ]],
+    );
+
+    let report = diff(&before, &after);
+    assert_eq!(
+        report["parameters"],
+        json!([
+            {
+                "channel": 0, "parameter": {"kind": "rpn", "msb": 0, "lsb": 1},
+                "from": 60, "until": 80,
+                "before": {"msb": 64, "lsb": null}, "after": {"msb": 76, "lsb": null},
+            },
+            {
+                "channel": 0, "parameter": {"kind": "rpn", "msb": 0, "lsb": 2},
+                "from": 100, "until": null,
+                "before": null, "after": {"msb": 77, "lsb": null},
+            },
+            {
+                "channel": 0, "parameter": {"kind": "rpn", "msb": 1, "lsb": 1},
+                "from": 35, "until": 80,
+                "before": null, "after": {"msb": 80, "lsb": null},
+            },
+        ])
+    );
+    assert!(report["not_compared"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|entry| {
+            entry["locations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|site| site["tick"] == 30 && site["unranked_parameter_data"] == true)
+        }));
+}
+
+#[test]
+fn inspection_carries_earlier_ambiguity_into_an_address_observed_later() {
+    use common::{build_state_tracks, control_change};
+
+    let dir = tempfile::tempdir().unwrap();
+    let take = build_state_tracks(
+        &dir.path().join("partial-selection.mid"),
+        &[vec![
+            control_change(0, 101, 0),
+            control_change(0, 6, 76),
+            control_change(10, 100, 2),
+            control_change(10, 6, 64),
+        ]],
+    );
+    let report: Value = serde_json::from_str(&common::json_output(&[
+        "inspect",
+        take.to_str().unwrap(),
+        "--json",
+    ]))
+    .unwrap();
+    assert_eq!(
+        report["parameters"],
+        json!([{
+            "channel": 0, "parameter": {"kind": "rpn", "msb": 0, "lsb": 2},
+            "tick": 0, "kind": "undeterminable", "known": {"msb": null, "lsb": null},
         }])
     );
 }

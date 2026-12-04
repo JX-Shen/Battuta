@@ -45,8 +45,8 @@ pub use controller::{
 pub use diff::{
     BendDifference, BendSide, Change, ControllerCandidateDifference, ControllerDifference,
     ControllerSide, Diff, NoteChange, ProgramDifference, ProgramStrikeDifference,
-    TempoCandidateDifference, TempoDifference, TempoSide, UnrankedAcross, UnrankedBend,
-    UnrankedController, UnrankedProgram, UnrankedProgramBank, UnrankedProgramStrike,
+    ProgramStrikeReading, TempoCandidateDifference, TempoDifference, TempoSide, UnrankedAcross,
+    UnrankedBend, UnrankedController, UnrankedProgram, UnrankedProgramBank, UnrankedProgramStrike,
     UnrankedStateSite,
 };
 pub use edit::{apply, apply_allowing, Edit, EditSet, Site};
