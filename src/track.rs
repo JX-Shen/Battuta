@@ -247,7 +247,7 @@ impl Statement {
             }
     }
 
-    /// A reset also writes the affected Controller for placement (#110).
+    /// A reset also writes the Controller it clears for placement (#110, #143).
     fn is_written_by(self, kind: &TrackEventKind) -> bool {
         self.is_stated_by(kind)
             || matches!(
@@ -258,6 +258,11 @@ impl Statement {
                 }) if channel.as_int() == self.channel
                     && controller.as_int() == crate::controller::RESET_ALL_CONTROLLERS
                     && rank::resets_controller(number)
+            )
+            || matches!(
+                (self.state, kind),
+                (ChannelState::Controller(_), TrackEventKind::SysEx(payload))
+                    if rank::gm_system_on(payload) && payload[1] == 0x7f
             )
     }
 }

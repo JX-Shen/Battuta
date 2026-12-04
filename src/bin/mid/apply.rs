@@ -93,9 +93,8 @@ use std::path::PathBuf;
 ///
 /// A Tick is not an instant. It is a sequence carrying one timestamp, a
 /// synthesiser meets its events one after another, and which of them it meets
-/// first is audible. A channel-state event — a program change or a control
-/// change — that an Edit places or changes at Tick T is written into its own
-/// track:
+/// first is audible. When an Edit places a channel-state statement at Tick T,
+/// it follows these rules on its own track.
 ///
 ///   1. after every other statement of its own address that remains at T,
 ///   2. then immediately before the first strike (a note-on with velocity above
@@ -105,16 +104,13 @@ use std::path::PathBuf;
 ///
 /// A newly placed Bank Select precedes the Program that reads it. A newly
 /// placed RPN or NRPN selection precedes its Data Entry, Increment or Decrement.
-/// Setting the value of a Bank Select or parameter selection already at the
-/// address keeps that statement's existing Rank. Setting a Controller to the
-/// value it already states also keeps its Rank. A Controller statement goes
-/// after a same-Tick Reset All Controllers that would erase it.
+/// `set_controller` changes an existing statement in place. When a same-Tick
+/// reset on its track would erase the value, the Controller goes after it.
+/// This includes an applicable Reset All Controllers on its channel and a
+/// broadcast General MIDI System On.
 ///
 /// Several placed at one such position by one Edit Set keep the order the Edit
-/// Set gave them. So the notes struck at T sound under the state the Take now
-/// states there, whether the Edit put that statement there or changed one that
-/// was already there — and where the Take states an address twice, the value the
-/// Edit asked for is the one left in force.
+/// Set gave them.
 ///
 /// Every event no Edit named or landed on keeps the Tick it arrived with, its
 /// content, and its Rank — its place among the events sharing its Tick —

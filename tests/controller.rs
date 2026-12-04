@@ -912,15 +912,10 @@ fn a_stated_control_change_lands_after_the_releases_at_its_tick() {
     );
 }
 
-/// A `set_controller` finding a statement the Take wrote *behind* the strikes at
-/// its Tick moves it in front of them.
-///
-/// A change is a placement. The Edit named the event, so ADR-0003 permits
-/// moving it, and leaving it where it sat would keep the defect standing for
-/// every Take that arrived with its state written after the notes it governs —
-/// which no Edit Set can tell from one that arrived with it written before.
+/// A `set_controller` changes the value of a carried statement in place
+/// even when the Take wrote it behind the strikes at its Tick (#98, #143).
 #[test]
-fn a_statement_carried_in_behind_a_strike_is_re_placed_by_a_set() {
+fn setting_a_controller_keeps_its_place_behind_a_strike() {
     let dir = tempfile::tempdir().expect("temp dir");
     let take = common::build_take_setting(
         &dir.path().join("behind.mid"),
@@ -938,7 +933,7 @@ fn a_statement_carried_in_behind_a_strike_is_re_placed_by_a_set() {
     let output = dir.path().join("out.mid");
     let edits = common::edit_set(
         dir.path(),
-        "correct-it",
+        "change-value",
         r#"{"kind": "set_controller", "track": 1, "channel": 0, "controller": 11, "tick": 1440, "value": 100}"#,
     );
 
@@ -961,8 +956,8 @@ fn a_statement_carried_in_behind_a_strike_is_re_placed_by_a_set() {
         vec![
             (0, "strikes"),
             (1440, "releases"),
-            (1440, "controller"),
             (1440, "strikes"),
+            (1440, "controller"),
             (1920, "releases"),
         ]
     );

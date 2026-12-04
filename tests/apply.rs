@@ -2421,27 +2421,77 @@ fn transposing_a_note_keeps_the_release_after_the_damper() {
 }
 
 #[test]
-fn setting_the_same_damper_value_keeps_its_place_before_the_release() {
+fn setting_a_damper_value_keeps_its_place_before_the_release() {
     use common::{build_state_tracks, control_change, release, strike};
 
     let dir = tempfile::tempdir().unwrap();
-    let source = build_state_tracks(
-        &dir.path().join("caught.mid"),
-        &[vec![
-            strike(120, 60),
-            control_change(480, 64, 127),
-            release(480, 60),
-            control_change(1440, 64, 0),
-        ]],
-    );
-    let output = common::apply_state_case(
-        &source,
-        r#"{"kind":"set_controller","track":0,"channel":0,"controller":64,"tick":480,"value":127}"#,
-        &[],
-        true,
-    );
+    let take = |name, value| {
+        build_state_tracks(
+            &dir.path().join(name),
+            &[vec![
+                strike(120, 60),
+                control_change(480, 64, value),
+                release(480, 60),
+                control_change(1440, 64, 0),
+            ]],
+        )
+    };
+    let source = take("caught.mid", 127);
+    let changed = take("caught-with-126.mid", 126);
+    let set = |value| {
+        format!(
+            r#"{{"kind":"set_controller","track":0,"channel":0,"controller":64,"tick":480,"value":{value}}}"#
+        )
+    };
+    for (edits, expected) in [
+        (set(127), &source),
+        (set(126), &changed),
+        (format!("{}, {}", set(126), set(127)), &source),
+    ] {
+        let output = common::apply_state_case(&source, &edits, &[], true);
+        assert_eq!(event_stream(&output), event_stream(expected), "{edits}");
+    }
+}
 
-    assert_eq!(event_stream(&output), event_stream(&source));
+#[test]
+fn setting_a_controller_crosses_a_gm_system_on_that_would_clear_it() {
+    use common::{build_state_tracks, control_change, release, strike};
+    use midly::TrackEventKind;
+
+    let dir = tempfile::tempdir().unwrap();
+    let strike = strike(480, 60);
+    let release = release(720, 60);
+    for payload in [
+        &[0x7e, 0x7f, 0x09, 0x01, 0xf7][..],
+        &[0x7e, 0x7f, 0x09, 0x03, 0xf7][..],
+    ] {
+        let reset = (480, TrackEventKind::SysEx(payload));
+        for (number, original) in [(11, 80), (64, 127)] {
+            let held = control_change(480, number, original);
+            for (arrival, prefix) in [
+                (vec![held, strike, reset, release], [strike, reset]),
+                (vec![reset, strike, held, release], [reset, strike]),
+            ] {
+                let source = build_state_tracks(&dir.path().join("source.mid"), &[arrival]);
+                for value in [original, original - 1] {
+                    let expected = build_state_tracks(
+                        &dir.path().join("expected.mid"),
+                        &[vec![
+                            prefix[0],
+                            prefix[1],
+                            control_change(480, number, value),
+                            release,
+                        ]],
+                    );
+                    let edit = format!(
+                        r#"{{"kind":"set_controller","track":0,"channel":0,"controller":{number},"tick":480,"value":{value}}}"#
+                    );
+                    let output = common::apply_state_case(&source, &edit, &[], true);
+                    assert_eq!(event_stream(&output), event_stream(&expected), "{edit}");
+                }
+            }
+        }
+    }
 }
 
 #[test]

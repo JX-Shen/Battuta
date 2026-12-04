@@ -1373,11 +1373,8 @@ fn state_controller(tracks: &mut [Rewrite], new: NewController) -> Result<()> {
             // at all.
             let replaced = track.set_controller(held, value);
             debug_assert!(replaced.is_some(), "controller_at found a control change");
-            // Keep the Rank of a preparation (#98) or a repeated value (#143).
-            // A reset that clears the statement still requires placement.
-            if (replaced != Some(value) && !crate::rank::prepares_controller(controller))
-                || track.state_is_overwritten(held, statement)
-            {
+            // A carried statement keeps its Rank unless a reset clears it (#143).
+            if track.state_is_overwritten(held, statement) {
                 track.place_again(held, placement);
             }
         }

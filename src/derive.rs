@@ -9,7 +9,7 @@ use crate::controller::{FIRST_CHANNEL_MODE, RESET_ALL_CONTROLLERS};
 use crate::edit::{apply_checked, same_file, Edit, EditSet, Origins};
 use crate::error::{Error, Result};
 use crate::note::{match_notes, strike_address, Note, StackedNoteMatch};
-use crate::rank::{departures, Departure, RankedPairKind};
+use crate::rank::{departures, Departure, KeyHistory, RankedEvent, RankedPairKind};
 use crate::take::{write_atomically, Take};
 use crate::track::{invalid_track_ends, stated_by, valued, ChannelState, Statement};
 use crate::uncompared::{sysex_order_changed_at_tick, uncompared, Uncompared};
@@ -1056,11 +1056,14 @@ fn derive_channel_state(
             }
             if let Some((position, value)) = replacement {
                 let held = if delete.is_none() { remaining.len() } else { 0 };
-                // The return leg must leave no other statement to replace.
-                let move_damper = held == 1
-                    && remaining.last() == Some(&value)
-                    && correction == Some(&ChannelCorrection::MoveDamper);
-                sets.push((position, tick, statement, value, held, move_damper));
+                sets.push((
+                    position,
+                    tick,
+                    statement,
+                    value,
+                    held,
+                    remaining.last().copied(),
+                ));
             }
         }
 
@@ -1068,15 +1071,18 @@ fn derive_channel_state(
         // order the Edit Set asks for. Read that order from the target.
         sets.sort_unstable_by_key(|&(position, ..)| position);
         let mut moved = BTreeSet::new();
-        for (_, tick, statement, value, held, move_damper) in sets {
-            // Setting an occupied preparation keeps its Rank. Moving the
+        for (_, tick, statement, value, held, previous) in sets {
+            // Setting an occupied Controller keeps its Rank. Moving the
             // removed statement places it before its reader (#120).
-            if held > 0 && corrections.contains_key(&(track, tick, statement)) {
+            let correction = corrections.get(&(track, tick, statement));
+            if held > 0 && correction.is_some() {
                 if let ChannelState::Controller(controller) = statement.state {
                     let vacant = vacant_damper_ticks[usize::from(statement.channel)];
-                    if move_damper && vacant <= i64::from(u32::MAX) {
-                        // A repeated value keeps its Rank. Move the damper
-                        // through an unused Tick to place it again (#143).
+                    // The return leg must leave no other statement to replace.
+                    if held == 1
+                        && correction == Some(&ChannelCorrection::MoveDamper)
+                        && vacant <= i64::from(u32::MAX)
+                    {
                         let distance = vacant - i64::from(tick);
                         edits.extend([distance, -distance].map(|delta_ticks| {
                             Edit::MoveController {
@@ -1087,6 +1093,9 @@ fn derive_channel_state(
                                 delta_ticks,
                             }
                         }));
+                        if previous != Some(value) {
+                            edits.push(set_channel_state(track, tick, statement, value));
+                        }
                         continue;
                     }
                     let rpn_selector = matches!(controller, 100 | 101);
@@ -1107,7 +1116,11 @@ fn derive_channel_state(
                         });
                         continue;
                     }
-                    if held == 1 && (rpn_selector || controller == crate::rank::PORTAMENTO) {
+                    if held == 1
+                        && (rpn_selector
+                            || controller == crate::rank::PORTAMENTO
+                            || correction == Some(&ChannelCorrection::ReplaceSwitch))
+                    {
                         edits.push(Edit::DeleteController {
                             track: track as i64,
                             tick: i64::from(tick),
@@ -1162,6 +1175,7 @@ type EventAddress = (UnreachableKind, u8, u8);
 enum ChannelCorrection {
     Restate,
     MoveDamper,
+    ReplaceSwitch,
 }
 
 fn planned_state_addresses(edits: &[Edit]) -> BTreeSet<(usize, u32, EventAddress)> {
@@ -1232,27 +1246,63 @@ fn rank_changes(
 ) -> (BTreeMap<ChannelAddress, ChannelCorrection>, Vec<NewOrder>) {
     let mut corrections = BTreeMap::new();
     let mut refusals = Vec::new();
-    for (track, (before, after)) in before.tracks.iter().zip(&after.tracks).enumerate() {
-        for (tick, (before, after)) in event_sites(before, after, |_, _, _, _| true) {
-            if before == after {
+    let histories = std::cell::OnceCell::new();
+    for (track, (source, target)) in before.tracks.iter().zip(&after.tracks).enumerate() {
+        let mut next = [0, 0];
+        for (tick, (old_events, new_events)) in event_sites(source, target, |_, _, _, _| true) {
+            let first = next;
+            next[0] += old_events.len();
+            next[1] += new_events.len();
+            let (old_events, new_events) = (old_events.as_slice(), new_events.as_slice());
+            if old_events == new_events {
                 continue;
             }
-            let gm_before = programs_before_gm_reset(&before);
-            let gm_after = programs_before_gm_reset(&after);
+            let gm_before = programs_before_gm_reset(old_events);
+            let gm_after = programs_before_gm_reset(new_events);
             corrections.extend(
                 gm_before
                     .difference(&gm_after)
                     .map(|&statement| ((track, tick, statement), ChannelCorrection::Restate)),
             );
-            let reset_before = reset_controllers(&before);
-            let reset_after = reset_controllers(&after);
+            let reset_before = reset_controllers(old_events);
+            let reset_after = reset_controllers(new_events);
             corrections.extend(
                 reset_before
                     .difference(&reset_after)
                     .map(|&statement| ((track, tick, statement), ChannelCorrection::Restate)),
             );
-            let (_, old) = departures(&before);
-            let (target_events, new) = departures(&after);
+            let (source_positions, old) = departures(old_events);
+            let (target_positions, new) = departures(new_events);
+            for statement in changed_switches_to_place(
+                old_events,
+                new_events,
+                &source_positions,
+                &target_positions,
+                |old_pair, new_pair| {
+                    let histories = histories
+                        .get_or_init(|| [KeyHistory::read(before), KeyHistory::read(after)]);
+                    let is_ranked = |history: &KeyHistory,
+                                     events: &[TrackEventKind<'_>],
+                                     first,
+                                     pair: [usize; 2]| {
+                        let [switch, strike] =
+                            pair.map(|index| (track, first + index, events[index]));
+                        matches!(
+                            history.rank_pair_at(tick, switch, strike),
+                            Some(
+                                RankedPairKind::PortamentoAndStrike
+                                    | RankedPairKind::SostenutoAndStrike
+                            )
+                        )
+                    };
+                    is_ranked(&histories[0], old_events, first[0], old_pair)
+                        || is_ranked(&histories[1], new_events, first[1], new_pair)
+                },
+            ) {
+                corrections
+                    .entry((track, tick, statement))
+                    .or_insert(ChannelCorrection::ReplaceSwitch);
+            }
             let pairs: Vec<_> = new
                 .difference(&old)
                 .filter(|(pair, _, _)| pair.has_placement_convention())
@@ -1267,8 +1317,8 @@ fn rank_changes(
                     || pair == RankedPairKind::ProgramBeforeStrike
                     || move_damper;
                 if !can_correct
-                    || !target_events.contains_key(&governing)
-                    || !target_events.contains_key(&governed)
+                    || !target_positions.contains_key(&governing)
+                    || !target_positions.contains_key(&governed)
                 {
                     continue;
                 }
@@ -1279,7 +1329,7 @@ fn rank_changes(
                 if let Some((statement, _)) = channel_statement(&event) {
                     // A damper Edit addresses the last one at the Tick.
                     if move_damper
-                        && after[target_events[&governing] + 1..]
+                        && new_events[target_positions[&governing] + 1..]
                             .iter()
                             .any(|event| stated_by(event) == Some(statement))
                     {
@@ -1313,6 +1363,50 @@ fn rank_changes(
             }),
     );
     (corrections, refusals)
+}
+
+/// Find a changed sole switch whose target Rank crosses a strike (#134, #143).
+fn changed_switches_to_place(
+    before: &[TrackEventKind<'_>],
+    after: &[TrackEventKind<'_>],
+    before_positions: &HashMap<RankedEvent, usize>,
+    after_positions: &HashMap<RankedEvent, usize>,
+    mut is_ranked: impl FnMut([usize; 2], [usize; 2]) -> bool,
+) -> Vec<Statement> {
+    after_positions
+        .iter()
+        .filter_map(|(switch, &target)| {
+            let MidiMessage::Controller { controller, .. } = switch.message else {
+                return None;
+            };
+            let number = controller.as_int();
+            if !matches!(number, crate::rank::PORTAMENTO | crate::rank::SOSTENUTO) {
+                return None;
+            }
+            let origin = *before_positions.get(switch)?;
+            let statement = Statement::controller(switch.channel, number);
+            let sole = |events: &[TrackEventKind<'_>], at| {
+                events
+                    .iter()
+                    .enumerate()
+                    .all(|(index, event)| index == at || stated_by(event) != Some(statement))
+            };
+            if before[origin] == after[target] || !sole(before, origin) || !sole(after, target) {
+                return None;
+            }
+            after_positions
+                .iter()
+                .any(|(strike, &position)| {
+                    strike.channel == switch.channel
+                        && crate::rank::is_strike(&strike.message)
+                        && target < position
+                        && before_positions.get(strike).is_some_and(|&earlier| {
+                            earlier < origin && is_ranked([origin, earlier], [target, position])
+                        })
+                })
+                .then_some(statement)
+        })
+        .collect()
 }
 
 fn programs_before_gm_reset(events: &[TrackEventKind<'_>]) -> BTreeSet<Statement> {

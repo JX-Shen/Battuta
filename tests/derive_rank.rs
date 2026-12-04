@@ -133,23 +133,145 @@ fn a_damper_can_move_behind_an_unpaired_release() {
         &dir.path().join("before.mid"),
         &[vec![earlier, damper, release, later]],
     );
-    let target = build_state_tracks(
-        &dir.path().join("target.mid"),
-        &[vec![earlier, release, damper, later]],
-    );
     let edits = dir.path().join("edits.json");
-    derive(&before, &target, &edits)
-        .success()
-        .stdout(predicates::str::contains("event_for_event"));
     let replay = dir.path().join("replay.mid");
-    mid()
-        .arg("apply")
-        .args([&before, &edits])
-        .arg("-o")
-        .arg(&replay)
-        .assert()
-        .success();
-    assert_eq!(event_stream(&replay), event_stream(&target));
+    for value in [127, 126] {
+        let target = build_state_tracks(
+            &dir.path().join("target.mid"),
+            &[vec![
+                earlier,
+                release,
+                control_change(480, 64, value),
+                later,
+            ]],
+        );
+        derive(&before, &target, &edits)
+            .success()
+            .stdout(predicates::str::contains("event_for_event"));
+        let witness = read_edits(&edits);
+        let written_values: Vec<_> = witness["edits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|edit| edit["kind"] == "set_controller")
+            .map(|edit| edit["value"].clone())
+            .collect();
+        let expected_values = if value == 127 {
+            vec![]
+        } else {
+            vec![json!(126)]
+        };
+        assert_eq!(written_values, expected_values);
+        mid()
+            .arg("apply")
+            .args([&before, &edits])
+            .arg("-o")
+            .arg(&replay)
+            .assert()
+            .success();
+        assert_eq!(event_stream(&replay), event_stream(&target));
+    }
+}
+
+#[test]
+fn a_duplicate_damper_cannot_move_behind_an_unpaired_release() {
+    use common::control_change;
+    use midly::{
+        Format, Header, MetaMessage, MidiMessage, Smf, Timing, TrackEvent, TrackEventKind,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let up = control_change(480, 64, 0).1;
+    let down = control_change(480, 64, 127).1;
+    let release = TrackEventKind::Midi {
+        channel: 0.into(),
+        message: MidiMessage::NoteOff {
+            key: 60.into(),
+            vel: 17.into(),
+        },
+    };
+    let take = |name, second, third| {
+        let path = dir.path().join(name);
+        let end = TrackEventKind::Meta(MetaMessage::EndOfTrack);
+        Smf {
+            header: Header::new(Format::SingleTrack, Timing::Metrical(480u16.into())),
+            tracks: vec![[up, second, third, end]
+                .into_iter()
+                .zip([480u32, 0, 0, 0])
+                .map(|(kind, delta)| TrackEvent {
+                    delta: delta.into(),
+                    kind,
+                })
+                .collect()],
+        }
+        .save(&path)
+        .unwrap();
+        path
+    };
+    let before = take("before.mid", down, release);
+    let target = take("target.mid", release, down);
+    let edits = dir.path().join("edits.json");
+    let previous = b"previous output";
+    for existing in [false, true] {
+        if existing {
+            std::fs::write(&edits, previous).unwrap();
+        }
+        let refusal = derive(&before, &target, &edits).failure();
+        let report: Value = serde_json::from_slice(&refusal.get_output().stdout).unwrap();
+        assert_eq!(
+            report["refusal"],
+            json!([{"kind": "event_order", "track": 0, "tick": 480}])
+        );
+        if existing {
+            assert_eq!(std::fs::read(&edits).unwrap(), previous);
+        } else {
+            assert!(!edits.exists());
+        }
+    }
+}
+
+#[test]
+fn a_changed_portamento_or_sostenuto_can_move_ahead_of_a_strike() {
+    use common::{build_state_tracks, control_change, event_stream, release, strike};
+
+    let dir = tempfile::tempdir().unwrap();
+    let held = strike(240, 60);
+    let struck = strike(480, 67);
+    let ends = [release(720, 60), release(960, 67)];
+    let edits = dir.path().join("edits.json");
+    let replay = dir.path().join("replay.mid");
+    for number in [65, 66] {
+        let off = control_change(0, number, 0);
+        for (original, wanted) in [(127, 126), (0, 127)] {
+            let before = build_state_tracks(
+                &dir.path().join("before.mid"),
+                &[
+                    vec![off, held, struck, control_change(480, number, original)]
+                        .into_iter()
+                        .chain(ends)
+                        .collect(),
+                ],
+            );
+            let target = build_state_tracks(
+                &dir.path().join("target.mid"),
+                &[vec![off, held, control_change(480, number, wanted), struck]
+                    .into_iter()
+                    .chain(ends)
+                    .collect()],
+            );
+            derive(&before, &target, &edits)
+                .success()
+                .stdout(predicates::str::contains("event_for_event"));
+            mid()
+                .arg("apply")
+                .args([&before, &edits])
+                .arg("-o")
+                .arg(&replay)
+                .assert()
+                .success();
+            assert_eq!(event_stream(&replay), event_stream(&target));
+        }
+    }
 }
 
 #[test]
