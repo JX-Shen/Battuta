@@ -1,9 +1,9 @@
 use super::NoteSelection;
 use crate::bars::HeldVoices;
-use crate::note::Note;
+use crate::note::{Note, NoteId};
 use crate::rank::{pedal_action, PedalAction};
-use midly::{MidiMessage, TrackEvent, TrackEventKind};
-use std::collections::{HashMap, HashSet};
+use midly::{Format, MidiMessage, Smf, TrackEvent, TrackEventKind};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Action {
@@ -47,7 +47,8 @@ pub(super) fn sounding_end<'note>(
         let release = note.start + note.duration;
         let channel = &timelines[usize::from(note.channel)];
         let end = if channel.engaged {
-            let Some(end) = replay_voice(note, &channel.events, None).stopped_at else {
+            let Some(end) = replay_voice(note, channel.events.iter().copied(), None).stopped_at
+            else {
                 return (Some(take_end), Some(note));
             };
             end.max(release)
@@ -79,7 +80,7 @@ pub(crate) fn sounding_at(tracks: &[Vec<TrackEvent<'_>>], notes: &[Note], tick: 
             held.sounding += usize::from(note.start + note.duration > tick);
             continue;
         }
-        let voice = replay_voice(note, events, Some(tick));
+        let voice = replay_voice(note, events.iter().copied(), Some(tick));
         if voice.stopped_at.is_none() {
             if voice.could_have_stopped {
                 held.indeterminate.push(note.id.clone());
@@ -89,6 +90,82 @@ pub(crate) fn sounding_at(tracks: &[Vec<TrackEvent<'_>>], notes: &[Note], tick: 
         }
     }
     held
+}
+
+/// Notes whose sustain is ended by a damper lift followed by a re-press on
+/// the same track and Tick (#134). The Controller timeline reads the re-press.
+pub(crate) fn damper_lifts(
+    smf: &Smf<'_>,
+    notes: &[Note],
+) -> BTreeMap<(usize, u32, u8), Vec<NoteId>> {
+    let releases: HashSet<_> = notes
+        .iter()
+        .map(|note| (note.track, note.off_event))
+        .collect();
+    let timelines = voice_timelines(
+        &smf.tracks,
+        notes.iter().map(|note| note.channel),
+        None,
+        |track, index, _| !releases.contains(&(track, index)),
+    );
+    let sites = timelines.each_ref().map(|timeline| {
+        let mut by_tick = BTreeMap::<_, Vec<_>>::new();
+        for events in timeline
+            .events
+            .chunk_by(|a, b| a.tick == b.tick && a.track == b.track)
+        {
+            let mut damper = events.iter().rev().filter_map(|event| match event.action {
+                Action::Pedal(PedalAction::Damper(down)) => Some(down),
+                _ => None,
+            });
+            if damper.next() == Some(true) && damper.any(|down| !down) {
+                by_tick
+                    .entry(events[0].tick)
+                    .or_default()
+                    .push(events[0].track);
+            }
+        }
+        by_tick
+    });
+    let independent = smf.header.format == Format::Sequential;
+    let mut lifts = BTreeMap::<_, Vec<_>>::new();
+    for note in notes {
+        let channel = usize::from(note.channel);
+        let Some((&last_tick, _)) = sites[channel].last_key_value() else {
+            continue;
+        };
+        if note.start >= last_tick {
+            continue;
+        }
+        let timeline = || {
+            timelines[channel]
+                .events
+                .iter()
+                .copied()
+                .filter(|event| !independent || event.track == note.track)
+        };
+        let Some(tick) = replay_voice(note, timeline(), Some(last_tick)).stopped_at else {
+            continue;
+        };
+        for &track in sites[channel].get(&tick).into_iter().flatten() {
+            if independent && track != note.track {
+                continue;
+            }
+            // Taking away this lift must leave the voice sounding. The same
+            // model accounts for held keys, either pedal and cross-track cuts.
+            let kept = timeline().filter(|event| {
+                (event.track, event.tick, event.action)
+                    != (track, tick, Action::Pedal(PedalAction::Damper(false)))
+            });
+            if !replay_voice(note, kept, Some(tick)).could_have_stopped {
+                lifts
+                    .entry((track, tick, note.channel))
+                    .or_default()
+                    .push(note.id.clone());
+            }
+        }
+    }
+    lifts
 }
 
 #[derive(Default)]
@@ -189,10 +266,12 @@ struct VoiceHistory {
     could_have_stopped: bool,
 }
 
-fn replay_voice(note: &Note, timeline: &[Event], through: Option<u32>) -> VoiceHistory {
+fn replay_voice(
+    note: &Note,
+    timeline: impl Iterator<Item = Event>,
+    through: Option<u32>,
+) -> VoiceHistory {
     let mut channel = timeline
-        .iter()
-        .copied()
         .filter(|event| event.key.is_none_or(|key| key == note.pitch))
         .peekable();
     let mut own = [

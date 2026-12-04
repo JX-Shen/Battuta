@@ -8,7 +8,7 @@
 //! from `Uncompared`'s variants, so neither is written down anywhere else.
 
 use crate::controller::FIRST_CHANNEL_MODE;
-use crate::note::Note;
+use crate::note::{Note, NoteId};
 use midly::{MetaMessage, MidiMessage, TrackEventKind};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -32,6 +32,8 @@ pub enum Uncompared {
     /// Controllers is one too: what it does to a Controller the Take had set is
     /// compared, as that Controller's reading, and the event is not (#63).
     ChannelMode,
+    /// A damper lift that ends sustain before the pedal is pressed again at the same Tick (#134).
+    DamperLift,
     /// The velocity a note-off carries. The release itself is compared, as the
     /// end of its note; this byte of it is not.
     ReleaseVelocity,
@@ -96,6 +98,15 @@ pub enum NotComparedLocation {
         #[serde(skip_serializing_if = "Option::is_none")]
         pitch: Option<u8>,
     },
+    DamperLift {
+        track: usize,
+        before_track_names: Arc<[String]>,
+        after_track_names: Arc<[String]>,
+        tick: u32,
+        channel: u8,
+        before_notes: Vec<NoteId>,
+        after_notes: Vec<NoteId>,
+    },
     /// Format, track count and local sequence endpoints. The reported track numbers
     /// have different written Time Signature, Tempo or channel-state statements.
     IndependentSequences {
@@ -150,8 +161,8 @@ pub enum ReleaseMessage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 pub enum Counted {
-    /// How many events of the kind each Take holds. For `HeldKeyOrder`, how
-    /// many written sites each Take holds where that order changed.
+    /// How many events of the kind each Take holds. For `HeldKeyOrder` and
+    /// `DamperLift`, counts written sites.
     Events { before: usize, after: usize },
     /// How many matched notes differ in it: `ReleaseVelocity`, which is read
     /// through the notes rather than as events.
@@ -349,6 +360,16 @@ pub(crate) fn not_compared(
     }
 
     let mut written_locations = BTreeMap::<_, Vec<_>>::new();
+    if let Some((count, locations)) = damper_lift_locations(
+        before_smf,
+        after_smf,
+        before_notes,
+        after_notes,
+        &mut names_at,
+    ) {
+        found.insert(Uncompared::DamperLift, count);
+        written_locations.insert(Uncompared::DamperLift, locations);
+    }
     if !held_key_orders.is_empty() {
         let sites = held_key_orders.len();
         found.insert(Uncompared::HeldKeyOrder, events_of(sites, sites));
@@ -432,6 +453,50 @@ pub(crate) fn not_compared(
             },
         })
         .collect()
+}
+
+fn damper_lift_locations(
+    before_smf: &midly::Smf<'_>,
+    after_smf: &midly::Smf<'_>,
+    before_notes: &[Note],
+    after_notes: &[Note],
+    names_at: &mut impl FnMut(usize) -> [Arc<[String]>; 2],
+) -> Option<(Counted, Vec<NotComparedLocation>)> {
+    if before_smf.header.format == after_smf.header.format && before_smf.tracks == after_smf.tracks
+    {
+        return None;
+    }
+    let [mut before, mut after] = [(before_smf, before_notes), (after_smf, after_notes)]
+        .map(|(smf, notes)| crate::passage::pedal_tail::damper_lifts(smf, notes));
+    if before == after {
+        return None;
+    }
+    let count = Counted::Events {
+        before: before.len(),
+        after: after.len(),
+    };
+    let sites: BTreeSet<_> = before.keys().chain(after.keys()).copied().collect();
+    let locations = sites
+        .into_iter()
+        .filter_map(|site @ (track, tick, channel)| {
+            let before_notes = before.remove(&site).unwrap_or_default();
+            let after_notes = after.remove(&site).unwrap_or_default();
+            if before_notes == after_notes {
+                return None;
+            }
+            let [before_track_names, after_track_names] = names_at(track);
+            Some(NotComparedLocation::DamperLift {
+                track,
+                before_track_names,
+                after_track_names,
+                tick,
+                channel,
+                before_notes,
+                after_notes,
+            })
+        })
+        .collect();
+    Some((count, locations))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

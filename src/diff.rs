@@ -424,8 +424,11 @@ impl Diff {
             && self.rank_disagreements.is_empty()
             && !self.not_compared.iter().any(|entry| {
                 entry.locations.iter().any(|location| {
-                    matches!(location, crate::NotComparedLocation::SysExOrder { .. })
-                        || location.changes_sequence_structure()
+                    matches!(
+                        location,
+                        crate::NotComparedLocation::SysExOrder { .. }
+                            | crate::NotComparedLocation::DamperLift { .. }
+                    ) || location.changes_sequence_structure()
                 })
             })
             && self.tempos.is_empty()

@@ -23,6 +23,8 @@ use std::path::PathBuf;
 /// `held_key_order` counts sites where a release and strike of an already
 /// held key reverse their written order, with the track, Tick, channel and
 /// pitch in `locations`.
+/// `damper_lift` counts sites where a same-Tick lift and re-press ends a
+/// released note's sustain. Its locations list the notes ended on each Take.
 ///
 /// A comparison involving MIDI format 2 uses track numbers and local Ticks
 /// for notes. The `independent_sequences` entry in `not_compared` gives the

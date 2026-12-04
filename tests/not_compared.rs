@@ -383,6 +383,10 @@ fn every_kind_not_compared_is_named_rather_than_no_differences() {
                 "held-key release and strike order",
                 Count::Events(1, 1),
             )
+        } else if kind == "damper_lift" {
+            let before = damper_lift_take(&dir.path().join("damper-before.mid"), 360, None, 960);
+            let take = damper_lift_take(&dir.path().join("damper-after.mid"), 360, Some(960), 960);
+            (before, take, "damper lift", Count::Events(0, 1))
         } else if kind == "independent_sequences" {
             let same = two_independent_sequences(dir.path());
             (
@@ -420,15 +424,17 @@ fn every_kind_not_compared_is_named_rather_than_no_differences() {
             "`{kind}` is not disclosed as it should be"
         );
 
+        let prefix = if kind == "damper_lift" {
+            ""
+        } else {
+            "no determinate differences; "
+        };
         assert_eq!(
             common::human_output(&["diff", before, take.to_str().expect("a path")])
                 .lines()
                 .next()
                 .expect("a summary"),
-            format!(
-                "no determinate differences; not compared: {words} ({})",
-                count.said()
-            ),
+            format!("{prefix}not compared: {words} ({})", count.said()),
             "`{kind}`"
         );
     }
@@ -661,6 +667,130 @@ fn swapping_a_held_keys_release_and_strike_is_disclosed_outside_rank() {
     let result = diff_json(strike_first.to_str().unwrap(), &changed);
     assert_eq!(result["not_compared"], json!([]));
     assert_eq!(result["changed"][0]["after"]["velocity"], 91);
+}
+
+fn damper_lift_take(path: &Path, release: u32, lift: Option<u32>, repress: u32) -> PathBuf {
+    use common::{control_change, strike};
+
+    let mut events = vec![
+        strike(120, 60),
+        control_change(180, 64, 127),
+        common::release(release, 60),
+    ];
+    if let Some(lift) = lift {
+        events.push(control_change(lift, 64, 0));
+    }
+    events.extend([
+        control_change(repress, 64, 127),
+        control_change(1800, 64, 0),
+    ]);
+    events.sort_by_key(|event| event.0);
+    common::build_state_tracks(path, &[events])
+}
+
+#[test]
+fn a_same_tick_damper_lift_names_the_note_whose_sustain_it_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let before = damper_lift_take(&dir.path().join("restated.mid"), 360, None, 960);
+    let after = damper_lift_take(&dir.path().join("same-tick.mid"), 360, Some(960), 960);
+    let note = json!(["t0:c0:p60:s120:n0"]);
+    for (left, right, added) in [(&before, &after, true), (&after, &before, false)] {
+        let reading = diff_json(left.to_str().unwrap(), right);
+        assert_eq!(reading["controllers"], json!([]));
+        assert_eq!(reading["rank_disagreements"], json!([]));
+        let lift = &reading["not_compared"][0];
+        assert_eq!(lift["kind"], "damper_lift");
+        assert_eq!(lift["before"], usize::from(!added));
+        assert_eq!(lift["after"], usize::from(added));
+        let location = &lift["locations"][0];
+        assert_eq!(location["track"], 0);
+        assert_eq!(location["channel"], 0);
+        assert_eq!(location["tick"], 960);
+        assert_eq!(
+            location["before_notes"],
+            if added { json!([]) } else { note.clone() }
+        );
+        assert_eq!(
+            location["after_notes"],
+            if added { note.clone() } else { json!([]) }
+        );
+        mid()
+            .arg("diff")
+            .args([left, right])
+            .assert()
+            .success()
+            .stdout(predicates::str::contains(
+                "damper lift on track 0 at Tick 960, channel 0",
+            ))
+            .stdout(predicates::str::contains("t0:c0:p60:s120:n0"));
+    }
+    assert_eq!(
+        diff_json(after.to_str().unwrap(), &after)["not_compared"],
+        json!([])
+    );
+
+    let split = damper_lift_take(&dir.path().join("one-tick.mid"), 360, Some(960), 961);
+    let reading = diff_json(before.to_str().unwrap(), &split);
+    assert_eq!(reading["not_compared"], json!([]));
+    let change = &reading["controllers"][0];
+    assert_eq!(change["controller"], 64);
+    assert_eq!(change["from"], 960);
+    assert_eq!(change["until"], 961);
+
+    let held_base = damper_lift_take(&dir.path().join("held-restated.mid"), 1440, None, 960);
+    let held_pulse = damper_lift_take(&dir.path().join("held-pulse.mid"), 1440, Some(960), 960);
+    for (left, right) in [(&held_base, &held_pulse), (&held_pulse, &held_base)] {
+        assert_eq!(
+            common::human_output(&["diff", left.to_str().unwrap(), right.to_str().unwrap()]).trim(),
+            "no differences"
+        );
+    }
+
+    let restated = fixture_with(
+        before.to_str().unwrap(),
+        dir.path(),
+        "plain-restatement",
+        |tracks| {
+            add(tracks, 0, 960, common::control_change(960, 64, 127).1);
+        },
+    );
+    assert_eq!(
+        diff_json(before.to_str().unwrap(), &restated)["not_compared"],
+        json!([])
+    );
+}
+
+#[test]
+fn overture_discloses_the_written_damper_lift_on_the_piano_track() {
+    let dir = tempfile::tempdir().unwrap();
+    let overture = "fixtures/external/cc0-midis-overture.mid";
+    let variant = fixture_with(overture, dir.path(), "damper-lift", |tracks| {
+        let state = |value: u8| TrackEventKind::Midi {
+            channel: 7.into(),
+            message: MidiMessage::Controller {
+                controller: 64.into(),
+                value: value.into(),
+            },
+        };
+        let piano = &mut tracks[8];
+        let before_restatement = piano
+            .iter()
+            .position(|event| *event == (77040, state(122)))
+            .unwrap();
+        piano.insert(before_restatement, (77040, state(0)));
+    });
+    let reading = diff_json(overture, &variant);
+    assert_eq!(reading["controllers"], json!([]));
+    let lift = &reading["not_compared"][0];
+    assert_eq!(lift["kind"], "damper_lift");
+    let location = &lift["locations"][0];
+    assert_eq!(location["track"], 8);
+    assert_eq!(location["channel"], 7);
+    assert_eq!(location["tick"], 77040);
+    assert!(location["after_notes"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("t8:c7:p86:s76320:n0")));
 }
 
 /// A determinate difference does not hide the disclosure: the row is printed,
