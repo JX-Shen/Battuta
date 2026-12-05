@@ -1192,15 +1192,21 @@ where
         .filter_map(|(_, (_, index), payload)| (payload[1] == 0x7f).then_some(index))
 }
 
-type TimedEvent = (u32, usize);
+type PositionedEvent<Place> = (Place, usize);
 
-pub(crate) fn complete_gm_system_on<'a>(
-    events: impl IntoIterator<Item = (u32, TrackEventKind<'a>)>,
-) -> impl Iterator<Item = (TimedEvent, TimedEvent, Cow<'a, [u8]>)> {
+pub(crate) fn complete_gm_system_on<'a, Place: Copy>(
+    events: impl IntoIterator<Item = (Place, TrackEventKind<'a>)>,
+) -> impl Iterator<
+    Item = (
+        PositionedEvent<Place>,
+        PositionedEvent<Place>,
+        Cow<'a, [u8]>,
+    ),
+> {
     let positioned = events
         .into_iter()
         .enumerate()
-        .map(|(index, (tick, event))| ((tick, index), event));
+        .map(|(index, (place, event))| ((place, index), event));
     complete_sysex(positioned)
         .into_iter()
         .filter(|(_, _, payload)| crate::rank::gm_system_on(payload))

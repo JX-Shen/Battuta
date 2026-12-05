@@ -825,29 +825,38 @@ fn stay_rankable(
     let mut causal = BTreeSet::new();
     let mut causal_strikes = BTreeMap::new();
     let mut new_programs = Vec::new();
+    let mut new_strike_ports = BTreeMap::<_, BTreeSet<_>>::new();
     if source.header.format == Format::Parallel && tracks.len() > 1 {
         let source_keys = crate::rank::KeyHistory::read(source);
         let events = tracks
             .iter()
             .enumerate()
             .flat_map(|(track, events)| {
-                events
-                    .ranked_events()
-                    .map(move |(tick, kind, origin)| (track, tick, kind, origin))
+                let mut port = None;
+                events.ranked_events().map(move |(tick, kind, origin)| {
+                    if let TrackEventKind::Meta(MetaMessage::MidiPort(written)) = kind {
+                        port = Some(written);
+                    }
+                    (track, tick, kind, origin, port)
+                })
             })
-            .inspect(|&(track, tick, kind, origin)| {
-                // An existing Program already met any reset at its Tick.
-                if let (
-                    TrackEventKind::Midi {
-                        channel,
-                        message: MidiMessage::ProgramChange { .. },
-                    },
-                    None,
-                ) = (kind, origin.tick)
-                {
-                    new_programs.push((track, tick, channel.as_int()));
+            .inspect(|&(track, tick, kind, origin, port)| {
+                if let TrackEventKind::Midi { channel, message } = kind {
+                    let channel = channel.as_int();
+                    // An existing Program already met any reset at its Tick.
+                    if origin.tick.is_none() && matches!(message, MidiMessage::ProgramChange { .. })
+                    {
+                        new_programs.push((track, tick, channel, port));
+                    }
+                    if origin.tick != Some(tick) && crate::rank::is_strike(&message) {
+                        new_strike_ports
+                            .entry((track, tick, channel))
+                            .or_default()
+                            .insert(port);
+                    }
                 }
-            });
+            })
+            .map(|(track, tick, kind, origin, _)| (track, tick, kind, origin));
         crate::rank::cross_track_pairs(
             events,
             |first, second| first.written || second.written,
@@ -907,33 +916,17 @@ fn stay_rankable(
         }
     }
 
-    let gm_reset_ticks: Vec<BTreeMap<_, _>> = source
+    let gm_reset_ticks: Vec<_> = source
         .tracks
         .iter()
-        .map(|events| {
-            let timed = events.iter().scan(0, |tick, event| {
-                *tick += event.delta.as_int();
-                Some((*tick, event.kind))
-            });
-            let mut resets = BTreeMap::new();
-            for ((_, first), (tick, last), payload) in
-                crate::uncompared::complete_gm_system_on(timed)
-            {
-                let broadcast = payload[1] == 0x7f;
-                // Retain the single-packet device-specific strike check (#143).
-                if broadcast || first == last {
-                    *resets.entry(tick).or_default() |= broadcast;
-                }
-            }
-            resets
-        })
+        .map(|events| gm_resets_by_tick(events))
         .collect();
-    for (stating, tick, channel) in new_programs {
+    for (stating, tick, channel, port) in new_programs {
         if named(stating, channel, tick) {
             continue;
         }
         for (resetting, resets) in gm_reset_ticks.iter().enumerate() {
-            if resetting != stating && resets.get(&tick) == Some(&true) {
+            if resetting != stating && resets.get(&tick).is_some_and(|r| r.broadcast_to(port)) {
                 conflict(Error::CausalPairUnranked {
                     stating,
                     against: resetting,
@@ -1091,7 +1084,14 @@ fn stay_rankable(
                 }
                 if source.header.format == Format::Parallel
                     && note.source_tick != Some(note.tick)
-                    && gm_reset_ticks[other].contains_key(&note.tick)
+                    && gm_reset_ticks[other].get(&note.tick).is_some_and(|resets| {
+                        resets.single_packet
+                            || new_strike_ports
+                                .get(&(stating, note.tick, note.channel))
+                                .is_some_and(|ports| {
+                                    ports.iter().any(|port| resets.broadcast_to(*port))
+                                })
+                    })
                 {
                     report("General MIDI System On".to_string())?;
                 }
@@ -1099,6 +1099,60 @@ fn stay_rankable(
         }
     }
     Ok(())
+}
+
+#[derive(Default)]
+struct GmResets {
+    single_packet: bool,
+    broadcasts: BTreeSet<Option<u7>>,
+}
+
+impl GmResets {
+    fn broadcast_to(&self, port: Option<u7>) -> bool {
+        self.broadcasts.iter().any(|&reset| match (reset, port) {
+            (Some(reset), Some(port)) => reset == port,
+            _ => true,
+        })
+    }
+}
+
+fn gm_resets_by_tick(events: &[midly::TrackEvent<'_>]) -> BTreeMap<u32, GmResets> {
+    let mut written_port = None;
+    let mut packet_port = None;
+    let timed = events.iter().enumerate().scan(0, |tick, (index, event)| {
+        *tick += event.delta.as_int();
+        match event.kind {
+            TrackEventKind::Meta(MetaMessage::MidiPort(port)) => written_port = Some(port),
+            TrackEventKind::SysEx(_) | TrackEventKind::Escape(_)
+                if packet_port.map(|(_, port)| port) != written_port =>
+            {
+                // Consecutive packets on one port share its first packet's index.
+                packet_port = written_port.map(|port| (index, port));
+            }
+            _ => {}
+        }
+        Some(((*tick, packet_port), event.kind))
+    });
+    let mut by_tick: BTreeMap<u32, GmResets> = BTreeMap::new();
+    for (((_, opening_port), first), ((tick, closing_port), last), payload) in
+        crate::uncompared::complete_gm_system_on(timed)
+    {
+        let broadcast = payload[1] == 0x7f;
+        let single_packet = first == last;
+        if broadcast || single_packet {
+            let resets = by_tick.entry(tick).or_default();
+            // The single-packet strike check predates broadcast admission (#143).
+            resets.single_packet |= single_packet;
+            if broadcast {
+                // A written destination must hold across the complete message.
+                let port = opening_port
+                    .filter(|&opening| Some(opening) == closing_port)
+                    .map(|(_, written)| written);
+                resets.broadcasts.insert(port);
+            }
+        }
+    }
+    by_tick
 }
 
 fn channel_timelines(by_track: &[Vec<Stated>]) -> BTreeMap<Statement, Timeline<Option<u8>>> {
