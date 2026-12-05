@@ -10,6 +10,7 @@ pub enum SysExOrderAgainst {
     Tuning,
     ChannelMessage,
     Strike,
+    MasterVolume,
 }
 
 /// Everything `battuta` can fail at. One variant per condition a caller could

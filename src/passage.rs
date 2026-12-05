@@ -294,12 +294,21 @@ fn keeps_the_sysex_orders(sysex: &[SysExLanding<'_>], landings: &[Landing]) -> R
             other_tick,
             against,
         };
-        if let Some(other) = sysex[index + 1..].iter().find(|other| {
-            loses_order_with(other.track, other.from)
-                && (rank::sysex_tunings_conflict(&message.payload, &other.payload)
-                    || rank::mixed_default_tunings_conflict(&message.payload, &other.payload))
-        }) {
-            return Err(refusal(other.track, other.from, SysExOrderAgainst::Tuning));
+        for other in sysex[index + 1..]
+            .iter()
+            .filter(|other| loses_order_with(other.track, other.from))
+        {
+            let (first, second) = (&message.payload, &other.payload);
+            let against = if rank::sysex_tunings_conflict(first, second)
+                || rank::mixed_default_tunings_conflict(first, second)
+            {
+                SysExOrderAgainst::Tuning
+            } else if rank::broadcast_master_volumes_conflict(first, second) {
+                SysExOrderAgainst::MasterVolume
+            } else {
+                continue;
+            };
+            return Err(refusal(other.track, other.from, against));
         }
 
         // General MIDI System On resets channel state (#113, #136).

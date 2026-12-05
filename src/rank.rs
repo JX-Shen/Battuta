@@ -747,6 +747,21 @@ pub(crate) fn gm_system_on_resets(payload: &[u8], message: MidiMessage) -> bool 
     }
 }
 
+/// Universal Real-Time Device Control / Master Volume, All Call address.
+/// See the MIDI Association's Universal System Exclusive table and #156.
+fn broadcast_master_volume(payload: &[u8]) -> Option<u16> {
+    let [0x7f, 0x7f, 0x04, 0x01, low @ 0..=0x7f, high @ 0..=0x7f, 0xf7] = payload else {
+        return None;
+    };
+    Some(u16::from(*high) << 7 | u16::from(*low))
+}
+
+pub(crate) fn broadcast_master_volumes_conflict(first: &[u8], second: &[u8]) -> bool {
+    broadcast_master_volume(first)
+        .zip(broadcast_master_volume(second))
+        .is_some_and(|(first, second)| first != second)
+}
+
 /// Real-time Scale/Octave Tuning messages that disagree on a shared target
 /// do not commute. Uses CA-021/RP-020 and complete SMF SysEx payloads,
 /// including EOX (#113).

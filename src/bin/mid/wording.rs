@@ -2494,14 +2494,18 @@ pub fn error_detail(error: &battuta::Error) -> String {
             other_tick,
             against,
         } => {
-            let against = match against {
-                SysExOrderAgainst::Tuning => "another SysEx tuning",
-                SysExOrderAgainst::ChannelMessage => "a channel message",
-                SysExOrderAgainst::Strike => "a strike that reads the tuning",
-                _ => "another message",
+            let (message, against) = match against {
+                SysExOrderAgainst::Tuning => ("a SysEx message", "another SysEx tuning"),
+                SysExOrderAgainst::ChannelMessage => ("a SysEx message", "a channel message"),
+                SysExOrderAgainst::Strike => ("a SysEx message", "a strike that reads the tuning"),
+                SysExOrderAgainst::MasterVolume => (
+                    "a broadcast Master Volume write",
+                    "another broadcast Master Volume write",
+                ),
+                _ => ("a SysEx message", "another message"),
             };
             format!(
-                "this passage would put a SysEx message from tick {sysex_tick} on track {sysex_track} \
+                "this passage would put {message} from tick {sysex_tick} on track {sysex_track} \
                  and {against} from tick {other_tick} on track {other_track} at its first Tick. The Take \
                  orders those messages by Tick. On different tracks the passage would state no order \
                  between them. Nothing has been written.\n\n\
