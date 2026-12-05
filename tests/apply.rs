@@ -2744,6 +2744,101 @@ fn a_carried_cross_track_gm_reset_meeting_stays_usable() {
     }
 }
 
+fn midi_port(tick: u32, port: u8) -> (u32, midly::TrackEventKind<'static>) {
+    (
+        tick,
+        midly::TrackEventKind::Meta(midly::MetaMessage::MidiPort(midly::num::u7::new(port))),
+    )
+}
+
+fn routed_gm_reset(
+    packets: &[(u32, midly::TrackEventKind<'static>)],
+    port: Option<u8>,
+) -> Vec<(u32, midly::TrackEventKind<'static>)> {
+    port.map(|port| midi_port(0, port))
+        .into_iter()
+        .chain(packets.iter().copied())
+        .chain([midi_port(GM_RESET_TICK, 1)])
+        .collect()
+}
+
+#[test]
+fn a_new_program_uses_its_written_port_against_a_gm_reset() {
+    use common::{apply_state_case, build_state_tracks, program_change, release, strike};
+
+    let dir = tempfile::tempdir().unwrap();
+    let request = r#"{"kind":"set_program","track":1,"channel":0,"tick":960,"program":40}"#;
+    let voice = |program: bool| {
+        let mut events = vec![midi_port(960, 1)];
+        events.extend(program.then(|| program_change(960, 40)));
+        events.extend([midi_port(1080, 2), strike(1080, 60), release(1440, 60)]);
+        events
+    };
+    for packets in gm_reset_packets() {
+        for reset_port in [Some(0), Some(1), None] {
+            let reset = routed_gm_reset(&packets, reset_port);
+            let source = build_state_tracks(
+                &dir.path().join("source.mid"),
+                &[reset.clone(), voice(false)],
+            );
+            let allowance = if reset_port == Some(0) {
+                &[][..]
+            } else {
+                refuses_gm_reset_meeting(&source, request, "program change", "t1:c0:s960");
+                &["t1:c0:s960"][..]
+            };
+            let actual = apply_state_case(&source, request, allowance, true);
+            let expected =
+                build_state_tracks(&dir.path().join("expected.mid"), &[reset, voice(true)]);
+            assert_eq!(event_stream(&actual), event_stream(&expected));
+            std::fs::remove_file(actual).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_moved_strike_uses_its_destination_port_against_a_gm_reset() {
+    use common::{apply_state_case, build_state_tracks, release, strike};
+
+    let dir = tempfile::tempdir().unwrap();
+    let request = r#"{"kind":"move_note","id":"t1:c0:p60:s1080:n0","delta_ticks":-120}"#;
+    let voice = |strike_tick, release_tick| {
+        let mut events = vec![
+            midi_port(960, 1),
+            midi_port(1000, 2),
+            strike(strike_tick, 60),
+            release(release_tick, 60),
+        ];
+        events.sort_by_key(|&(tick, _)| tick);
+        events
+    };
+    for packets in gm_reset_packets() {
+        let ports = if packets.len() == 1 {
+            &[Some(1)][..]
+        } else {
+            &[Some(0), Some(1), None][..]
+        };
+        for &reset_port in ports {
+            let reset = routed_gm_reset(&packets, reset_port);
+            let source = build_state_tracks(
+                &dir.path().join("source.mid"),
+                &[reset.clone(), voice(1080, 1110)],
+            );
+            let allowance = if reset_port == Some(0) {
+                &[][..]
+            } else {
+                refuses_gm_reset_meeting(&source, request, "strikes", "t0:c0:s960");
+                &["t0:c0:s960"][..]
+            };
+            let actual = apply_state_case(&source, request, allowance, true);
+            let expected =
+                build_state_tracks(&dir.path().join("expected.mid"), &[reset, voice(960, 990)]);
+            assert_eq!(event_stream(&actual), event_stream(&expected));
+            std::fs::remove_file(actual).unwrap();
+        }
+    }
+}
+
 #[test]
 fn an_added_note_can_reassign_an_existing_release_message() {
     let dir = tempfile::tempdir().unwrap();
