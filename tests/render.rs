@@ -515,6 +515,68 @@ fn fake_with_diagnostic(dir: &Path, diagnostic: &str) -> common::FakeFluidsynth 
 }
 
 #[test]
+fn library_render_keeps_the_stderr_inherited_at_synthesiser_start() {
+    use std::os::fd::AsRawFd;
+    use std::process::Command;
+
+    const SCRATCH: &str = "BATTUTA_TEST_LIBRARY_RENDER_STDERR";
+    const CLOSED: &str = "BATTUTA_TEST_LIBRARY_RENDER_STDERR_CLOSED";
+    const DIAGNOSTIC: &str = "fluidsynth: warning: Ignoring unrecognized meta event type 0x21";
+    if let Some(scratch) = std::env::var_os(SCRATCH) {
+        let scratch = PathBuf::from(scratch);
+        let later = std::fs::File::create(scratch.join("later.log")).unwrap();
+        if std::env::var_os(CLOSED).is_some() {
+            // SAFETY: this subprocess owns the inherited descriptor.
+            assert_eq!(unsafe { libc::close(libc::STDERR_FILENO) }, 0);
+        }
+        battuta::render::render(
+            Path::new(FIXTURE),
+            None,
+            Some(scratch.join("chosen.sf2")),
+            &scratch.join("rendered.wav"),
+            &mut |_| {
+                // SAFETY: the test redirects stderr only in its disposable subprocess.
+                let fd = unsafe { libc::dup2(later.as_raw_fd(), libc::STDERR_FILENO) };
+                assert_eq!(fd, libc::STDERR_FILENO);
+            },
+        )
+        .unwrap();
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    common::fake_soundfont(&dir.path().join("chosen.sf2"));
+    let fake = fake_with_diagnostic(dir.path(), DIAGNOSTIC);
+    std::fs::write(&fake.renders, wave(&[1, 2, 3, 4])).unwrap();
+    for closed in [false, true] {
+        let mut host = Command::new(std::env::current_exe().unwrap());
+        host.args([
+            "--exact",
+            "library_render_keeps_the_stderr_inherited_at_synthesiser_start",
+        ])
+        .env(SCRATCH, dir.path())
+        .env("PATH", &fake.dir);
+        if closed {
+            host.env(CLOSED, "1");
+        }
+        let output = host.output().unwrap();
+        assert!(
+            output.status.success(),
+            "closed stderr {closed}: {output:?}"
+        );
+        let original = String::from_utf8(output.stderr).unwrap();
+        let later = std::fs::read_to_string(dir.path().join("later.log")).unwrap();
+        let expected = if closed {
+            String::new()
+        } else {
+            format!("{DIAGNOSTIC}\n")
+        };
+        assert_eq!(original, expected, "later log: {later:?}");
+        assert!(later.is_empty(), "{later:?}");
+    }
+}
+
+#[test]
 fn a_reported_audio_write_failure_does_not_publish_a_valid_wav_prefix() {
     let diagnostic = "fluidsynth: error: Audio file write error: System error : File too large.";
     let complete = wave(&[1, 2, 3, 4, 5, 6, 7, 8]);
