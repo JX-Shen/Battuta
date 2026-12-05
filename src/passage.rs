@@ -281,6 +281,7 @@ impl LandingState {
 struct SysExLanding<'a> {
     track: usize,
     from: u32,
+    port: Option<u8>,
     payload: Cow<'a, [u8]>,
 }
 
@@ -299,11 +300,12 @@ fn keeps_the_sysex_orders(sysex: &[SysExLanding<'_>], landings: &[Landing]) -> R
             .filter(|other| loses_order_with(other.track, other.from))
         {
             let (first, second) = (&message.payload, &other.payload);
+            let distinct_ports = matches!((message.port, other.port), (Some(a), Some(b)) if a != b);
             let against = if rank::sysex_tunings_conflict(first, second)
                 || rank::mixed_default_tunings_conflict(first, second)
             {
                 SysExOrderAgainst::Tuning
-            } else if rank::broadcast_master_volumes_conflict(first, second) {
+            } else if !distinct_ports && rank::broadcast_master_volumes_conflict(first, second) {
                 SysExOrderAgainst::MasterVolume
             } else {
                 continue;
@@ -556,6 +558,7 @@ impl<'a> PassageTrack<'a> {
 struct PendingSysEx {
     from: u32,
     at: Option<u32>,
+    port: Option<u8>,
     landing_payload: Option<Vec<u8>>,
 }
 
@@ -576,10 +579,12 @@ fn restricted<'a>(
     let mut sysex: Option<PendingSysEx> = None;
     let mut source_prefix = None;
     let mut carried_prefix = None;
-    let mut sysex_lands = |from, payload| {
+    let mut source_port = None;
+    let mut sysex_lands = |from, port, payload| {
         sysex_landings.push(SysExLanding {
             track: index_of_track,
             from,
+            port,
             payload,
         });
     };
@@ -645,6 +650,7 @@ fn restricted<'a>(
             TrackEventKind::Meta(MetaMessage::MidiChannel(channel)) => {
                 source_prefix = Some((channel.as_int(), tick));
             }
+            TrackEventKind::Meta(MetaMessage::MidiPort(port)) => source_port = Some(port.as_int()),
             _ => {}
         }
         if let TrackEventKind::Midi {
@@ -690,18 +696,24 @@ fn restricted<'a>(
                 }
                 if bytes.ends_with(&[0xf7]) {
                     if at == Some(0) {
-                        sysex_lands(tick, Cow::Borrowed(bytes));
+                        sysex_lands(tick, source_port, Cow::Borrowed(bytes));
                     }
                 } else {
                     sysex = Some(PendingSysEx {
                         from: tick,
                         at,
+                        port: source_port,
                         landing_payload: (at == Some(0)).then(|| bytes.to_vec()),
                     });
                 }
             }
             TrackEventKind::Escape(bytes) => {
                 if let Some(pending) = sysex.as_mut() {
+                    // A complete message has a written port only when all its
+                    // packets have that port (#156).
+                    if pending.port != source_port {
+                        pending.port = None;
+                    }
                     if tick < span.start {
                         at = Some(0);
                     }
@@ -718,7 +730,7 @@ fn restricted<'a>(
                     }
                     if bytes.ends_with(&[0xf7]) {
                         if let Some(payload) = pending.landing_payload.take() {
-                            sysex_lands(pending.from, Cow::Owned(payload));
+                            sysex_lands(pending.from, pending.port, Cow::Owned(payload));
                         }
                         sysex = None;
                     }
