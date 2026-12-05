@@ -85,10 +85,11 @@ use std::path::PathBuf;
 /// and `lowest_at`.
 ///
 /// Reset All Controllers (CC121) resets the Controllers listed by RP-015 and
-/// leaves other Controller values in force. An affected Controller reads as
+/// leaves other Controller values in force. A completed broadcast GM System On
+/// resets all Controllers. An affected Controller reads as
 /// reset until restated. A reset differs from every value and from `unstated`,
 /// while two resets agree wherever each was sent. A side says a reset where it happens — `100 ->
-/// reset at bar 3 beat 1+120 (Reset All Controllers)`. This continuing-state
+/// reset at bar 3 beat 1+120`. This continuing-state
 /// reading gives the reset's location without substituting a Controller value. A
 /// side's extremes and resets are said in the order they happen, and an extreme
 /// reached after a reset is named `peak` or `lowest` rather than `up to` or
@@ -166,7 +167,7 @@ use std::path::PathBuf;
 /// the possibilities on the two sides have no value in common.
 /// Channel-state/strike sites appear separately under
 /// `unranked_state_sites`. Determinate differences elsewhere remain reported.
-/// A Controller candidate whose `value` is null is a Reset All Controllers:
+/// A Controller candidate whose `value` is null is an applicable reset:
 /// that track's last word at that Tick is a reset, printed `reset from track N`.
 ///
 /// A matched note reports everything about it that differs, in the fixed order

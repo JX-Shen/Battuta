@@ -110,7 +110,7 @@ impl Take {
         self.bend_events(false)
     }
 
-    // CC121 contributes to the effective reading at its written position (#110).
+    // CC121 and broadcast GM System On contribute to the effective reading (#110, #158).
     pub(crate) fn effective_bends(&self) -> Result<Vec<StatedBend>> {
         self.bend_events(true)
     }
@@ -118,13 +118,23 @@ impl Take {
     fn bend_events(&self, include_resets: bool) -> Result<Vec<StatedBend>> {
         let smf = self.smf()?;
         let mut found = Vec::new();
+        let mut broadcasts = Vec::new();
+        let mut ports: [_; 16] = std::array::from_fn(|_| Vec::new());
 
         for (track, events) in smf.tracks.iter().enumerate() {
             let name = crate::take::track_names(events);
-            let mut tick = 0u32;
-            for event in events {
-                tick += event.delta.as_int();
-                let TrackEventKind::Midi { channel, message } = event.kind else {
+            let timed = crate::uncompared::timed_track(events);
+            if include_resets {
+                broadcasts.extend(
+                    crate::uncompared::routed_gm_system_on(
+                        timed.clone().map(|(tick, kind, _)| (tick, kind)),
+                    )
+                    .filter(|reset| reset.is_broadcast())
+                    .map(|reset| (reset.tick, track, reset.event, name.clone(), reset.port)),
+                );
+            }
+            for (index, (tick, event, port)) in timed.enumerate() {
+                let TrackEventKind::Midi { channel, message } = event else {
                     continue;
                 };
                 let value = match message {
@@ -137,20 +147,48 @@ impl Take {
                     }
                     _ => continue,
                 };
-                found.push(StatedBend {
-                    track,
-                    track_names: name.clone(),
-                    channel: channel.as_int(),
-                    tick,
-                    value,
-                });
+                let channel = channel.as_int();
+                ports[usize::from(channel)].push((tick, track, port));
+                found.push((
+                    index,
+                    StatedBend {
+                        track,
+                        track_names: name.clone(),
+                        channel,
+                        tick,
+                        value,
+                    },
+                ));
             }
         }
 
-        // Stable listing order preserves within-track order, not cross-track
-        // precedence. The continuing reading is resolved by timeline — #42.
-        found.sort_by_key(|found| found.tick);
-        Ok(found)
+        for channel in &mut ports {
+            channel.sort_by_key(|&(tick, track, _)| (tick, track));
+        }
+        for (tick, track, index, name, port) in broadcasts {
+            for channel in 0..16 {
+                if crate::uncompared::broadcast_reaches_setting(
+                    port,
+                    tick,
+                    &ports[usize::from(channel)],
+                    |position| *position,
+                ) {
+                    found.push((
+                        index,
+                        StatedBend {
+                            track,
+                            track_names: name.clone(),
+                            channel,
+                            tick,
+                            value: crate::rank::RESET_BEND,
+                        },
+                    ));
+                }
+            }
+        }
+        // The event position preserves within-track order at the completion.
+        found.sort_by_key(|(index, bend)| (bend.tick, bend.track, *index));
+        Ok(found.into_iter().map(|(_, bend)| bend).collect())
     }
 
     /// How far each channel of a passage is bent when it begins, and where the

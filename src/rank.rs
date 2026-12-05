@@ -22,7 +22,7 @@ use crate::parameter::{
 use crate::program::{ProgramHistory, ProgramSelection};
 use crate::take::Take;
 use crate::{Parameter, ParameterKind, ParameterTarget};
-use midly::{num::u7, MidiMessage, TrackEventKind};
+use midly::{num::u7, MetaMessage, MidiMessage, TrackEventKind};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -742,6 +742,7 @@ pub(crate) fn gm_system_on_resets(payload: &[u8], message: MidiMessage) -> bool 
         MidiMessage::PitchBend { .. }
         | MidiMessage::ChannelAftertouch { .. }
         | MidiMessage::Aftertouch { .. } => payload[1] == 0x7f,
+        MidiMessage::NoteOn { .. } => payload[1] == 0x7f && is_strike(&message),
         _ => false,
     }
 }
@@ -961,6 +962,8 @@ fn pairs<T>(
 pub(crate) struct KeyHistory {
     notes: BTreeMap<(u8, u8), SwitchHistory>,
     cuts: BTreeMap<u8, SwitchHistory>,
+    broadcasts: SwitchHistory,
+    ports: BTreeMap<usize, BTreeMap<usize, u7>>,
     portamento: BTreeMap<u8, SwitchHistory>,
     sequential: bool,
 }
@@ -972,6 +975,7 @@ struct SwitchWrite {
     track: usize,
     order: usize,
     on: bool,
+    port: Option<u7>,
 }
 
 impl KeyHistory {
@@ -981,20 +985,65 @@ impl KeyHistory {
             ..Self::default()
         };
         for (track, events) in smf.tracks.iter().enumerate() {
-            let mut tick = 0;
-            for (order, event) in events.iter().enumerate() {
-                tick += event.delta.as_int();
-                keys.record(track, tick, order, event.kind);
+            let positioned = events.iter().enumerate().scan(0, |tick, (order, event)| {
+                *tick += event.delta.as_int();
+                Some((order, *tick, event.kind))
+            });
+            keys.record_broadcasts(track, positioned.clone());
+            for (order, tick, kind) in positioned {
+                keys.record(track, tick, order, kind);
             }
         }
         keys
     }
 
+    fn record_broadcasts<'a>(
+        &mut self,
+        track: usize,
+        events: impl Iterator<Item = (usize, u32, TrackEventKind<'a>)> + Clone,
+    ) {
+        let mut resets = crate::uncompared::routed_gm_system_on(
+            events.clone().map(|(_, tick, kind)| (tick, kind)),
+        )
+        .filter(|reset| reset.is_broadcast())
+        .peekable();
+        for (index, (order, tick, _)) in events.enumerate() {
+            if resets.peek().is_none() {
+                break;
+            }
+            if let Some(reset) = resets.next_if(|reset| reset.event == index) {
+                self.broadcasts.entry(tick).or_default().push(SwitchWrite {
+                    track,
+                    order,
+                    on: false,
+                    port: reset.port,
+                });
+            }
+        }
+    }
+
+    fn port_at(&self, (track, order): (usize, usize)) -> Option<u7> {
+        self.ports
+            .get(&track)?
+            .range(..=order)
+            .next_back()
+            .map(|(_, port)| *port)
+    }
+
+    fn applies(&self, write: &SwitchWrite, track: usize, port: Option<u7>) -> bool {
+        (!self.sequential || write.track == track)
+            && crate::uncompared::ports_may_share(write.port, port)
+    }
+
     fn record(&mut self, track: usize, tick: u32, order: usize, kind: TrackEventKind<'_>) {
+        if let TrackEventKind::Meta(MetaMessage::MidiPort(port)) = kind {
+            self.ports.entry(track).or_default().insert(order, port);
+        }
         let TrackEventKind::Midi { channel, message } = kind else {
             return;
         };
         let channel = channel.as_int();
+        let port = self.port_at((track, order));
         let (history, on) = match message {
             MidiMessage::NoteOn { key, vel } => (
                 self.notes.entry((channel, key.as_int())).or_default(),
@@ -1023,10 +1072,12 @@ impl KeyHistory {
             }
             _ => return,
         };
-        history
-            .entry(tick)
-            .or_default()
-            .push(SwitchWrite { track, order, on });
+        history.entry(tick).or_default().push(SwitchWrite {
+            track,
+            order,
+            on,
+            port,
+        });
     }
 
     /// Whether the history supplies an unheld key before the pair (#111, #133).
@@ -1041,7 +1092,17 @@ impl KeyHistory {
         if self.sequential && first.0 != second.0 {
             return false;
         }
-        let histories = [self.notes.get(&(channel, key)), self.cuts.get(&channel)];
+        let histories = [
+            self.notes.get(&(channel, key)),
+            self.cuts.get(&channel),
+            Some(&self.broadcasts),
+        ];
+        let first_port = self.port_at(first);
+        let second_port = self.port_at(second);
+        if !crate::uncompared::ports_may_share(first_port, second_port) {
+            return false;
+        }
+        let port = first_port.or(second_port);
         let mut prefix = BTreeMap::<usize, SwitchWrite>::new();
         let mut another_track_strikes = false;
         for write in histories
@@ -1050,7 +1111,7 @@ impl KeyHistory {
             .filter_map(|events| events.get(&tick))
             .flatten()
         {
-            if self.sequential && first.0 != write.track {
+            if !self.applies(write, first.0, port) {
                 continue;
             }
             let limit = [first, second]
@@ -1079,24 +1140,26 @@ impl KeyHistory {
             return prefix.values().all(|write| !write.on);
         }
 
-        self.earlier_writes(histories, tick, first.0)
+        self.earlier_writes(histories, tick, first.0, port)
             .values()
             .all(|write| !write.on)
     }
 
     fn earlier_writes(
         &self,
-        histories: [Option<&SwitchHistory>; 2],
+        histories: [Option<&SwitchHistory>; 3],
         tick: u32,
         track: usize,
+        port: Option<u7>,
     ) -> BTreeMap<usize, SwitchWrite> {
         let previous = histories
             .into_iter()
             .flatten()
             .filter_map(|events| {
-                events.range(..tick).rev().find(|(_, writes)| {
-                    !self.sequential || writes.iter().any(|write| write.track == track)
-                })
+                events
+                    .range(..tick)
+                    .rev()
+                    .find(|(_, writes)| writes.iter().any(|write| self.applies(write, track, port)))
             })
             .map(|(&tick, _)| tick)
             .max();
@@ -1107,7 +1170,7 @@ impl KeyHistory {
             .filter_map(|events| events.get(&previous?))
             .flatten()
         {
-            if self.sequential && track != write.track {
+            if !self.applies(write, track, port) {
                 continue;
             }
             let latest = last_by_track.entry(write.track).or_insert(*write);
@@ -1120,17 +1183,19 @@ impl KeyHistory {
 
     fn settled_before(
         &self,
-        histories: [Option<&SwitchHistory>; 2],
+        histories: [Option<&SwitchHistory>; 3],
         tick: u32,
         track: usize,
         order: usize,
     ) -> Option<bool> {
+        let port = self.port_at((track, order));
         let at_tick = || {
             histories
                 .into_iter()
                 .flatten()
                 .filter_map(|history| history.get(&tick))
                 .flatten()
+                .filter(|write| self.applies(write, track, port))
         };
         let on = if let Some(write) = at_tick()
             .filter(|write| write.track == track && write.order < order)
@@ -1138,7 +1203,9 @@ impl KeyHistory {
         {
             write.on
         } else {
-            let mut preceding = self.earlier_writes(histories, tick, track).into_values();
+            let mut preceding = self
+                .earlier_writes(histories, tick, track, port)
+                .into_values();
             let on = preceding.next().is_some_and(|write| write.on);
             if preceding.any(|write| write.on != on) {
                 return None;
@@ -1162,15 +1229,24 @@ impl KeyHistory {
     ) -> bool {
         // CC65 switches the glide on/off (MIDI 1.0 4.2.1, #134). Read the
         // written overlap and switch; CC84 belongs to its own consumed state.
-        self.settled_before([self.portamento.get(&channel), None], tick, track, order)
-            .is_some_and(|before| before != on)
+        self.settled_before(
+            [self.portamento.get(&channel), None, Some(&self.broadcasts)],
+            tick,
+            track,
+            order,
+        )
+        .is_some_and(|before| before != on)
             && self
                 .notes
                 .range((channel, 0)..=(channel, 127))
                 .any(|(&(_, other), writes)| {
                     other != key
                         && self.settled_before(
-                            [Some(writes), self.cuts.get(&channel)],
+                            [
+                                Some(writes),
+                                self.cuts.get(&channel),
+                                Some(&self.broadcasts),
+                            ],
                             tick,
                             track,
                             order,
@@ -1298,8 +1374,20 @@ pub(crate) fn cross_track_pairs<'a, T: Copy>(
 ) {
     let mut sites = BTreeMap::new();
     let mut keys = KeyHistory::default();
+    let mut system_events = BTreeMap::<_, Vec<_>>::new();
     for (order, (track, tick, kind, fact)) in events.enumerate() {
         keys.record(track, tick, order, kind);
+        if matches!(
+            kind,
+            TrackEventKind::SysEx(_)
+                | TrackEventKind::Escape(_)
+                | TrackEventKind::Meta(MetaMessage::MidiPort(_))
+        ) {
+            system_events
+                .entry(track)
+                .or_default()
+                .push((order, tick, kind));
+        }
         let TrackEventKind::Midi { channel, message } = kind else {
             continue;
         };
@@ -1311,6 +1399,9 @@ pub(crate) fn cross_track_pairs<'a, T: Copy>(
                 .or_insert_with(Vec::new)
                 .push((message, (track, message, fact, order)));
         }
+    }
+    for (track, events) in system_events {
+        keys.record_broadcasts(track, events.iter().copied());
     }
     for (tick, groups) in sites {
         pairs(

@@ -174,7 +174,7 @@ tempo at tick 4320: 120 bpm (500000 us per quarter), stated at tick 0
 
 no programs stated
 
-channel 0  CC11 (expression controller)          reset at bar 3 beat 1+120 (Reset All Controllers)
+channel 0  CC11 (expression controller)          reset at bar 3 beat 1+120
 channel 1  CC64 (damper pedal on/off (sustain))  0
 
 channel 0  bend  0
@@ -238,7 +238,7 @@ fn inspect_resets_expression_and_keeps_volume_in_force() {
         human
             .lines()
             .any(|line| line.starts_with("channel 0  CC11 ")
-                && line.ends_with("reset at bar 2 beat 1 (Reset All Controllers)")),
+                && line.ends_with("reset at bar 2 beat 1")),
         "{human}"
     );
 }
@@ -330,7 +330,7 @@ fn a_later_statement_reads_as_its_value_again() {
 
     assert_eq!(
         controller_line(&take, "2:2"),
-        "channel 0  CC11 (expression controller)  reset at bar 2 beat 1 (Reset All Controllers)"
+        "channel 0  CC11 (expression controller)  reset at bar 2 beat 1"
     );
     assert_eq!(
         controller_line(&take, "3:3"),
@@ -354,12 +354,12 @@ fn a_reset_inside_the_passage_is_said_on_the_row() {
     assert_eq!(
         controller_line(&take, "1:2"),
         "channel 0  CC11 (expression controller)  100  \
-         reset at bar 2 beat 1 (Reset All Controllers)"
+         reset at bar 2 beat 1"
     );
     assert_eq!(
         controller_line(&take, "2:3"),
         "channel 0  CC11 (expression controller)  \
-         reset at bar 2 beat 1 (Reset All Controllers)  \
+         reset at bar 2 beat 1  \
          peak 70 at bar 3 beat 1, lowest 70 at bar 3 beat 1"
     );
 
@@ -386,7 +386,7 @@ fn diff_reports_a_reset_as_a_controller_difference() {
     assert_eq!(
         common::human_output(&["diff", common::EXPRESSIVE, path]),
         "controller  bar 3 beat 1+120 onwards  channel 0  CC11 (expression controller)  \
-         100 -> reset at bar 3 beat 1+120 (Reset All Controllers)\n\
+         100 -> reset at bar 3 beat 1+120\n\
          bend        bar 3 beat 1+120 onwards  channel 0  unstated -> 0\n\
          not compared: channel mode message (before 1, after 2), MIDI messages in context (before 1, after 2)\n  \
          message placement differs on track 1 at Tick 3000\n"
@@ -441,7 +441,7 @@ fn a_reset_inside_a_span_is_said_on_its_side() {
         "\
 controller  bar 1 beat 1 onwards  channel 0  CC11 (expression controller)
   before    90
-  after     100, reset at bar 2 beat 1 (Reset All Controllers), ends at 100
+  after     100, reset at bar 2 beat 1, ends at 100
 bend        bar 2 beat 1 onwards  channel 0  unstated -> 0
 not compared: channel mode message (before 0, after 1), MIDI messages in context (before 0, after 1)
   message placement differs on track 1 at Tick 1920
@@ -492,7 +492,7 @@ fn a_span_side_states_its_reset_in_time_order_and_no_fall_across_it() {
         "\
 controller  bar 1 beat 1+300 onwards  channel 0  CC11 (expression controller)
   before    20
-  after     10, reset at bar 1 beat 2+120 (Reset All Controllers), lowest 5 at bar 1 beat 2+420, ends at 5
+  after     10, reset at bar 1 beat 2+120, lowest 5 at bar 1 beat 2+420, ends at 5
 bend        bar 1 beat 2+120 onwards  channel 0  unstated -> 0
 not compared: channel mode message (before 0, after 1), MIDI messages in context (before 0, after 1)
   message placement differs on track 1 at Tick 600
@@ -522,7 +522,7 @@ not compared: channel mode message (before 0, after 1), MIDI messages in context
         "\
 controller  bar 1 beat 1+300 onwards  channel 0  CC11 (expression controller)
   before    20
-  after     10, down to 5 at bar 1 beat 1+450, reset at bar 1 beat 2+120 (Reset All Controllers), peak 50 at bar 1 beat 2+420, ends at 50
+  after     10, down to 5 at bar 1 beat 1+450, reset at bar 1 beat 2+120, peak 50 at bar 1 beat 2+420, ends at 50
 bend        bar 1 beat 2+120 onwards  channel 0  unstated -> 0
 not compared: channel mode message (before 0, after 1), MIDI messages in context (before 0, after 1)
   message placement differs on track 1 at Tick 600
@@ -540,7 +540,7 @@ fn an_inspect_row_states_its_reset_in_time_order() {
     assert_eq!(
         controller_line(&take, "1:1"),
         "channel 0  CC11 (expression controller)  unstated  \
-         peak 10 at bar 1 beat 1+300, reset at bar 1 beat 2+120 (Reset All Controllers), \
+         peak 10 at bar 1 beat 1+300, reset at bar 1 beat 2+120, \
          lowest 5 at bar 1 beat 2+420"
     );
 }
@@ -1080,4 +1080,214 @@ fn reset_centres_the_effective_bend_in_written_order() {
         })
     );
     assert_eq!(listing["stated_bends"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn broadcast_gm_reset_centres_bend_at_completion() {
+    use TrackEventKind::{Escape, SysEx};
+
+    let dir = tempfile::tempdir().unwrap();
+    for (packets, centred) in [
+        (vec![(1920, SysEx(&[0x7e, 0x7f, 9, 1, 0xf7]))], true),
+        (
+            vec![(1920, SysEx(&[0x7e, 0x7f, 9])), (1920, Escape(&[1, 0xf7]))],
+            true,
+        ),
+        (
+            vec![(1919, SysEx(&[0x7e, 0x7f, 9])), (1920, Escape(&[1, 0xf7]))],
+            true,
+        ),
+        (vec![(1919, SysEx(&[0x7e, 0x7f, 9, 1]))], false),
+    ] {
+        let example = |name, restatement| {
+            let mut events = vec![(480, common::pitch_bend(0, -4096).1)];
+            events.extend(packets.iter().copied());
+            if let Some(value) = restatement {
+                events.push((1921, common::pitch_bend(0, value).1));
+            }
+            events.push((2400, common::pitch_bend(0, 2000).1));
+            take(dir.path(), name, &[events])
+        };
+        let base = example("base.mid", None);
+        let current = if centred { 0 } else { -4096 };
+        let other = if centred { -4096 } else { 0 };
+        let listing = json(&["inspect", base.to_str().unwrap(), "--bars", "2:2", "--json"]);
+        assert_eq!(
+            listing["bends"][0]["value"],
+            json!({"kind":"determinate","value":current}),
+            "{packets:?}"
+        );
+        let diff = |before: &Path, after: &Path| {
+            json(&[
+                "diff",
+                before.to_str().unwrap(),
+                after.to_str().unwrap(),
+                "--tolerance",
+                "0",
+                "--json",
+            ])
+        };
+        let same = example("same.mid", Some(current));
+        assert_eq!(diff(&base, &same)["bends"], json!([]));
+        let changed = example("changed.mid", Some(other));
+        for (before, after, start, end) in [
+            (&base, &changed, current, other),
+            (&changed, &base, other, current),
+        ] {
+            let result = diff(before, after);
+            let bend = &result["bends"][0];
+            assert_eq!(bend["from"], 1921);
+            assert_eq!(bend["until"], 2400);
+            assert_eq!(bend["before"]["at_start"], start);
+            assert_eq!(bend["after"]["at_start"], end);
+        }
+    }
+}
+
+#[test]
+fn broadcast_gm_reset_ends_volume_when_the_message_completes() {
+    use TrackEventKind::{Escape, SysEx};
+
+    let dir = tempfile::tempdir().unwrap();
+    for (packets, until) in [
+        (vec![(1920, SysEx(&[0x7e, 0x7f, 9, 1, 0xf7]))], Some(1920)),
+        (
+            vec![(1920, SysEx(&[0x7e, 0x7f, 9])), (1920, Escape(&[1, 0xf7]))],
+            Some(1920),
+        ),
+        (
+            vec![(1919, SysEx(&[0x7e, 0x7f, 9])), (1920, Escape(&[1, 0xf7]))],
+            Some(1920),
+        ),
+        (vec![(1919, SysEx(&[0x7e, 0x7f, 9, 1]))], None),
+        (vec![(1920, reset(0))], None),
+    ] {
+        let example = |name, volume| {
+            let mut events = vec![(480, control(0, 7, volume))];
+            events.extend(packets.iter().copied());
+            take(dir.path(), name, &[events])
+        };
+        let original = example("original.mid", 125);
+        let softer = example("softer.mid", 24);
+        let listing = json(&[
+            "inspect",
+            original.to_str().unwrap(),
+            "--bars",
+            "2:2",
+            "--json",
+        ]);
+        let expected = if let Some(at) = until {
+            json!({"kind":"reset","at":at})
+        } else {
+            json!({"kind":"determinate","value":125})
+        };
+        assert_eq!(controller(&listing, 0, 7)["value"], expected, "{packets:?}");
+        let diff = json(&[
+            "diff",
+            original.to_str().unwrap(),
+            softer.to_str().unwrap(),
+            "--json",
+        ]);
+        assert_eq!(diff["controllers"][0]["from"], 480);
+        assert_eq!(diff["controllers"][0]["until"], json!(until));
+    }
+}
+
+#[test]
+fn a_broadcast_on_an_explicitly_different_output_leaves_bend_and_volume_in_force() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = |number: u8| {
+        (
+            0,
+            TrackEventKind::Meta(MetaMessage::MidiPort(number.into())),
+        )
+    };
+    let make = |name, volume, bend| {
+        take(
+            dir.path(),
+            name,
+            &[
+                vec![
+                    port(0),
+                    (480, control(0, 7, volume)),
+                    (480, common::pitch_bend(0, bend).1),
+                ],
+                vec![
+                    port(1),
+                    (1919, TrackEventKind::SysEx(&[0x7e, 0x7f, 9])),
+                    (1920, TrackEventKind::Escape(&[1, 0xf7])),
+                ],
+            ],
+        )
+    };
+    let before = make("before.mid", 125, -4096);
+    let after = make("after.mid", 24, -2048);
+    let listing = json(&[
+        "inspect",
+        before.to_str().unwrap(),
+        "--bars",
+        "2:2",
+        "--json",
+    ]);
+    assert_eq!(
+        controller(&listing, 0, 7)["value"],
+        json!({"kind":"determinate","value":125})
+    );
+    assert_eq!(
+        listing["bends"][0]["value"],
+        json!({"kind":"determinate","value":-4096})
+    );
+    let diff = json(&[
+        "diff",
+        before.to_str().unwrap(),
+        after.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(diff["controllers"][0]["until"], Value::Null);
+    assert_eq!(diff["bends"][0]["until"], Value::Null);
+}
+
+#[test]
+fn a_controller_edit_is_placed_after_a_broadcast_completed_from_an_earlier_tick() {
+    let dir = tempfile::tempdir().unwrap();
+    let prefix = TrackEventKind::SysEx(&[0x7e, 0x7f, 9]);
+    let completion = TrackEventKind::Escape(&[1, 0xf7]);
+    for (start, tail) in [
+        (vec![], vec![]),
+        (
+            vec![(0, TrackEventKind::Meta(MetaMessage::MidiPort(0.into())))],
+            vec![
+                (480, TrackEventKind::Meta(MetaMessage::MidiPort(1.into()))),
+                (480, strike(60)),
+                (720, release(60)),
+            ],
+        ),
+    ] {
+        let make = |name, pair| {
+            let events = start
+                .iter()
+                .copied()
+                .chain([(479, prefix)])
+                .chain(pair)
+                .chain(tail.iter().copied())
+                .collect();
+            take(dir.path(), name, &[events])
+        };
+        let input = make("input.mid", [(480, control(0, 7, 125)), (480, completion)]);
+        let expected = make(
+            "expected.mid",
+            [(480, completion), (480, control(0, 7, 24))],
+        );
+        let result = common::apply_state_case(
+            &input,
+            r#"{"kind":"set_controller","track":1,"channel":0,"controller":7,"tick":480,"value":24}"#,
+            &[],
+            true,
+        );
+        assert_eq!(
+            common::event_stream(&result),
+            common::event_stream(&expected)
+        );
+        std::fs::remove_file(result).unwrap();
+    }
 }

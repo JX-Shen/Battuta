@@ -14,7 +14,7 @@ use crate::bars::BarRange;
 use crate::error::Result;
 use crate::reading::{Candidate, Reading, Timeline, UnrankedSpan};
 use crate::take::Take;
-use midly::{MidiMessage, TrackEventKind};
+use midly::{num::u7, MidiMessage, TrackEventKind};
 use serde::Serialize;
 use std::sync::Arc;
 
@@ -25,12 +25,12 @@ use std::sync::Arc;
 /// is first reached: #58, under ADR-0009. `lowest` was appended beside `peak`,
 /// which keeps its name and meaning.
 ///
-/// `resets` is the Tick of every Reset All Controllers inside the passage that
+/// `resets` is the Tick of each applicable reset inside the passage that
 /// ends a value of this Controller, appended last: the extremes are values, and
 /// a passage reset part way through says so beside them — #63.
 ///
 /// A candidate is `Option<u8>`: `None` is a track whose last word at that Tick
-/// is a Reset All Controllers — #63.
+/// is a reset — #63, #158.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[non_exhaustive] // #146
 pub struct Controller {
@@ -125,15 +125,18 @@ pub(crate) struct ControllerEvent {
     /// `Rewrite` opens a track into, and the one `Note` records a strike and a
     /// release by.
     pub(crate) event: usize,
+    port: Option<u7>,
 }
 
-/// One Reset All Controllers, and which event of its track sends it.
+/// One reset and the event position where it takes effect.
 #[derive(Debug, Clone)]
 pub(crate) struct ResetEvent {
     track: usize,
     /// The names that track states, as a candidate carries them — #61.
     track_names: Arc<[String]>,
-    channel: u8,
+    // CC121 addresses one channel. Broadcast GM System On resets every channel.
+    channel: Option<u8>,
+    port: Option<u7>,
     tick: u32,
     event: usize,
 }
@@ -152,29 +155,44 @@ pub(crate) fn said(
     channel: u8,
     controller: u8,
 ) -> Vec<Candidate<Option<u8>>> {
-    let said: Vec<_> = statements
+    let statements: Vec<_> = statements
         .iter()
         .filter(|found| found.stated.channel == channel && found.stated.controller == controller)
-        .map(|found| {
-            let stated = &found.stated;
-            (
-                found.event,
-                Candidate {
-                    track: stated.track,
-                    track_names: stated.track_names.clone(),
-                    tick: stated.tick,
-                    value: Some(stated.value),
-                },
-            )
-        })
         .collect();
     let affected_by_reset = crate::rank::resets_controller(controller);
     ordered_effects(
-        said.into_iter()
+        statements
+            .iter()
+            .map(|found| {
+                let stated = &found.stated;
+                (
+                    found.event,
+                    Candidate {
+                        track: stated.track,
+                        track_names: stated.track_names.clone(),
+                        tick: stated.tick,
+                        value: Some(stated.value),
+                    },
+                )
+            })
             .chain(
                 resets
                     .iter()
-                    .filter(|reset| affected_by_reset && reset.channel == channel)
+                    .filter(|reset| match reset.channel {
+                        Some(on) => affected_by_reset && on == channel,
+                        None => crate::uncompared::broadcast_reaches_setting(
+                            reset.port,
+                            reset.tick,
+                            &statements,
+                            |statement| {
+                                (
+                                    statement.stated.tick,
+                                    statement.stated.track,
+                                    statement.port,
+                                )
+                            },
+                        ),
+                    })
                     .map(|reset| {
                         (
                             reset.event,
@@ -253,25 +271,39 @@ impl Take {
             .collect())
     }
 
-    /// Every Reset All Controllers the Take sends — #63.
+    /// Every CC121 or completed broadcast GM reset in the Take (#63, #158).
     pub(crate) fn reset_events(&self) -> Result<Vec<ResetEvent>> {
         let smf = self.smf()?;
         let mut found = Vec::new();
         for (track, events) in smf.tracks.iter().enumerate() {
             let names = crate::take::track_names(events);
-            let mut tick = 0u32;
-            for (index, event) in events.iter().enumerate() {
-                tick += event.delta.as_int();
+            let timed = crate::uncompared::timed_track(events);
+            found.extend(
+                crate::uncompared::routed_gm_system_on(
+                    timed.clone().map(|(tick, kind, _)| (tick, kind)),
+                )
+                .filter(|reset| reset.is_broadcast())
+                .map(|reset| ResetEvent {
+                    track,
+                    track_names: names.clone(),
+                    channel: None,
+                    port: reset.port,
+                    tick: reset.tick,
+                    event: reset.event,
+                }),
+            );
+            for (index, (tick, event, _)) in timed.enumerate() {
                 if let TrackEventKind::Midi {
                     channel,
                     message: MidiMessage::Controller { controller, .. },
-                } = event.kind
+                } = event
                 {
                     if controller.as_int() == RESET_ALL_CONTROLLERS {
                         found.push(ResetEvent {
                             track,
                             track_names: names.clone(),
-                            channel: channel.as_int(),
+                            channel: Some(channel.as_int()),
+                            port: None,
                             tick,
                             event: index,
                         });
@@ -292,13 +324,11 @@ impl Take {
 
         for (track, events) in smf.tracks.iter().enumerate() {
             let name = crate::take::track_names(events);
-            let mut tick = 0u32;
-            for (index, event) in events.iter().enumerate() {
-                tick += event.delta.as_int();
+            for (index, (tick, event, port)) in crate::uncompared::timed_track(events).enumerate() {
                 if let TrackEventKind::Midi {
                     channel,
                     message: MidiMessage::Controller { controller, value },
-                } = event.kind
+                } = event
                 {
                     if controller.as_int() >= FIRST_CHANNEL_MODE {
                         continue;
@@ -314,6 +344,7 @@ impl Take {
                             parameter_target: None,
                         },
                         event: index,
+                        port,
                     });
                 }
             }

@@ -163,8 +163,8 @@ pub struct UnrankedProgramBank {
 }
 
 /// Controller intervals excluded from value comparison — #42. A candidate of
-/// `None` is a track whose last word at that Tick is a Reset All Controllers —
-/// #63.
+/// `None` is a track whose last word at that Tick is an applicable reset
+/// (#63, #158).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[non_exhaustive] // #146
 pub struct UnrankedController {
@@ -364,9 +364,8 @@ pub struct ControllerDifference {
 /// this Controller across the span — the case a Take stating 0 must never be
 /// confused with.
 ///
-/// A Reset All Controllers ends a value without stating one, so the value
-/// fields leave a reset out, and two fields appended last say where they did —
-/// #63. `reset_at_start` is the Tick of the reset in force where the span
+/// A reset ends a value without stating one, so two fields give its position
+/// (#63, #158). `reset_at_start` is the Tick of the reset in force where the span
 /// begins, which may be before it, and `at_start` is then null. `resets` is the
 /// Tick of every reset inside the span. A side with a reset in either and a
 /// null `at_end` ends the span reset, by the last of them.

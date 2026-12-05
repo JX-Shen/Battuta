@@ -55,9 +55,10 @@ use std::path::PathBuf;
 /// until the file selects a parameter again.
 ///
 /// Reset All Controllers (CC121) resets the Controllers listed by RP-015 and
-/// leaves other Controller values in force. Affected Controllers read as reset
+/// leaves other Controller values in force. A completed broadcast GM System On
+/// resets all Controllers. Affected Controllers read as reset
 /// until restated, with the reset's position and no value, for example
-/// `reset at bar 3 beat 1+120 (Reset All Controllers)`. A reset inside the passage
+/// `reset at bar 3 beat 1+120`. A reset inside the passage
 /// is said on the Controller's row, beside its extremes. In JSON the reading is
 /// `{"kind": "reset", "at": TICK}`,
 /// a Controller's `resets` lists the Ticks of those inside the passage, and its
@@ -77,7 +78,7 @@ use std::path::PathBuf;
 /// carry their own source tracks and Ticks. A later Bank Select changes the
 /// pending Bank until another Program reads it.
 /// Both carry `unranked` intervals. A Controller candidate whose `value` is
-/// null is a Reset All Controllers: that track's last word at that Tick is a
+/// null is an applicable reset: that track's last word at that Tick is a
 /// reset, printed `reset from track N`. `unranked_tempos` lists Tempo conflicts
 /// affecting the passage, including those inherited from earlier statements.
 /// `--bars` also reports `tempo_at`, the Tempo in force at the opening and

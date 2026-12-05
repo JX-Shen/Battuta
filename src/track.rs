@@ -97,6 +97,10 @@ pub(crate) fn invalid_track_ends<'a>(take: &'a Smf<'_>) -> impl Iterator<Item = 
         })
 }
 
+struct BroadcastGmReset {
+    port: Option<u7>,
+}
+
 /// One event of a track, found by its index and placed by its Tick and Rank.
 struct Slot<'a> {
     tick: u32,
@@ -104,8 +108,9 @@ struct Slot<'a> {
     source_tick: Option<u32>,
     source_kind: TrackEventKind<'a>,
     kind: TrackEventKind<'a>,
-    /// This slot completes a broadcast GM System On at its Tick (#143).
-    broadcast_gm_reset: bool,
+    /// A completed broadcast and its written port, if known (#143, #158).
+    broadcast_gm_reset: Option<BroadcastGmReset>,
+    source_port: Option<u7>,
     /// Where this event falls among the events sharing its Tick — which of
     /// them a synthesiser meets first. Starts spaced by `RANK_SPACING` from an
     /// original's own index, rather than equal to it, so a Rank can always be
@@ -250,8 +255,13 @@ impl Statement {
     }
 
     /// A reset also writes the state it clears for placement (#110, #143).
-    fn is_written_by(self, slot: &Slot<'_>) -> bool {
+    fn is_written_by(self, slot: &Slot<'_>, writing: &Slot<'_>) -> bool {
+        let writing_port = writing
+            .source_port
+            .filter(|_| writing.source_tick == Some(writing.tick));
         slot.broadcast_gm_reset
+            .as_ref()
+            .is_some_and(|reset| crate::uncompared::ports_may_share(reset.port, writing_port))
             || self.is_stated_by(&slot.kind)
             || matches!(
                 (self.state, slot.kind),
@@ -286,26 +296,26 @@ impl<'a> Rewrite<'a> {
     /// a slot's index has to be the index a resolved Edit is holding.
     pub(crate) fn of(track: &[TrackEvent<'a>]) -> Rewrite<'a> {
         let mut slots = Vec::with_capacity(track.len());
-        let mut tick = 0u32;
-        for event in track {
-            tick += event.delta.as_int();
+        for (tick, kind, source_port) in crate::uncompared::timed_track(track) {
             slots.push(Slot {
                 tick,
                 source_tick: Some(tick),
-                source_kind: event.kind,
-                kind: event.kind,
-                broadcast_gm_reset: false,
+                source_kind: kind,
+                kind,
+                broadcast_gm_reset: None,
+                source_port,
                 rank: slots.len() as i64 * RANK_SPACING,
                 alive: true,
                 written: None,
                 placed: None,
             });
         }
-        let resets = crate::uncompared::gm_system_on_completions(
-            slots.iter().map(|slot| (slot.tick, slot.kind)),
-        );
-        for (index, payload) in resets {
-            slots[index].broadcast_gm_reset = payload[1] == 0x7f;
+        let resets: Vec<_> =
+            crate::uncompared::routed_gm_system_on(slots.iter().map(|slot| (slot.tick, slot.kind)))
+                .filter(|reset| reset.is_broadcast())
+                .collect();
+        for reset in resets {
+            slots[reset.event].broadcast_gm_reset = Some(BroadcastGmReset { port: reset.port });
         }
         Rewrite { slots, writes: 0 }
     }
@@ -324,7 +334,8 @@ impl<'a> Rewrite<'a> {
             source_tick: None,
             source_kind: kind,
             kind,
-            broadcast_gm_reset: false,
+            broadcast_gm_reset: None,
+            source_port: None,
             rank: 0,
             alive: true,
             written: None,
@@ -426,7 +437,7 @@ impl<'a> Rewrite<'a> {
         let statement = Statement::program(channel);
         let reset = self
             .sharing(index)
-            .filter(|slot| slot.rank > program.rank && statement.is_written_by(slot))
+            .filter(|slot| slot.rank > program.rank && statement.is_written_by(slot, program))
             .map(|slot| slot.rank)
             .min();
         reset.is_some_and(|rank| self.has_reader_between(index, channel, program, rank))
@@ -486,9 +497,9 @@ impl<'a> Rewrite<'a> {
 
     /// Whether another event at the Tick overwrites this statement.
     pub(crate) fn state_is_overwritten(&self, index: usize, statement: Statement) -> bool {
-        let rank = self.slots[index].rank;
+        let written = &self.slots[index];
         self.sharing(index)
-            .any(|slot| slot.rank > rank && statement.is_written_by(slot))
+            .any(|slot| slot.rank > written.rank && statement.is_written_by(slot, written))
     }
 
     fn last_at(&self, tick: u32, matches: impl Fn(&TrackEventKind) -> bool) -> Option<usize> {
@@ -900,20 +911,29 @@ impl<'a> Rewrite<'a> {
         //    Edit's value is not the one in force.
         let after = self
             .sharing(placing)
-            .filter(|slot| statement.is_written_by(slot))
+            .filter(|slot| statement.is_written_by(slot, &self.slots[placing]))
             .map(|slot| slot.rank)
             .max();
-        // 2. Find the first reader or strike after the same-address statement.
+        // 2. Find the first reader or output change after the last statement.
+        let written = &self.slots[placing];
+        let port = written
+            .source_port
+            .filter(|_| written.source_tick == Some(written.tick));
         let reader = self
             .sharing(placing)
             .filter(|slot| {
                 statement.governs(&slot.kind)
-                    || prepares(&self.slots[placing].kind, &slot.kind).is_some()
+                    || prepares(&written.kind, &slot.kind).is_some()
+                    || matches!(
+                        slot.kind,
+                        TrackEventKind::Meta(MetaMessage::MidiPort(next))
+                            if port.is_some_and(|original| original != next)
+                    )
             })
             .map(|slot| slot.rank)
             .filter(|rank| after.is_none_or(|already| *rank > already))
             .min();
-        // 3. Where neither follows, place at the end of the Tick.
+        // 3. Where none follows, place at the end of the Tick.
         self.before_rank_or_at_end(placing, reader)
     }
 
@@ -1040,7 +1060,7 @@ impl<'a> Rewrite<'a> {
         let slot = &self.slots[index];
         let governs_from = self
             .sharing(index)
-            .filter(|other| other.rank < slot.rank && statement.is_written_by(other))
+            .filter(|other| other.rank < slot.rank && statement.is_written_by(other, slot))
             .map(|other| other.rank)
             .max();
         for behind in self.sharing(index).filter(|behind| {

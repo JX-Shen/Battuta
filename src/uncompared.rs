@@ -1212,6 +1212,105 @@ pub(crate) fn complete_gm_system_on<'a, Place: Copy>(
         .filter(|(_, _, payload)| crate::rank::gm_system_on(payload))
 }
 
+/// The written output is known only if every packet names the same port (#155).
+pub(crate) struct RoutedGmSystemOn<'a> {
+    pub(crate) tick: u32,
+    pub(crate) event: usize,
+    pub(crate) single_packet: bool,
+    pub(crate) port: Option<midly::num::u7>,
+    pub(crate) payload: Cow<'a, [u8]>,
+}
+
+impl RoutedGmSystemOn<'_> {
+    pub(crate) fn is_broadcast(&self) -> bool {
+        self.payload[1] == 0x7f
+    }
+}
+
+/// Absolute Ticks and the port in force at each written event.
+pub(crate) fn timed_track<'a, 'track>(
+    track: &'track [midly::TrackEvent<'a>],
+) -> impl Iterator<Item = (u32, TrackEventKind<'a>, Option<midly::num::u7>)> + Clone + 'track
+where
+    'a: 'track,
+{
+    track.iter().scan((0, None), |(tick, port), event| {
+        *tick += event.delta.as_int();
+        if let TrackEventKind::Meta(MetaMessage::MidiPort(written)) = event.kind {
+            *port = Some(written);
+        }
+        Some((*tick, event.kind, *port))
+    })
+}
+
+/// Whether a broadcast reaches a candidate in the last written setting.
+/// Statements are in Tick, track and event order. At the last Tick only each
+/// track's final statement can contribute to the continuing reading.
+pub(crate) fn broadcast_reaches_setting<T>(
+    port: Option<midly::num::u7>,
+    tick: u32,
+    statements: &[T],
+    position: impl Fn(&T) -> (u32, usize, Option<midly::num::u7>),
+) -> bool {
+    let end = statements.partition_point(|statement| position(statement).0 <= tick);
+    let Some(last) = statements[..end].last() else {
+        return false;
+    };
+    let latest = position(last).0;
+    let mut last_track = None;
+    statements[..end]
+        .iter()
+        .rev()
+        .map(position)
+        .take_while(|&(at, _, _)| at == latest)
+        .filter(|&(_, track, _)| last_track.replace(track) != Some(track))
+        .any(|(_, _, written)| ports_may_share(port, written))
+}
+
+pub(crate) fn routed_gm_system_on<'a>(
+    events: impl IntoIterator<Item = (u32, TrackEventKind<'a>)>,
+) -> impl Iterator<Item = RoutedGmSystemOn<'a>> {
+    let mut written_port = None;
+    let mut packet_port = None;
+    let timed = events
+        .into_iter()
+        .enumerate()
+        .map(move |(index, (tick, kind))| {
+            match kind {
+                TrackEventKind::Meta(MetaMessage::MidiPort(port)) => written_port = Some(port),
+                TrackEventKind::SysEx(_) | TrackEventKind::Escape(_)
+                    if packet_port.map(|(_, port)| port) != written_port =>
+                {
+                    // Consecutive packets on one port share its first packet's index.
+                    packet_port = written_port.map(|port| (index, port));
+                }
+                _ => {}
+            }
+            ((tick, packet_port), kind)
+        });
+    complete_gm_system_on(timed).map(
+        |(((_, opening_port), first), ((tick, closing_port), event), payload)| RoutedGmSystemOn {
+            tick,
+            event,
+            single_packet: first == event,
+            port: opening_port
+                .filter(|&opening| Some(opening) == closing_port)
+                .map(|(_, written)| written),
+            payload,
+        },
+    )
+}
+
+pub(crate) fn ports_may_share(
+    first: Option<midly::num::u7>,
+    second: Option<midly::num::u7>,
+) -> bool {
+    match (first, second) {
+        (Some(first), Some(second)) => first == second,
+        _ => true,
+    }
+}
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum SystemOrder {
     ResetAndStatement,
@@ -1251,9 +1350,9 @@ pub(crate) fn system_order_changes(
 
 #[derive(Eq, PartialEq, Hash)]
 enum SystemEvent<'a> {
-    Reset(Cow<'a, [u8]>),
+    Reset(Cow<'a, [u8]>, Option<midly::num::u7>),
     Escape(&'a [u8]),
-    Midi(u4, MidiMessage),
+    Midi(u4, MidiMessage, Option<midly::num::u7>),
 }
 
 fn reset_order_reversed(before: &[SystemEvent<'_>], after: &[SystemEvent<'_>]) -> bool {
@@ -1264,7 +1363,7 @@ fn reset_order_reversed(before: &[SystemEvent<'_>], after: &[SystemEvent<'_>]) -
     let mut matched_after = vec![false; after.len()];
     let mut remaining = HashMap::<_, [Vec<_>; 2]>::new();
     let mut record = |side: usize, index, event: &SystemEvent<'_>| {
-        if let SystemEvent::Midi(channel, message) = *event {
+        if let SystemEvent::Midi(channel, message, _) = *event {
             let address = (channel, crate::rank::participant_address(message));
             remaining.entry(address).or_default()[side].push(index);
         }
@@ -1289,9 +1388,10 @@ fn reset_order_reversed(before: &[SystemEvent<'_>], after: &[SystemEvent<'_>]) -
         }
     }
     matched_order_reversed(before, positions, |first, second| match (first, second) {
-        (SystemEvent::Reset(payload), SystemEvent::Midi(_, message))
-        | (SystemEvent::Midi(_, message), SystemEvent::Reset(payload)) => {
+        (SystemEvent::Reset(payload, reset_port), SystemEvent::Midi(_, message, port))
+        | (SystemEvent::Midi(_, message, port), SystemEvent::Reset(payload, reset_port)) => {
             crate::rank::gm_system_on_resets(payload, *message)
+                && (payload[1] != 0x7f || ports_may_share(*reset_port, *port))
         }
         _ => false,
     })
@@ -1302,9 +1402,10 @@ fn system_sequences<'a>(events: &[midly::TrackEvent<'a>]) -> BTreeMap<u32, Vec<S
         *tick += event.delta.as_int();
         Some((*tick, event.kind))
     });
-    let mut resets = gm_system_on_completions(by_tick.clone())
-        .into_iter()
+    let mut resets = routed_gm_system_on(by_tick.clone())
+        .filter(|reset| reset.single_packet || reset.is_broadcast())
         .peekable();
+    let mut port = None;
     let mut sites = BTreeMap::new();
     let mut at = Vec::new();
     let mut tick = 0;
@@ -1321,15 +1422,16 @@ fn system_sequences<'a>(events: &[midly::TrackEvent<'a>]) -> BTreeMap<u32, Vec<S
             finish(&mut sites, tick, &mut at);
             tick = event_tick;
         }
-        if let Some((_, payload)) = resets.next_if(|(completion, _)| *completion == index) {
-            at.push(SystemEvent::Reset(payload));
+        if let Some(reset) = resets.next_if(|reset| reset.event == index) {
+            at.push(SystemEvent::Reset(reset.payload, reset.port));
         }
         match kind {
             TrackEventKind::SysEx(payload) => continuing = !payload.ends_with(&[0xf7]),
             TrackEventKind::Escape(bytes) if continuing => continuing = !bytes.ends_with(&[0xf7]),
             TrackEventKind::Escape(bytes) => at.push(SystemEvent::Escape(bytes)),
+            TrackEventKind::Meta(MetaMessage::MidiPort(written)) => port = Some(written),
             TrackEventKind::Midi { channel, message } => {
-                at.push(SystemEvent::Midi(channel, message))
+                at.push(SystemEvent::Midi(channel, message, port))
             }
             _ => {}
         }

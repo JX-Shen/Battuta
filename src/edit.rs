@@ -1109,46 +1109,26 @@ struct GmResets {
 
 impl GmResets {
     fn broadcast_to(&self, port: Option<u7>) -> bool {
-        self.broadcasts.iter().any(|&reset| match (reset, port) {
-            (Some(reset), Some(port)) => reset == port,
-            _ => true,
-        })
+        self.broadcasts
+            .iter()
+            .any(|&reset| crate::uncompared::ports_may_share(reset, port))
     }
 }
 
 fn gm_resets_by_tick(events: &[midly::TrackEvent<'_>]) -> BTreeMap<u32, GmResets> {
-    let mut written_port = None;
-    let mut packet_port = None;
-    let timed = events.iter().enumerate().scan(0, |tick, (index, event)| {
+    let timed = events.iter().scan(0, |tick, event| {
         *tick += event.delta.as_int();
-        match event.kind {
-            TrackEventKind::Meta(MetaMessage::MidiPort(port)) => written_port = Some(port),
-            TrackEventKind::SysEx(_) | TrackEventKind::Escape(_)
-                if packet_port.map(|(_, port)| port) != written_port =>
-            {
-                // Consecutive packets on one port share its first packet's index.
-                packet_port = written_port.map(|port| (index, port));
-            }
-            _ => {}
-        }
-        Some(((*tick, packet_port), event.kind))
+        Some((*tick, event.kind))
     });
     let mut by_tick: BTreeMap<u32, GmResets> = BTreeMap::new();
-    for (((_, opening_port), first), ((tick, closing_port), last), payload) in
-        crate::uncompared::complete_gm_system_on(timed)
-    {
-        let broadcast = payload[1] == 0x7f;
-        let single_packet = first == last;
-        if broadcast || single_packet {
-            let resets = by_tick.entry(tick).or_default();
+    for reset in crate::uncompared::routed_gm_system_on(timed) {
+        let broadcast = reset.is_broadcast();
+        if broadcast || reset.single_packet {
+            let resets = by_tick.entry(reset.tick).or_default();
             // The single-packet strike check predates broadcast admission (#143).
-            resets.single_packet |= single_packet;
+            resets.single_packet |= reset.single_packet;
             if broadcast {
-                // A written destination must hold across the complete message.
-                let port = opening_port
-                    .filter(|&opening| Some(opening) == closing_port)
-                    .map(|(_, written)| written);
-                resets.broadcasts.insert(port);
+                resets.broadcasts.insert(reset.port);
             }
         }
     }

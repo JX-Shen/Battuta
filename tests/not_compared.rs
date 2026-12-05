@@ -213,13 +213,13 @@ fn example(kind: &str) -> Option<Example> {
                 }),
             )
         }),
-        // `F0 05 7E 7F 09 01 F7`, GM System On, on track 0 at Tick 0.
+        // Device-addressed GM System On on track 0 at Tick 0 (#158).
         "sysex" => example("SysEx", 0, 1, |tracks| {
             add(
                 tracks,
                 0,
                 0,
-                TrackEventKind::SysEx(&[0x7E, 0x7F, 0x09, 0x01, 0xF7]),
+                TrackEventKind::SysEx(&[0x7E, 0x10, 0x09, 0x01, 0xF7]),
             )
         }),
         // `FF 59 02 02 00`, two sharps, major, on track 0 at Tick 0.
@@ -1846,7 +1846,7 @@ fn diff_discloses_a_changed_program_crossing_the_reset_with_the_last_program_unc
 }
 
 #[test]
-fn diff_discloses_a_changed_controller_crossing_the_reset_alongside_its_value_change() {
+fn diff_discloses_a_changed_controller_crossing_the_reset_alongside_its_reading() {
     use common::{build_state_tracks, control_change};
     let dir = tempfile::tempdir().unwrap();
     let reset = (480, TrackEventKind::SysEx(GM_SYSTEM_ON));
@@ -1858,12 +1858,17 @@ fn diff_discloses_a_changed_controller_crossing_the_reset_alongside_its_value_ch
         &dir.path().join("b.mid"),
         &[vec![reset, control_change(480, 11, 90)]],
     );
-    for (before, after, old_value, new_value) in [(&a, &b, 80, 90), (&b, &a, 90, 80)] {
+    for (before, after, old_value, new_value, old_reset, new_reset) in [
+        (&a, &b, None, Some(90), Some(480), None),
+        (&b, &a, Some(90), None, None, Some(480)),
+    ] {
         let diff = diff_json(before.to_str().unwrap(), after);
         let change = &diff["controllers"][0];
         assert_eq!(change["controller"], 11);
-        assert_eq!(change["before"]["at_start"], old_value);
-        assert_eq!(change["after"]["at_start"], new_value);
+        assert_eq!(change["before"]["at_start"], json!(old_value));
+        assert_eq!(change["after"]["at_start"], json!(new_value));
+        assert_eq!(change["before"]["reset_at_start"], json!(old_reset));
+        assert_eq!(change["after"]["reset_at_start"], json!(new_reset));
         assert_eq!(
             diff["not_compared"],
             json!([{"kind":"sysex", "before":1, "after":1, "locations":[{
@@ -2062,4 +2067,47 @@ fn assert_expression_reset_replay(reset: &[(u32, TrackEventKind<'static>)]) {
         common::event_stream(&replay),
         common::event_stream(&reset_first)
     );
+}
+
+#[test]
+fn diff_locates_a_strike_swapped_with_a_broadcast_completion() {
+    use common::{build_state_tracks, release, strike};
+    use TrackEventKind::{Escape, SysEx};
+
+    let dir = tempfile::tempdir().unwrap();
+    for (prefix, completion, compared) in [
+        (vec![], (480, SysEx(GM_SYSTEM_ON)), true),
+        (
+            vec![(480, SysEx(&[0x7e, 0x7f, 9]))],
+            (480, Escape(&[1, 0xf7])),
+            true,
+        ),
+        (
+            vec![(479, SysEx(&[0x7e, 0x7f, 9]))],
+            (480, Escape(&[1, 0xf7])),
+            true,
+        ),
+        (vec![], (480, SysEx(&[0x7e, 0x7f, 9, 1])), false),
+        (vec![], (481, SysEx(GM_SYSTEM_ON)), false),
+    ] {
+        let key = strike(480, 60);
+        let make = |name, pair| {
+            let mut events: Vec<_> = prefix.iter().copied().chain(pair).collect();
+            events.sort_by_key(|(tick, _)| *tick);
+            events.push(release(720, 60));
+            build_state_tracks(&dir.path().join(name), &[events])
+        };
+        let left = make("left.mid", [completion, key]);
+        let right = make("right.mid", [key, completion]);
+        for (before, after) in [(&left, &right), (&right, &left)] {
+            let diff = diff_json(before.to_str().unwrap(), after);
+            if compared {
+                assert_eq!(diff["not_compared"][0]["kind"], "sysex");
+                assert_eq!(diff["not_compared"][0]["locations"][0]["track"], 0);
+                assert_eq!(diff["not_compared"][0]["locations"][0]["tick"], 480);
+            } else {
+                assert_eq!(diff["not_compared"], json!([]));
+            }
+        }
+    }
 }

@@ -434,3 +434,84 @@ fn derive_reports_independent_note_release_conflicts_found_on_reread() {
     );
     assert!(!output.exists());
 }
+
+#[test]
+fn derive_checks_the_strike_against_the_completed_broadcast_order() {
+    use common::{build_state_tracks, release, strike};
+    use midly::TrackEventKind::{Escape, SysEx};
+
+    let dir = tempfile::tempdir().unwrap();
+    for (packets, reversed) in [
+        (vec![(480, SysEx(&[0x7e, 0x7f, 9, 1, 0xf7]))], true),
+        (
+            vec![(480, SysEx(&[0x7e, 0x7f, 9])), (480, Escape(&[1, 0xf7]))],
+            true,
+        ),
+        (
+            vec![(479, SysEx(&[0x7e, 0x7f, 9])), (480, Escape(&[1, 0xf7]))],
+            true,
+        ),
+        (vec![(480, SysEx(&[0x7e, 0x7f, 9, 1]))], false),
+        (vec![(481, SysEx(&[0x7e, 0x7f, 9, 1, 0xf7]))], false),
+    ] {
+        let first = packets.iter().copied().chain([strike(480, 60)]);
+        let last = [strike(480, 60)].into_iter().chain(packets.iter().copied());
+        let make = |name, events: Vec<_>| {
+            let mut events = events;
+            events.sort_by_key(|(tick, _)| *tick);
+            events.push(release(720, 60));
+            build_state_tracks(&dir.path().join(name), &[events])
+        };
+        let before = make("before.mid", first.collect());
+        let after = make("after.mid", last.collect());
+        let file = dir.path().join("edits.json");
+        if reversed {
+            let run = mid()
+                .arg("derive")
+                .args([&before, &after])
+                .arg("-o")
+                .arg(&file)
+                .arg("--json")
+                .assert()
+                .code(1);
+            let report: Value = serde_json::from_slice(&run.get_output().stdout).unwrap();
+            assert_eq!(
+                report["refusal"],
+                json!([{"kind":"sysex_order", "track":0, "tick":480}])
+            );
+            assert!(!file.exists());
+        } else {
+            assert_eq!(derive(&before, &after, &file), json!({"edits":[]}));
+            std::fs::remove_file(file).unwrap();
+        }
+    }
+}
+
+#[test]
+fn broadcast_and_strike_on_distinct_outputs_need_no_same_track_order() {
+    use common::{build_state_tracks, release, strike};
+    use midly::{
+        MetaMessage::MidiPort,
+        TrackEventKind::{Meta, SysEx},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let reset = [
+        (480, Meta(MidiPort(0.into()))),
+        (480, SysEx(&[0x7e, 0x7f, 9, 1, 0xf7])),
+    ];
+    let key = [(480, Meta(MidiPort(1.into()))), strike(480, 60)];
+    let build = |name, first: &[_], last: &[_], port| {
+        let events = first
+            .iter()
+            .chain(last)
+            .copied()
+            .chain([(481, Meta(MidiPort(port))), release(720, 60)])
+            .collect();
+        build_state_tracks(&dir.path().join(name), &[events])
+    };
+    let before = build("reset-first.mid", &reset, &key, 1.into());
+    let after = build("strike-first.mid", &key, &reset, 1.into());
+    let output = dir.path().join("edits.json");
+    assert_eq!(derive(&before, &after, &output), json!({"edits":[]}));
+}

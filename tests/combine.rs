@@ -2945,3 +2945,60 @@ fn final_order_keeps_a_carried_release_when_an_alternative_resizes_onto_it() {
     assert!(outcome.success, "{}", outcome.stderr);
     assert!(events_equal(&output, &exact));
 }
+
+#[test]
+fn broadcast_gm_reset_ends_the_held_key_used_by_combination() {
+    use common::{build_state_tracks, control_change, release, strike};
+    use midly::{
+        MetaMessage,
+        TrackEventKind::{Escape, Meta, SysEx},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let port = |number: u8| (0, Meta(MetaMessage::MidiPort(number.into())));
+    let combine_case = |packets: Vec<_>, reset_port, cuts| {
+        let source = build_state_tracks(
+            &dir.path().join("keys.mid"),
+            &[
+                [port(reset_port)].into_iter().chain(packets).collect(),
+                vec![port(0), strike(0, 65), release(192, 65)],
+                vec![port(0), strike(192, 65), release(500, 65)],
+                vec![port(0), strike(384, 65), release(576, 65)],
+            ],
+        );
+        let left = side(
+            dir.path(),
+            "left",
+            &source,
+            &[resize("t1:c0:p65:s0:n0", 192)],
+        );
+        let right = side(dir.path(), "right", &source, &[delete("t2:c0:p65:s192:n0")]);
+        if cuts {
+            let refusal = refused(dir.path(), &source, [&left, &right], "core_invalid");
+            Some(refusal["detail"].as_str().unwrap().to_owned())
+        } else {
+            let output = dir.path().join("combined.mid");
+            let result = combine(&source, [&left, &right], &output);
+            assert!(result.success, "{}", result.stderr);
+            std::fs::remove_file(output).unwrap();
+            None
+        }
+    };
+    let cc120 = combine_case(vec![control_change(96, 120, 0)], 0, true).unwrap();
+    for evidence in [
+        "tick 384",
+        "tracks 1 and 3",
+        "release and strike of the same key",
+    ] {
+        assert!(cc120.contains(evidence), "{cc120}");
+    }
+    for packets in [
+        vec![(96, SysEx(&[0x7e, 0x7f, 9, 1, 0xf7]))],
+        vec![(96, SysEx(&[0x7e, 0x7f, 9])), (96, Escape(&[1, 0xf7]))],
+        vec![(95, SysEx(&[0x7e, 0x7f, 9])), (96, Escape(&[1, 0xf7]))],
+    ] {
+        assert_eq!(combine_case(packets.clone(), 0, true).unwrap(), cc120);
+        combine_case(packets, 1, false);
+    }
+    combine_case(vec![(96, SysEx(&[0x7e, 0x7f, 9, 1]))], 0, false);
+}

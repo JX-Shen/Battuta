@@ -22,11 +22,11 @@ pub struct Candidate<T> {
 ///
 /// `C` is what a candidate holds, which is the value's own type for every
 /// reading but a Controller's. A Controller's candidates are `Option<u8>`, and
-/// `None` is a track whose last word at that Tick is a Reset All Controllers.
+/// `None` is a track whose last word at that Tick is an applicable reset.
 ///
-/// `Reset` is a Controller after a Reset All Controllers on its channel, until
-/// the Take states that Controller again. It carries where the reset is and no
-/// value — #63. Only a Controller reading is ever one.
+/// `Reset` is a Controller after an applicable CC121 or completed broadcast GM
+/// reset, until the Take states that Controller again. It carries where the
+/// reset is and no value (#63, #158). Only a Controller reading is ever one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[non_exhaustive] // #107

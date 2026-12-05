@@ -716,14 +716,13 @@ pub fn controller(readings: &Readings, held: &Controller, inside: bool) -> Vec<S
     row
 }
 
-/// A reading a Reset All Controllers left: where the reset is, by the message's
-/// own name, and no value — #63.
+/// Where an applicable Controller reset occurred (#63, #158).
 pub fn reset(readings: &Readings, tick: u32) -> String {
-    format!("reset at {} (Reset All Controllers)", at(readings, tick))
+    format!("reset at {}", at(readings, tick))
 }
 
 /// What a Controller candidate holds: a value, or `reset` where the track's
-/// last word at that Tick is a Reset All Controllers — #63.
+/// last word at that Tick is an applicable reset (#63, #158).
 pub fn controller_value(value: &Option<u8>) -> String {
     match value {
         Some(value) => value.to_string(),
