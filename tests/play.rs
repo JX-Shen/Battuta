@@ -44,6 +44,74 @@ fn hands_the_take_and_the_rig_to_fluidsynth() {
 }
 
 #[test]
+fn play_uses_the_port_in_force_at_each_message_at_a_same_tick_change() {
+    use common::{control_change, program_change, release, strike};
+    use midly::{MetaMessage, Smf, TrackEventKind};
+
+    let dir = tempfile::tempdir().unwrap();
+    let port = |tick, port| (tick, TrackEventKind::Meta(MetaMessage::MidiPort(port)));
+    let expression = control_change(240, 11, 80);
+    let on = strike(240, 60);
+    let off = release(480, 60);
+    let level = control_change(0, 7, 75);
+    let program = program_change(240, 40);
+    let balance = control_change(240, 10, 50);
+    let take = common::build_state_tracks(
+        &dir.path().join("port-change.mid"),
+        &[
+            vec![
+                (
+                    0,
+                    TrackEventKind::Meta(MetaMessage::TimeSignature(4, 2, 24, 8)),
+                ),
+                port(0, 1.into()),
+                expression,
+                port(240, 2.into()),
+                on,
+                off,
+            ],
+            vec![port(0, 0.into()), level, program],
+            vec![balance],
+        ],
+    );
+
+    for args in [
+        vec![take.to_str().unwrap()],
+        vec![take.to_str().unwrap(), "--bars", "1:1"],
+    ] {
+        let played = play(dir.path(), &args);
+        assert!(played.output.status.success(), "{}", played.stderr());
+        let bytes = std::fs::read(&played.handed).unwrap();
+        let smf = Smf::parse(&bytes).unwrap();
+        assert_eq!(smf.header.format, midly::Format::SingleTrack);
+        assert_eq!(smf.tracks.len(), 1);
+        let mut tick = 0;
+        let mut port = None;
+        let mut addressed = Vec::new();
+        for event in &smf.tracks[0] {
+            tick += event.delta.as_int();
+            match event.kind {
+                TrackEventKind::Meta(MetaMessage::MidiPort(value)) => port = Some(value.as_int()),
+                TrackEventKind::Midi { .. } => addressed.push(((tick, event.kind), port)),
+                _ => {}
+            }
+        }
+        assert_eq!(
+            addressed,
+            [
+                (level, Some(0)),
+                (expression, Some(1)),
+                (on, Some(2)),
+                (program, Some(0)),
+                (balance, Some(2)),
+                (off, Some(2)),
+            ],
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
 fn play_keeps_synthesiser_output_out_of_the_json_document() {
     let dir = tempfile::tempdir().unwrap();
     let fake = common::chatty_fake_fluidsynth(dir.path());

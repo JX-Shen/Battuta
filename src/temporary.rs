@@ -137,19 +137,45 @@ fn interleave_tracks(smf: &mut Smf<'_>) -> Result<()> {
     let mut end = 0;
     for track in &smf.tracks {
         let mut tick = 0;
+        let mut track_port = None;
         for event in track {
             tick += event.delta.as_int();
-            if event.kind != end_of_track {
-                events.push((tick, event.kind));
-            }
+            let channel_port = match event.kind {
+                TrackEventKind::Meta(MetaMessage::EndOfTrack) => continue,
+                TrackEventKind::Meta(MetaMessage::MidiPort(port)) => {
+                    track_port = Some(port);
+                    None
+                }
+                TrackEventKind::Midi { .. } => track_port,
+                _ => None,
+            };
+            events.push((tick, event.kind, channel_port));
         }
         end = end.max(tick);
     }
     // Stable sorting keeps the input's track order and each track's written order at ties.
-    events.sort_by_key(|(tick, _)| *tick);
-    events.push((end, end_of_track));
+    events.sort_by_key(|(tick, _, _)| *tick);
+    let mut written_port = None;
+    let mut handed_port = None;
+    let addressed = events.into_iter().flat_map(|(tick, kind, channel_port)| {
+        let declaration = if let TrackEventKind::Meta(MetaMessage::MidiPort(port)) = kind {
+            written_port = Some(port);
+            handed_port = Some(port);
+            None
+        } else {
+            // Restore the interleaved stream's written port for other events (#154).
+            channel_port
+                .or(written_port)
+                .filter(|&port| Some(port) != handed_port)
+                .map(|port| {
+                    handed_port = Some(port);
+                    (tick, TrackEventKind::Meta(MetaMessage::MidiPort(port)))
+                })
+        };
+        declaration.into_iter().chain([(tick, kind)])
+    });
     smf.header.format = Format::SingleTrack;
-    smf.tracks = vec![with_delta_times(events)?];
+    smf.tracks = vec![with_delta_times(addressed.chain([(end, end_of_track)]))?];
     Ok(())
 }
 
