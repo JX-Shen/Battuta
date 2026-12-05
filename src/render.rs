@@ -20,10 +20,11 @@ use crate::rig::{
 use crate::temporary::{Synthesiser, TemporaryFile, TemporaryTake};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use std::fs::File;
 use std::io::{self, BufRead, BufReader, Write};
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::process::{ChildStderr, Stdio};
+use std::process::Stdio;
 
 /// One rendering: which Take, how much of it, through which Rig, into which
 /// file, and what that file says it was made from.
@@ -155,6 +156,12 @@ pub fn render_with_passage_disclosure(
     };
     let wav = TemporaryFile::beside(output, ".wav").map_err(written)?;
 
+    // Keep the stderr FluidSynth would inherit at spawn, including across disclosure (#153).
+    let diagnostics = match io::stderr().as_fd().try_clone_to_owned() {
+        Ok(fd) => Some(File::from(fd)),
+        Err(error) if error.raw_os_error() == Some(libc::EBADF) => None,
+        Err(error) => return Err(Error::FluidsynthUnusable(error)),
+    };
     let mut child = Synthesiser::spawn(
         Synthesiser::command(
             snapshot_rig.fluidsynth_render_args(input.path(), wav.path()),
@@ -162,13 +169,17 @@ pub fn render_with_passage_disclosure(
         )
         .stderr(Stdio::piped()),
     )?;
+    let mut captured = OwnedFd::from(child.stderr().expect("FluidSynth stderr is piped"));
+    // A pipe can occupy a closed standard descriptor that the callback will replace.
+    if captured.as_raw_fd() <= libc::STDERR_FILENO {
+        captured = captured.try_clone().map_err(Error::FluidsynthUnusable)?;
+    }
     disclose(&rig);
     if let Some(passage) = passage.as_ref() {
         disclose_passage(PassageDisclosure::new(passage, rig_limits.as_ref()));
     }
-    let audio_write_failed =
-        reported_audio_write_failure(child.stderr().expect("FluidSynth stderr is piped"))
-            .map_err(Error::FluidsynthUnusable)?;
+    let audio_write_failed = reported_audio_write_failure(File::from(captured), diagnostics)
+        .map_err(Error::FluidsynthUnusable)?;
     let status = child.wait().map_err(Error::FluidsynthUnusable)?;
     if !status.success() {
         return Err(Error::FluidsynthFailed(status));
@@ -200,14 +211,16 @@ pub fn render_with_passage_disclosure(
 }
 
 /// Forward diagnostics as they arrive and recognise FluidSynth's audio write error (#153).
-fn reported_audio_write_failure(stderr: ChildStderr) -> io::Result<bool> {
+fn reported_audio_write_failure(stderr: File, mut diagnostics: Option<File>) -> io::Result<bool> {
     let mut reader = BufReader::new(stderr);
     let mut line = Vec::new();
     let mut failed = false;
     while reader.read_until(b'\n', &mut line)? != 0 {
         failed |= line.starts_with(b"fluidsynth: error: Audio file write error:");
-        // As with inherited stderr, an unwritable diagnostic sink does not fail the render.
-        let _ = io::stderr().write_all(&line);
+        if let Some(sink) = &mut diagnostics {
+            // Keep checking the stream if the diagnostic sink stops accepting bytes.
+            let _ = sink.write_all(&line);
+        }
         line.clear();
     }
     Ok(failed)
