@@ -648,6 +648,16 @@ pub enum Error {
     },
 
     #[error(
+        "a program change on track {stating} at tick {tick}, channel {channel}, is unordered against a General MIDI System On on track {resetting}"
+    )]
+    ProgramUnrankedAgainstGmReset {
+        stating: usize,
+        resetting: usize,
+        tick: u32,
+        channel: u8,
+    },
+
+    #[error(
         "at tick {tick}, after this Edit Set, track {stating} states a {state} for channel {channel} \
          with value {asked}, while track {stated} states the same thing there and says {carried}. \
          A Rank orders events within one track; these are on two, and the file states no order \

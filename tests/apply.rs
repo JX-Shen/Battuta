@@ -2555,40 +2555,192 @@ fn a_strike_returning_to_its_tick_keeps_a_carried_bend_relation() {
     common::apply_state_case(&source(479), &moved(479, 1), &[], false);
 }
 
-#[test]
-fn a_new_strike_cannot_land_across_tracks_from_a_gm_reset() {
-    use common::{build_state_tracks, release, strike};
+const GM_RESET_TICK: u32 = 960;
+
+fn gm_reset_packets() -> impl Iterator<Item = Vec<(u32, midly::TrackEventKind<'static>)>> {
     use midly::TrackEventKind;
 
+    [
+        (&[0x7e, 0x7f, 0x09, 0x01, 0xf7][..], &[0x09, 0x01, 0xf7][..]),
+        (&[0x7e, 0x7f, 0x09, 0x03, 0xf7][..], &[0x09, 0x03, 0xf7][..]),
+    ]
+    .into_iter()
+    .flat_map(|(complete, continuation)| {
+        let prefix = TrackEventKind::SysEx(&[0x7e, 0x7f]);
+        let finish = (GM_RESET_TICK, TrackEventKind::Escape(continuation));
+        [
+            vec![(GM_RESET_TICK, TrackEventKind::SysEx(complete))],
+            vec![(GM_RESET_TICK, prefix), finish],
+            vec![(GM_RESET_TICK - 1, prefix), finish],
+        ]
+    })
+}
+
+fn refuses_gm_reset_meeting(source: &Path, edit: &str, participant: &str, site: &str) {
+    let dir = source.parent().unwrap();
+    let set = edit_set(dir, "gm-edit", edit);
+    let output = dir.join("refused.mid");
+    let wrong_sites = if site == "t0:c0:s960" {
+        ["t1:c0:s960", "t0:c1:s960", "t0:c0:s959"]
+    } else {
+        ["t0:c0:s960", "t1:c1:s960", "t1:c0:s959"]
+    };
+    for allowed in [None].into_iter().chain(wrong_sites.map(Some)) {
+        let mut command = mid();
+        command
+            .arg("apply")
+            .arg(source)
+            .arg(&set)
+            .arg("-o")
+            .arg(&output);
+        if let Some(allowed) = allowed {
+            command.arg("--allow-unranked").arg(allowed);
+        }
+        command
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains("General MIDI System On"))
+            .stderr(predicates::str::contains(participant))
+            .stderr(predicates::str::contains("track 0"))
+            .stderr(predicates::str::contains("track 1"))
+            .stderr(predicates::str::contains("channel 0"))
+            .stderr(predicates::str::contains("tick 960"))
+            .stderr(predicates::str::contains(format!(
+                "--allow-unranked {site}"
+            )));
+        assert!(!output.exists());
+    }
+    common::apply_state_case(source, edit, &[], false);
+}
+
+#[test]
+fn a_new_strike_cannot_land_across_tracks_from_a_gm_reset() {
+    use common::{apply_state_case, build_state_tracks, release, strike};
+
     let dir = tempfile::tempdir().unwrap();
-    for payload in [
-        &[0x7e, 0x7f, 0x09, 0x01, 0xf7][..],
-        &[0x7e, 0x7f, 0x09, 0x03, 0xf7][..],
-    ] {
-        for (same_track, reset_tick, succeeds) in
-            [(false, 960, false), (false, 959, true), (true, 960, true)]
-        {
-            let track = usize::from(!same_track);
-            let example = |start, end| {
-                let mut tracks = vec![vec![(reset_tick, TrackEventKind::SysEx(payload))]];
-                if track == 1 {
-                    tracks.push(Vec::new());
-                }
-                tracks[track].extend([strike(start, 60), release(end, 60)]);
+    for reset in gm_reset_packets() {
+        for track in [1, 0] {
+            let example = |start| {
+                let mut tracks = vec![reset.clone(), Vec::new()];
+                tracks[track].extend([strike(start, 60), release(start + 480, 60)]);
                 tracks
             };
-            let source = build_state_tracks(&dir.path().join("gm.mid"), &example(1080, 1560));
-            let request = format!(
-                r#"{{"kind":"move_note","id":"t{track}:c0:p60:s1080:n0","delta_ticks":-120}}"#
-            );
-            let result = common::apply_state_case(&source, &request, &[], succeeds);
-            if succeeds {
+            let source = build_state_tracks(&dir.path().join("gm.mid"), &example(1080));
+            for start in [960, 959, 961] {
+                if track == 0 && start < GM_RESET_TICK {
+                    continue;
+                }
+                let delta = i64::from(start) - 1080;
+                let request = format!(
+                    r#"{{"kind":"move_note","id":"t{track}:c0:p60:s1080:n0","delta_ticks":{delta}}}"#
+                );
+                let allowance = if track == 1 && start == GM_RESET_TICK {
+                    let site = "t0:c0:s960";
+                    refuses_gm_reset_meeting(&source, &request, "strikes", site);
+                    &["t0:c0:s960"][..]
+                } else {
+                    &[]
+                };
+                let output = apply_state_case(&source, &request, allowance, true);
                 let expected =
-                    build_state_tracks(&dir.path().join("expected.mid"), &example(960, 1440));
-                assert_eq!(event_stream(&result), event_stream(&expected));
-                std::fs::remove_file(result).unwrap();
+                    build_state_tracks(&dir.path().join("expected.mid"), &example(start));
+                assert_eq!(event_stream(&output), event_stream(&expected));
+                std::fs::remove_file(output).unwrap();
             }
         }
+    }
+}
+
+#[test]
+fn a_new_program_cannot_land_across_tracks_from_a_gm_reset() {
+    use common::{apply_state_case, build_state_tracks, program_change, release, strike};
+
+    let dir = tempfile::tempdir().unwrap();
+    for reset in gm_reset_packets() {
+        let source_tracks = [reset, vec![strike(1080, 60), release(1440, 60)]];
+        let source = build_state_tracks(&dir.path().join("gm.mid"), &source_tracks);
+        for (track, tick) in [(1, 960), (1, 959), (1, 961), (0, 960)] {
+            let request = format!(
+                r#"{{"kind":"set_program","track":{track},"channel":0,"tick":{tick},"program":40}}"#
+            );
+            let allowance = if track == 1 && tick == GM_RESET_TICK {
+                let site = "t1:c0:s960";
+                refuses_gm_reset_meeting(&source, &request, "program change", site);
+                &["t1:c0:s960"][..]
+            } else {
+                &[]
+            };
+            let output = apply_state_case(&source, &request, allowance, true);
+            let mut expected_tracks = source_tracks.clone();
+            let at = if track == 0 {
+                expected_tracks[0].len()
+            } else {
+                0
+            };
+            expected_tracks[track].insert(at, program_change(tick, 40));
+            let expected = build_state_tracks(&dir.path().join("expected.mid"), &expected_tracks);
+            assert_eq!(event_stream(&output), event_stream(&expected));
+            std::fs::remove_file(output).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_carried_cross_track_gm_reset_meeting_stays_usable() {
+    use common::{apply_state_case, build_state_tracks, program_change, release, strike};
+
+    let dir = tempfile::tempdir().unwrap();
+    for reset in gm_reset_packets() {
+        let source = build_state_tracks(
+            &dir.path().join("carried.mid"),
+            &[
+                reset.clone(),
+                vec![
+                    program_change(960, 40),
+                    strike(960, 60),
+                    release(1440, 60),
+                    strike(1500, 62),
+                    release(1560, 62),
+                ],
+            ],
+        );
+        let unrelated = r#"{"kind":"move_note","id":"t1:c0:p62:s1500:n0","delta_ticks":1}"#;
+        let output = apply_state_case(&source, unrelated, &[], true);
+        let expected = build_state_tracks(
+            &dir.path().join("expected.mid"),
+            &[
+                reset.clone(),
+                vec![
+                    program_change(960, 40),
+                    strike(960, 60),
+                    release(1440, 60),
+                    strike(1501, 62),
+                    release(1561, 62),
+                ],
+            ],
+        );
+        assert_eq!(event_stream(&output), event_stream(&expected));
+
+        let carried = concat!(
+            r#"{"kind":"set_program","track":1,"channel":0,"tick":960,"program":41},"#,
+            r#"{"kind":"move_note","id":"t1:c0:p60:s960:n0","delta_ticks":1},"#,
+            r#"{"kind":"move_note","id":"t1:c0:p60:s960:n0","delta_ticks":-1}"#,
+        );
+        let output = apply_state_case(&source, carried, &[], true);
+        let expected = build_state_tracks(
+            &dir.path().join("expected.mid"),
+            &[
+                reset,
+                vec![
+                    program_change(960, 41),
+                    strike(960, 60),
+                    release(1440, 60),
+                    strike(1500, 62),
+                    release(1560, 62),
+                ],
+            ],
+        );
+        assert_eq!(event_stream(&output), event_stream(&expected));
     }
 }
 

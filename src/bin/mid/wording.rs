@@ -2475,6 +2475,18 @@ fn passage_note_overlap(overlap: &battuta::passage::PassageNoteOverlap) -> Strin
 pub fn error_detail(error: &battuta::Error) -> String {
     use battuta::{Error, SysExOrderAgainst};
     match error {
+        Error::ProgramUnrankedAgainstGmReset {
+            stating,
+            resetting,
+            tick,
+            channel,
+        } => format!(
+            "at tick {tick}, this Edit Set leaves a program change for channel {channel} on track \
+             {stating} unordered against General MIDI System On on track {resetting}. A player \
+             that reads the reset second may clear the Program. Nothing has been written.\n\n\
+             Move the statement to another Tick, or name the affected Program site: \
+             --allow-unranked t{stating}:c{channel}:s{tick}"
+        ),
         Error::PassageWouldLoseSysExOrder {
             sysex_track,
             sysex_tick,

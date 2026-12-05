@@ -1194,7 +1194,7 @@ where
 
 type TimedEvent = (u32, usize);
 
-fn complete_gm_system_on<'a>(
+pub(crate) fn complete_gm_system_on<'a>(
     events: impl IntoIterator<Item = (u32, TrackEventKind<'a>)>,
 ) -> impl Iterator<Item = (TimedEvent, TimedEvent, Cow<'a, [u8]>)> {
     let positioned = events
