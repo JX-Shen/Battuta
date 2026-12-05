@@ -1322,7 +1322,11 @@ const VOLUME_EXTRACT_STRIKE: TrackEventKind<'static> = TrackEventKind::Midi {
 };
 
 /// The two-Bar extract used in #156.
-fn master_volume_take(path: &std::path::Path, volume_tracks: &[Vec<Event>]) {
+fn master_volume_take(
+    path: &std::path::Path,
+    volume_tracks: &[Vec<Event>],
+    voice_port: Option<u8>,
+) {
     let mut tracks = vec![vec![
         FOUR_FOUR,
         common::tempo(0, 600_000),
@@ -1332,13 +1336,26 @@ fn master_volume_take(path: &std::path::Path, volume_tracks: &[Vec<Event>]) {
         events.push((events.last().unwrap().0, END_OF_TRACK));
         events
     }));
-    tracks.push(vec![
-        state(240, 7, "program", 65),
-        (240, VOLUME_EXTRACT_STRIKE),
-        common::release_on(7, 252, 62),
-        (252, END_OF_TRACK),
-    ]);
+    tracks.push(
+        voice_port
+            .map(|port| midi_port(240, port))
+            .into_iter()
+            .chain([
+                state(240, 7, "program", 65),
+                (240, VOLUME_EXTRACT_STRIKE),
+                common::release_on(7, 252, 62),
+                (252, END_OF_TRACK),
+            ])
+            .collect(),
+    );
     write_source(path, 48, tracks);
+}
+
+fn midi_port(tick: u32, port: u8) -> Event {
+    (
+        tick,
+        TrackEventKind::Meta(MetaMessage::MidiPort(midly::num::u7::new(port))),
+    )
 }
 
 fn run_master_volume_passage(
@@ -1371,24 +1388,35 @@ fn run_master_volume_passage(
 fn play_and_render_refuse_a_new_tie_between_broadcast_master_volume_writes() {
     let dir = tempfile::tempdir().unwrap();
     let take = dir.path().join("master-volume.mid");
-    for (first, second) in [
-        ((17, MAXIMUM_VOLUME), (144, MUTE)),
-        ((144, MUTE), (17, MAXIMUM_VOLUME)),
-    ] {
-        master_volume_take(&take, &[vec![first], vec![second]]);
-        for command in ["play", "render"] {
-            let (output, fake, wav) = run_master_volume_passage(command, "2:2", &take, dir.path());
-            assert_eq!(output.status.code(), Some(1), "{command}: {output:?}");
-            let error = String::from_utf8(output.stderr).unwrap();
-            for phrase in [
-                "Master Volume".to_string(),
-                format!("tick {} on track 1", first.0),
-                format!("tick {} on track 2", second.0),
-            ] {
-                assert!(error.contains(&phrase), "{command}: {error}");
+    let routed = |event: Event, port: Option<u8>| {
+        port.map(|port| midi_port(event.0, port))
+            .into_iter()
+            .chain([event])
+            .collect::<Vec<_>>()
+    };
+    for (maximum_port, mute_port) in [(None, None), (Some(0), None), (Some(1), Some(1))] {
+        let maximum = routed((17, MAXIMUM_VOLUME), maximum_port);
+        let mute = routed((144, MUTE), mute_port);
+        for (tracks, [first, second]) in [
+            ([maximum.clone(), mute.clone()], [17, 144]),
+            ([mute, maximum], [144, 17]),
+        ] {
+            master_volume_take(&take, &tracks, None);
+            for command in ["play", "render"] {
+                let (output, fake, wav) =
+                    run_master_volume_passage(command, "2:2", &take, dir.path());
+                assert_eq!(output.status.code(), Some(1), "{command}: {output:?}");
+                let error = String::from_utf8(output.stderr).unwrap();
+                for phrase in [
+                    "Master Volume".to_string(),
+                    format!("tick {first} on track 1"),
+                    format!("tick {second} on track 2"),
+                ] {
+                    assert!(error.contains(&phrase), "{command}: {error}");
+                }
+                assert!(!fake.log.exists(), "{command} started the Rig");
+                assert!(!wav.exists(), "{command} published a WAV");
             }
-            assert!(!fake.log.exists(), "{command} started the Rig");
-            assert!(!wav.exists(), "{command} published a WAV");
         }
     }
 }
@@ -1437,7 +1465,7 @@ fn play_and_render_keep_the_written_master_volume_in_safe_passages() {
     for (case, tracks, bars, [first, second], onset) in cases {
         let dir = tempfile::tempdir().unwrap();
         let take = dir.path().join("master-volume.mid");
-        master_volume_take(&take, &tracks);
+        master_volume_take(&take, &tracks, None);
         for command in ["play", "render"] {
             let (output, fake, wav) = run_master_volume_passage(command, bars, &take, dir.path());
             assert!(output.status.success(), "{command}, {case}: {output:?}");
@@ -1465,6 +1493,64 @@ fn play_and_render_keep_the_written_master_volume_in_safe_passages() {
                 assert!(wav.exists(), "{case}: render published no WAV");
             }
             std::fs::remove_file(&fake.handed).unwrap();
+        }
+    }
+}
+
+#[test]
+fn play_and_render_keep_master_volume_writes_on_distinct_ports() {
+    let maximum = vec![
+        midi_port(0, 1),
+        midi_port(17, 0),
+        (17, MAXIMUM_VOLUME),
+        midi_port(17, 1),
+    ];
+    let mute = vec![midi_port(144, 1), (144, MUTE)];
+    for (tracks, expected) in [
+        (
+            [maximum.clone(), mute.clone()],
+            [(0, Some(0), MAXIMUM_VOLUME), (0, Some(1), MUTE)],
+        ),
+        (
+            [mute, maximum],
+            [(0, Some(1), MUTE), (0, Some(0), MAXIMUM_VOLUME)],
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let take = dir.path().join("master-volume.mid");
+        master_volume_take(&take, &tracks, Some(1));
+        for command in ["play", "render"] {
+            let (output, fake, wav) = run_master_volume_passage(command, "2:2", &take, dir.path());
+            assert!(output.status.success(), "{command}: {output:?}");
+            let bytes = std::fs::read(&fake.handed).unwrap();
+            let handed = midly::Smf::parse(&bytes).unwrap();
+            assert_eq!(handed.header.format, midly::Format::SingleTrack);
+            let mut port = None;
+            let received: Vec<_> = events_at_ticks(&handed.tracks[0])
+                .into_iter()
+                .filter_map(|(tick, event)| match event {
+                    TrackEventKind::Meta(MetaMessage::MidiPort(value)) => {
+                        port = Some(value.as_int());
+                        None
+                    }
+                    TrackEventKind::SysEx(_) | TrackEventKind::Midi { .. } => {
+                        Some((tick, port, event))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                received,
+                [
+                    expected[0],
+                    expected[1],
+                    (48, Some(1), state(48, 7, "program", 65).1),
+                    (48, Some(1), VOLUME_EXTRACT_STRIKE),
+                    (60, Some(1), common::release_on(7, 60, 62).1),
+                ],
+                "{command}"
+            );
+            assert_eq!(wav.exists(), command == "render");
         }
     }
 }
