@@ -752,6 +752,81 @@ fn the_rig_receives_events_in_tick_order_with_written_order_at_ties() {
 }
 
 #[test]
+fn render_preserves_the_ports_of_strikes_and_releases_and_attributes_the_original() {
+    use common::{control_change, release, strike};
+    use midly::{MetaMessage, Smf, TrackEventKind};
+
+    let dir = tempfile::tempdir().unwrap();
+    let take_path = dir.path().join("bass.mid");
+    let fake = common::fake_fluidsynth(dir.path());
+    let rig = common::fake_soundfont(&dir.path().join("chosen.sf2"));
+    let wav = dir.path().join("out.wav");
+    std::fs::write(&fake.renders, wave(&[1, 2, 3, 4])).unwrap();
+    let a1 = strike(0, 33);
+    let a1_release = release(239, 33);
+    let e2 = strike(480, 40);
+    let e2_release = release(599, 40);
+    let level = control_change(0, 7, 80);
+    let expression = control_change(239, 11, 75);
+    let declare = |port| (0, TrackEventKind::Meta(MetaMessage::MidiPort(port)));
+
+    for (bass_port, control_port) in [(Some(1), Some(0)), (Some(1), Some(1)), (None, None)] {
+        let mut bass = vec![(
+            0,
+            TrackEventKind::Meta(MetaMessage::TimeSignature(4, 2, 24, 8)),
+        )];
+        bass.extend(bass_port.map(|port| declare(port.into())));
+        bass.extend([a1, a1_release, e2, e2_release]);
+        let mut controls = Vec::new();
+        controls.extend(control_port.map(|port| declare(port.into())));
+        controls.extend([level, expression]);
+        let take = common::build_state_tracks(&take_path, &[bass, controls]);
+
+        for bars in [false, true] {
+            let result = handoff("render", bars, &take, &rig, &fake.dir, &wav);
+            assert!(result.status.success(), "{result:?}");
+            let bytes = std::fs::read(&fake.handed).unwrap();
+            let smf = Smf::parse(&bytes).unwrap();
+            assert_eq!(smf.header.format, midly::Format::SingleTrack);
+            assert_eq!(smf.tracks.len(), 1);
+            let mut tick = 0;
+            let mut port = None;
+            let mut addressed = Vec::new();
+            for event in &smf.tracks[0] {
+                tick += event.delta.as_int();
+                match event.kind {
+                    TrackEventKind::Meta(MetaMessage::MidiPort(value)) => {
+                        port = Some(value.as_int())
+                    }
+                    TrackEventKind::Midi { .. } => addressed.push(((tick, event.kind), port)),
+                    _ => {}
+                }
+            }
+            assert_eq!(
+                addressed,
+                [
+                    (a1, bass_port),
+                    (level, control_port),
+                    (a1_release, bass_port),
+                    (expression, control_port),
+                    (e2, bass_port),
+                    (e2_release, bass_port),
+                ],
+                "bars {bars}"
+            );
+            let receipt: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+            assert_eq!(receipt["attribution"]["take_sha256"], sha256(&take));
+            let audio = std::fs::read(&wav).unwrap();
+            let bars = if bars { "1:1" } else { "all" };
+            assert_eq!(
+                info(&audio, b"ICMT").unwrap(),
+                expected_attribution(&take, bars, &rig)
+            );
+        }
+    }
+}
+
+#[test]
 fn the_measured_rig_discloses_a_latched_note_at_the_sostenuto_lift_in_the_tail() {
     use common::{build_take_setting, control_change};
 
