@@ -907,6 +907,9 @@ pub enum Error {
     #[error("fluidsynth failed: {0}")]
     FluidsynthFailed(std::process::ExitStatus),
 
+    #[error("fluidsynth could not finish writing the audio for {0}.")]
+    FluidsynthAudioWriteFailed(PathBuf),
+
     #[error(
         "render never writes over what it reads: -o {output} names {input}. One file has as many \
          names as something has given it, and a symlink or a second hard link to it is still it. \

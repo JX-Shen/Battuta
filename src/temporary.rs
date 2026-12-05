@@ -26,7 +26,7 @@ use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, Ordering};
 use std::sync::Once;
@@ -310,11 +310,15 @@ pub(crate) struct Synthesiser {
 
 impl Synthesiser {
     pub(crate) fn start(args: Vec<PathBuf>, stdout: Option<OwnedFd>) -> Result<Self> {
-        Self::spawn(
-            Command::new("fluidsynth")
-                .args(args)
-                .stdout(stdout.map_or_else(Stdio::inherit, Stdio::from)),
-        )
+        Self::spawn(&mut Self::command(args, stdout))
+    }
+
+    pub(crate) fn command(args: Vec<PathBuf>, stdout: Option<OwnedFd>) -> Command {
+        let mut command = Command::new("fluidsynth");
+        command
+            .args(args)
+            .stdout(stdout.map_or_else(Stdio::inherit, Stdio::from));
+        command
     }
 
     pub(crate) fn spawn(command: &mut Command) -> Result<Self> {
@@ -401,6 +405,10 @@ impl Synthesiser {
 
     pub(crate) fn stdout(&mut self) -> Option<ChildStdout> {
         self.child.stdout.take()
+    }
+
+    pub(crate) fn stderr(&mut self) -> Option<ChildStderr> {
+        self.child.stderr.take()
     }
 
     fn finish(&mut self, terminate: bool) -> io::Result<ExitStatus> {

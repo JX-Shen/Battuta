@@ -20,8 +20,10 @@ use crate::rig::{
 use crate::temporary::{Synthesiser, TemporaryFile, TemporaryTake};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use std::io::{self, BufRead, BufReader, Write};
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
+use std::process::{ChildStderr, Stdio};
 
 /// One rendering: which Take, how much of it, through which Rig, into which
 /// file, and what that file says it was made from.
@@ -153,17 +155,26 @@ pub fn render_with_passage_disclosure(
     };
     let wav = TemporaryFile::beside(output, ".wav").map_err(written)?;
 
-    let mut child = Synthesiser::start(
-        snapshot_rig.fluidsynth_render_args(input.path(), wav.path()),
-        stdout,
+    let mut child = Synthesiser::spawn(
+        Synthesiser::command(
+            snapshot_rig.fluidsynth_render_args(input.path(), wav.path()),
+            stdout,
+        )
+        .stderr(Stdio::piped()),
     )?;
     disclose(&rig);
     if let Some(passage) = passage.as_ref() {
         disclose_passage(PassageDisclosure::new(passage, rig_limits.as_ref()));
     }
+    let audio_write_failed =
+        reported_audio_write_failure(child.stderr().expect("FluidSynth stderr is piped"))
+            .map_err(Error::FluidsynthUnusable)?;
     let status = child.wait().map_err(Error::FluidsynthUnusable)?;
     if !status.success() {
         return Err(Error::FluidsynthFailed(status));
+    }
+    if audio_write_failed {
+        return Err(Error::FluidsynthAudioWriteFailed(output.to_path_buf()));
     }
 
     let rendering = Rendering {
@@ -186,6 +197,20 @@ pub fn render_with_passage_disclosure(
     }
     wav.persist(output).map_err(written)?;
     Ok(rendering)
+}
+
+/// Forward diagnostics as they arrive and recognise FluidSynth's audio write error (#153).
+fn reported_audio_write_failure(stderr: ChildStderr) -> io::Result<bool> {
+    let mut reader = BufReader::new(stderr);
+    let mut line = Vec::new();
+    let mut failed = false;
+    while reader.read_until(b'\n', &mut line)? != 0 {
+        failed |= line.starts_with(b"fluidsynth: error: Audio file write error:");
+        // As with inherited stderr, an unwritable diagnostic sink does not fail the render.
+        let _ = io::stderr().write_all(&line);
+        line.clear();
+    }
+    Ok(failed)
 }
 
 /// The text written into `ICMT`: one fact a line, each as `name value`.
