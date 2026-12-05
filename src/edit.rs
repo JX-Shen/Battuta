@@ -824,13 +824,30 @@ fn stay_rankable(
 
     let mut causal = BTreeSet::new();
     let mut causal_strikes = BTreeMap::new();
+    let mut new_programs = Vec::new();
     if source.header.format == Format::Parallel && tracks.len() > 1 {
         let source_keys = crate::rank::KeyHistory::read(source);
-        let events = tracks.iter().enumerate().flat_map(|(track, events)| {
-            events
-                .ranked_events()
-                .map(move |(tick, kind, written)| (track, tick, kind, written))
-        });
+        let events = tracks
+            .iter()
+            .enumerate()
+            .flat_map(|(track, events)| {
+                events
+                    .ranked_events()
+                    .map(move |(tick, kind, origin)| (track, tick, kind, origin))
+            })
+            .inspect(|&(track, tick, kind, origin)| {
+                // An existing Program already met any reset at its Tick.
+                if let (
+                    TrackEventKind::Midi {
+                        channel,
+                        message: MidiMessage::ProgramChange { .. },
+                    },
+                    None,
+                ) = (kind, origin.tick)
+                {
+                    new_programs.push((track, tick, channel.as_int()));
+                }
+            });
         crate::rank::cross_track_pairs(
             events,
             |first, second| first.written || second.written,
@@ -890,22 +907,43 @@ fn stay_rankable(
         }
     }
 
-    let gm_reset_ticks: Vec<BTreeSet<_>> = source
+    let gm_reset_ticks: Vec<BTreeMap<_, _>> = source
         .tracks
         .iter()
         .map(|events| {
-            let mut tick = 0;
-            events
-                .iter()
-                .filter_map(|event| {
-                    tick += event.delta.as_int();
-                    matches!(event.kind, TrackEventKind::SysEx(payload)
-                    if crate::rank::gm_system_on(payload))
-                    .then_some(tick)
-                })
-                .collect()
+            let timed = events.iter().scan(0, |tick, event| {
+                *tick += event.delta.as_int();
+                Some((*tick, event.kind))
+            });
+            let mut resets = BTreeMap::new();
+            for ((_, first), (tick, last), payload) in
+                crate::uncompared::complete_gm_system_on(timed)
+            {
+                let broadcast = payload[1] == 0x7f;
+                // Retain the single-packet device-specific strike check (#143).
+                if broadcast || first == last {
+                    *resets.entry(tick).or_default() |= broadcast;
+                }
+            }
+            resets
         })
         .collect();
+    for (stating, tick, channel) in new_programs {
+        if named(stating, channel, tick) {
+            continue;
+        }
+        for (resetting, resets) in gm_reset_ticks.iter().enumerate() {
+            if resetting != stating && resets.get(&tick) == Some(&true) {
+                conflict(Error::ProgramUnrankedAgainstGmReset {
+                    stating,
+                    resetting,
+                    tick,
+                    channel,
+                })?;
+            }
+        }
+    }
+
     let reports_against_strike = |stating, sounding, tick, statement| {
         causal_strikes
             .get(&(stating, sounding, tick, statement))
@@ -1052,7 +1090,7 @@ fn stay_rankable(
                 }
                 if source.header.format == Format::Parallel
                     && note.source_tick != Some(note.tick)
-                    && gm_reset_ticks[other].contains(&note.tick)
+                    && gm_reset_ticks[other].contains_key(&note.tick)
                 {
                     report("General MIDI System On".to_string())?;
                 }
