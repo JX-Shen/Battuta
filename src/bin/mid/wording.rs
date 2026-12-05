@@ -2475,11 +2475,12 @@ fn passage_note_overlap(overlap: &battuta::passage::PassageNoteOverlap) -> Strin
 pub fn error_detail(error: &battuta::Error) -> String {
     use battuta::{Error, SysExOrderAgainst};
     match error {
-        Error::ProgramUnrankedAgainstGmReset {
+        Error::CausalPairUnranked {
             stating,
-            resetting,
+            against: resetting,
             tick,
             channel,
+            pair: battuta::RankedPairKind::GmSystemOnAndProgram,
         } => format!(
             "at tick {tick}, this Edit Set leaves a program change for channel {channel} on track \
              {stating} unordered against General MIDI System On on track {resetting}. A player \
@@ -2588,7 +2589,8 @@ pub fn error(error: &battuta::Error) -> String {
                  cannot keep its carried Rank against {counterpart}. Nothing has been written."
             )
         }
-        Error::CausalPairUnranked { tick, channel, stating, against, pair } => format!(
+        Error::CausalPairUnranked { tick, channel, stating, against, pair }
+            if *pair != battuta::RankedPairKind::GmSystemOnAndProgram => format!(
             "mid: at tick {tick}, this Edit Set leaves {} across tracks {stating} and {against} on channel {channel}. \
              The file states no order between them. Nothing has been written.\n\n\
              If you know what you are doing here, name the site: --allow-unranked t{stating}:c{channel}:s{tick}",

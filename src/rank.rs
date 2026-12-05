@@ -78,6 +78,8 @@ pub enum RankedPairKind {
     ReleaseAndStrike,
     /// A portamento switch and a strike while another key is held. #134.
     PortamentoAndStrike,
+    /// A broadcast General MIDI System On and a Program written at its Tick. #155.
+    GmSystemOnAndProgram,
 }
 
 impl RankedPairKind {
@@ -124,6 +126,7 @@ impl RankedPairKind {
             RankedPairKind::ControllerOrder => "controller order",
             RankedPairKind::ReleaseAndStrike => "release and strike of the same key",
             RankedPairKind::PortamentoAndStrike => "portamento and strike",
+            RankedPairKind::GmSystemOnAndProgram => "General MIDI System On and program change",
         }
     }
 
@@ -148,6 +151,7 @@ impl RankedPairKind {
             RankedPairKind::ControllerOrder => "controller statement",
             RankedPairKind::ReleaseAndStrike => "release",
             RankedPairKind::PortamentoAndStrike => "portamento switch",
+            RankedPairKind::GmSystemOnAndProgram => "General MIDI System On",
         }
     }
 
@@ -162,7 +166,7 @@ impl RankedPairKind {
             | Self::PortamentoAndStrike
             | Self::ReleaseAndStrike => "strikes",
             Self::DamperAfterRelease | Self::SostenutoAndRelease => "releases",
-            Self::BankSelectBeforeProgram => "program changes",
+            Self::BankSelectBeforeProgram | Self::GmSystemOnAndProgram => "program changes",
             Self::ParameterSelectBeforeData | Self::ControllerResetAndData => "data messages",
             Self::ControllerResetAndBend => "bends",
             Self::ControllerResetAndPressure => "pressure statements",

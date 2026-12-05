@@ -934,11 +934,12 @@ fn stay_rankable(
         }
         for (resetting, resets) in gm_reset_ticks.iter().enumerate() {
             if resetting != stating && resets.get(&tick) == Some(&true) {
-                conflict(Error::ProgramUnrankedAgainstGmReset {
+                conflict(Error::CausalPairUnranked {
                     stating,
-                    resetting,
+                    against: resetting,
                     tick,
                     channel,
+                    pair: crate::RankedPairKind::GmSystemOnAndProgram,
                 })?;
             }
         }
