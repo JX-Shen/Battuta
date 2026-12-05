@@ -783,6 +783,62 @@ impl std::str::FromStr for Site {
     }
 }
 
+/// Compare the completed tuning/strike meetings in the final Edit Set with
+/// the meetings those same participants already had on input (#159).
+fn new_tuning_meetings(
+    tracks: &[Rewrite<'_>],
+    source: &midly::Smf<'_>,
+) -> BTreeSet<(u32, u8, usize, usize)> {
+    use crate::rank::{is_strike, TuningHistory};
+
+    let before = TuningHistory::read(source);
+    // There is no Edit that creates a tuning SysEx.
+    if !before.has_non_realtime_writes() {
+        return BTreeSet::new();
+    }
+    let events: Vec<Vec<_>> = tracks
+        .iter()
+        .map(|track| track.ranked_events().collect())
+        .collect();
+    let after = TuningHistory::read_tracks(
+        source.header.format,
+        events
+            .iter()
+            .map(|track| track.iter().map(|&(tick, kind, _)| (tick, kind))),
+    );
+    let mut new = BTreeSet::new();
+    for (against, track) in events.iter().enumerate() {
+        for (index, &(tick, kind, origin)) in track.iter().enumerate() {
+            let TrackEventKind::Midi { channel, message } = kind else {
+                continue;
+            };
+            if !is_strike(&message) {
+                continue;
+            }
+            let channel = channel.as_int();
+            for tuning @ (_, stating, write) in
+                after.meetings_at((tick, against, index), channel, message)
+            {
+                let write_origin = events[stating][write].2;
+                let carried = origin.tick == Some(tick)
+                    && write_origin.tick == Some(tuning.0)
+                    && matches!(origin.kind, TrackEventKind::Midi { channel: old, message }
+                    if old.as_int() == channel
+                        && before.prepares(
+                            (tick, stating, write_origin.index),
+                            (tick, against, origin.index),
+                            channel,
+                            message,
+                        ));
+                if !carried {
+                    new.insert((tick, channel, stating, against));
+                }
+            }
+        }
+    }
+    new
+}
+
 /// Refuse a Take this Edit Set left depending on an order the file does not
 /// state.
 ///
@@ -903,6 +959,19 @@ fn stay_rankable(
                 }
             },
         );
+    }
+    if source.header.format == Format::Parallel && tracks.len() > 1 {
+        causal.extend(new_tuning_meetings(tracks, source).into_iter().map(
+            |(tick, channel, stating, against)| {
+                (
+                    tick,
+                    channel,
+                    stating,
+                    against,
+                    crate::RankedPairKind::TuningAndStrike,
+                )
+            },
+        ));
     }
     for (tick, channel, stating, against, pair) in causal {
         if !named(stating, channel, tick) {

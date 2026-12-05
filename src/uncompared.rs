@@ -366,11 +366,15 @@ pub(crate) fn not_compared(
     }
 
     let system_orders = system_order_changes(before_smf, after_smf);
+    let written_orders = written_order_changes(before_smf, after_smf);
     let mut sysex_locations = Vec::new();
     let same_tick = sysex_order_locations(before_smf, after_smf);
     for (track, tick) in same_tick
         .into_iter()
         .chain(split_sysex_changes(before_smf, after_smf))
+        .chain(written_orders.iter().filter_map(|(track, site)| {
+            (site.kind == Uncompared::SysEx).then_some((*track, site.tick))
+        }))
         .chain(system_orders.iter().filter_map(|&(track, tick, pair)| {
             (pair == SystemOrder::ResetAndStatement).then_some((track, tick))
         }))
@@ -455,8 +459,9 @@ pub(crate) fn not_compared(
             },
         ))
     });
-    for (track, site) in written_order_changes(before_smf, after_smf)
+    for (track, site) in written_orders
         .into_iter()
+        .filter(|(_, site)| site.kind != Uncompared::SysEx)
         .chain(escape_locations)
         .chain(held_key_locations)
     {
@@ -897,7 +902,125 @@ pub(crate) fn written_order_changes(
             }
         }
     }
+    changes.extend(tuning_order_changes(before, after));
     changes
+}
+
+#[derive(Clone, Copy, Eq, PartialEq, Hash)]
+enum TuningOrderEvent<'a> {
+    Write(&'a [u8]),
+    Strike(u8, MidiMessage),
+}
+
+fn tuning_order_changes(
+    before: &midly::Smf<'_>,
+    after: &midly::Smf<'_>,
+) -> Vec<(usize, WrittenOrderSite)> {
+    if before.tracks == after.tracks {
+        return Vec::new();
+    }
+    let [mine, theirs] = [before, after].map(crate::rank::TuningHistory::read);
+    if !mine.has_non_realtime_writes() || !theirs.has_non_realtime_writes() {
+        return Vec::new();
+    }
+    let mut changes = Vec::new();
+    for (track, (before, after)) in before.tracks.iter().zip(&after.tracks).enumerate() {
+        let [a, b] = [(before, &mine), (after, &theirs)]
+            .map(|(events, tuning)| tuning_sequences(events, tuning, track));
+        for (tick, events) in a {
+            let Some(other) = b.get(&tick) else {
+                continue;
+            };
+            let [mine_addresses, other_addresses] = [events.as_slice(), other.as_slice()]
+                .map(|events| events.iter().map(|&(_, event)| event).collect::<Vec<_>>());
+            if mine_addresses == other_addresses {
+                continue;
+            }
+            let matches = exact_order_matches(&mine_addresses, &other_addresses);
+            let indices: Vec<_> = (0..events.len()).collect();
+            let reversed = matched_order_reversed(&indices, matches.clone(), |&first, &second| {
+                let (write, strike, channel, message) = match (events[first].1, events[second].1) {
+                    (TuningOrderEvent::Write(_), TuningOrderEvent::Strike(channel, message)) => {
+                        (first, second, channel, message)
+                    }
+                    (TuningOrderEvent::Strike(channel, message), TuningOrderEvent::Write(_)) => {
+                        (second, first, channel, message)
+                    }
+                    _ => return false,
+                };
+                let position = |order| (tick, track, order);
+                let matched_position =
+                    |index: usize| position(other[matches[index].expect("matched event")].0);
+                mine.prepares(
+                    position(events[write].0),
+                    position(events[strike].0),
+                    channel,
+                    message,
+                ) || theirs.prepares(
+                    matched_position(write),
+                    matched_position(strike),
+                    channel,
+                    message,
+                )
+            });
+            if reversed {
+                changes.push((
+                    track,
+                    WrittenOrderSite {
+                        tick,
+                        kind: Uncompared::SysEx,
+                        channel: None,
+                        pitch: None,
+                    },
+                ));
+            }
+        }
+    }
+    changes
+}
+
+type TuningSequences<'a> = BTreeMap<u32, Vec<(usize, TuningOrderEvent<'a>)>>;
+
+fn tuning_sequences<'a>(
+    events: &[midly::TrackEvent<'_>],
+    tuning: &'a crate::rank::TuningHistory<'_>,
+    track: usize,
+) -> TuningSequences<'a> {
+    let mut sequences = BTreeMap::new();
+    let mut tick = 0;
+    for (index, event) in events.iter().enumerate() {
+        tick += event.delta.as_int();
+        let TrackEventKind::Midi { channel, message } = event.kind else {
+            continue;
+        };
+        if crate::rank::is_strike(&message) {
+            sequences.entry(tick).or_insert_with(Vec::new).push((
+                index,
+                TuningOrderEvent::Strike(
+                    channel.as_int(),
+                    crate::rank::participant_address(message),
+                ),
+            ));
+        }
+    }
+    sequences
+        .into_iter()
+        .filter_map(|(tick, mut events)| {
+            let strikes = events.len();
+            events.extend(
+                tuning
+                    .tunings_at(tick)
+                    .filter_map(|((_, writer, index), payload)| {
+                        (writer == track).then_some((index, TuningOrderEvent::Write(payload)))
+                    }),
+            );
+            if events.len() == strikes {
+                return None;
+            }
+            events.sort_unstable_by_key(|&(index, _)| index);
+            Some((tick, events))
+        })
+        .collect()
 }
 
 type WrittenSequences<'a> = BTreeMap<WrittenOrderSite, Vec<(TrackEventKind<'a>, Option<u8>)>>;
@@ -1270,6 +1393,22 @@ pub(crate) fn broadcast_reaches_setting<T>(
 pub(crate) fn routed_gm_system_on<'a>(
     events: impl IntoIterator<Item = (u32, TrackEventKind<'a>)>,
 ) -> impl Iterator<Item = RoutedGmSystemOn<'a>> {
+    routed_sysex(events)
+        .filter(|(_, _, _, _, payload)| crate::rank::gm_system_on(payload))
+        .map(|(first, tick, event, port, payload)| RoutedGmSystemOn {
+            tick,
+            event,
+            single_packet: first == event,
+            port,
+            payload,
+        })
+}
+
+type RoutedSysEx<'a> = (usize, u32, usize, Option<midly::num::u7>, Cow<'a, [u8]>);
+
+pub(crate) fn routed_sysex<'a>(
+    events: impl IntoIterator<Item = (u32, TrackEventKind<'a>)>,
+) -> impl Iterator<Item = RoutedSysEx<'a>> {
     let mut written_port = None;
     let mut packet_port = None;
     let timed = events
@@ -1286,17 +1425,14 @@ pub(crate) fn routed_gm_system_on<'a>(
                 }
                 _ => {}
             }
-            ((tick, packet_port), kind)
+            ((tick, index, packet_port), kind)
         });
-    complete_gm_system_on(timed).map(
-        |(((_, opening_port), first), ((tick, closing_port), event), payload)| RoutedGmSystemOn {
-            tick,
-            event,
-            single_packet: first == event,
-            port: opening_port
+    complete_sysex(timed).into_iter().map(
+        |((_, first, opening_port), (tick, event, closing_port), payload)| {
+            let port = opening_port
                 .filter(|&opening| Some(opening) == closing_port)
-                .map(|(_, written)| written),
-            payload,
+                .map(|(_, written)| written);
+            (first, tick, event, port, payload)
         },
     )
 }

@@ -176,7 +176,7 @@ impl Take {
                 .map(PassageTrack::finish)
                 .collect::<Result<_>>()?,
         };
-        keeps_the_sysex_orders(&sysex_landings, &landings)?;
+        keeps_the_sysex_orders(&source, &sysex_landings, &landings)?;
         keeps_the_orders_the_take_stated(&landings, &source, &smf)?;
         let take = Take::from_smf(&smf)?;
         Ok(PreparedPassage {
@@ -282,10 +282,16 @@ struct SysExLanding<'a> {
     track: usize,
     from: u32,
     port: Option<u8>,
+    completion: (u32, usize),
     payload: Cow<'a, [u8]>,
 }
 
-fn keeps_the_sysex_orders(sysex: &[SysExLanding<'_>], landings: &[Landing]) -> Result<()> {
+fn keeps_the_sysex_orders(
+    source: &Smf<'_>,
+    sysex: &[SysExLanding<'_>],
+    landings: &[Landing],
+) -> Result<()> {
+    let tuning = std::cell::LazyCell::new(|| rank::TuningHistory::read(source));
     for (index, message) in sysex.iter().enumerate() {
         let loses_order_with = |track, from| track != message.track && from != message.from;
         let refusal = |other_track, other_tick, against| Error::PassageWouldLoseSysExOrder {
@@ -327,15 +333,18 @@ fn keeps_the_sysex_orders(sysex: &[SysExLanding<'_>], landings: &[Landing]) -> R
             }
         }
         if let Some(other) = landings.iter().find(|other| {
-            let (Some(channel), Some(MidiMessage::NoteOn { key, vel })) =
-                (other.channel, other.message)
-            else {
+            let (Some(channel), Some(strike)) = (other.channel, other.message) else {
                 return false;
             };
-            vel.as_int() != 0
+            let (tick, index) = message.completion;
+            rank::is_strike(&strike)
                 && loses_order_with(other.track, other.from)
-                && rank::non_realtime_tuning_offset(&message.payload, channel, key.as_int())
-                    .is_some_and(|offset| offset != 0)
+                && tuning.prepares(
+                    (tick, message.track, index),
+                    (other.from, other.track, other.source_order),
+                    channel,
+                    strike,
+                )
         }) {
             return Err(refusal(other.track, other.from, SysExOrderAgainst::Strike));
         }
@@ -580,11 +589,12 @@ fn restricted<'a>(
     let mut source_prefix = None;
     let mut carried_prefix = None;
     let mut source_port = None;
-    let mut sysex_lands = |from, port, payload| {
+    let mut sysex_lands = |from, port, completion, payload| {
         sysex_landings.push(SysExLanding {
             track: index_of_track,
             from,
             port,
+            completion,
             payload,
         });
     };
@@ -696,7 +706,7 @@ fn restricted<'a>(
                 }
                 if bytes.ends_with(&[0xf7]) {
                     if at == Some(0) {
-                        sysex_lands(tick, source_port, Cow::Borrowed(bytes));
+                        sysex_lands(tick, source_port, (tick, index), Cow::Borrowed(bytes));
                     }
                 } else {
                     sysex = Some(PendingSysEx {
@@ -730,7 +740,12 @@ fn restricted<'a>(
                     }
                     if bytes.ends_with(&[0xf7]) {
                         if let Some(payload) = pending.landing_payload.take() {
-                            sysex_lands(pending.from, pending.port, Cow::Owned(payload));
+                            sysex_lands(
+                                pending.from,
+                                pending.port,
+                                (tick, index),
+                                Cow::Owned(payload),
+                            );
                         }
                         sysex = None;
                     }

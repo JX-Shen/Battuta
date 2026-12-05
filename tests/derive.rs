@@ -515,3 +515,49 @@ fn broadcast_and_strike_on_distinct_outputs_need_no_same_track_order() {
     let output = dir.path().join("edits.json");
     assert_eq!(derive(&before, &after, &output), json!({"edits":[]}));
 }
+
+#[test]
+fn derive_refuses_a_tuning_and_strike_in_the_wrong_order() {
+    use common::{build_state_tracks, release, strike};
+    use midly::TrackEventKind::SysEx;
+
+    const E: &[u8] = &[
+        0x7e, 0x7f, 8, 8, 0, 0, 1, 64, 64, 64, 64, 114, 64, 64, 64, 64, 64, 64, 64, 0xf7,
+    ];
+    const C: &[u8] = &[
+        0x7e, 0x7f, 8, 8, 0, 0, 1, 114, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 0xf7,
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    for (tuning, affects_strike) in [(E, true), (C, false)] {
+        let tuning = (480, SysEx(tuning));
+        let note = strike(480, 76);
+        let release = release(938, 76);
+        let before = build_state_tracks(
+            &dir.path().join("before.mid"),
+            &[vec![tuning, note, release]],
+        );
+        let after = build_state_tracks(
+            &dir.path().join("after.mid"),
+            &[vec![note, tuning, release]],
+        );
+        let output = dir.path().join("edits.json");
+        if affects_strike {
+            let run = mid()
+                .arg("derive")
+                .args([&before, &after])
+                .arg("-o")
+                .arg(&output)
+                .arg("--json")
+                .assert()
+                .code(1);
+            let report: Value = serde_json::from_slice(&run.get_output().stdout).unwrap();
+            assert_eq!(
+                report["refusal"],
+                json!([{"kind":"sysex", "track":0, "tick":480}])
+            );
+            assert!(!output.exists());
+        } else {
+            assert_eq!(derive(&before, &after, &output), json!({"edits":[]}));
+        }
+    }
+}

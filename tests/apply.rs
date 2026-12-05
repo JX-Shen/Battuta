@@ -2992,3 +2992,97 @@ fn the_last_release_moved_to_a_shared_tick_is_placed_first() {
         assert_eq!(event_stream(&output), event_stream(&expected));
     }
 }
+
+#[test]
+fn a_move_onto_the_tuning_of_its_key_requires_the_tuning_site_allowance() {
+    use common::{apply_state_case, build_state_tracks, release, strike};
+    use midly::TrackEventKind::SysEx;
+
+    const E: &[u8] = &[
+        0x7e, 0x7f, 8, 8, 0, 0, 1, 64, 64, 64, 64, 114, 64, 64, 64, 64, 64, 64, 64, 0xf7,
+    ];
+    const C: &[u8] = &[
+        0x7e, 0x7f, 8, 8, 0, 0, 1, 114, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 0xf7,
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let request = r#"{"kind":"move_note","id":"t1:c0:p76:s1020:n0","delta_ticks":-60}"#;
+    for (tick, tuning, port, refuses) in [
+        (960, E, 1, true),
+        (928, E, 1, false),
+        (960, C, 1, false),
+        (960, E, 2, false),
+    ] {
+        let tuning = vec![midi_port(tick, port), (tick, SysEx(tuning))];
+        let voice = vec![midi_port(0, 1), strike(1020, 76), release(1200, 76)];
+        let source = build_state_tracks(&dir.path().join("source.mid"), &[tuning.clone(), voice]);
+        let allowed: &[_] = if refuses {
+            let edits = edit_set(dir.path(), "move", request);
+            mid()
+                .arg("apply")
+                .args([&source, &edits])
+                .arg("-o")
+                .arg(dir.path().join("refused.mid"))
+                .assert()
+                .failure()
+                .stderr(predicates::str::contains("non-real-time tuning and strike"))
+                .stderr(predicates::str::contains("tracks 0 and 1"))
+                .stderr(predicates::str::contains("t0:c0:s960"));
+            &["t0:c0:s960"]
+        } else {
+            &[]
+        };
+        let actual = apply_state_case(&source, request, allowed, true);
+        let expected = build_state_tracks(
+            &dir.path().join("expected.mid"),
+            &[
+                tuning,
+                vec![midi_port(0, 1), strike(960, 76), release(1140, 76)],
+            ],
+        );
+        assert_eq!(event_stream(&actual), event_stream(&expected));
+        std::fs::remove_file(actual).unwrap();
+    }
+}
+
+#[test]
+fn a_same_tick_raise_on_another_track_makes_a_zero_restore_causal() {
+    use common::{apply_state_case, build_state_tracks, release, strike};
+    use midly::TrackEventKind::SysEx;
+
+    const RAISE: &[u8] = &[
+        0x7f, 0x7f, 8, 8, 0, 0, 1, 64, 64, 64, 64, 114, 64, 64, 64, 64, 64, 64, 64, 0xf7,
+    ];
+    const ZERO: &[u8] = &[
+        0x7e, 0x7f, 8, 8, 0, 0, 1, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 0xf7,
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let request = r#"{"kind":"move_note","id":"t2:c0:p76:s1020:n0","delta_ticks":-60}"#;
+    let raise = vec![(960, SysEx(RAISE))];
+    let restore = vec![(960, SysEx(ZERO))];
+    let source = build_state_tracks(
+        &dir.path().join("source.mid"),
+        &[
+            raise.clone(),
+            restore.clone(),
+            vec![strike(1020, 76), release(1200, 76)],
+        ],
+    );
+    let edits = edit_set(dir.path(), "move", request);
+    let out = dir.path().join("refused.mid");
+    mid()
+        .arg("apply")
+        .args([&source, &edits])
+        .arg("-o")
+        .arg(&out)
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("tracks 1 and 2"))
+        .stderr(predicates::str::contains("t1:c0:s960"));
+    assert!(!out.exists());
+    let actual = apply_state_case(&source, request, &["t1:c0:s960"], true);
+    let expected = build_state_tracks(
+        &dir.path().join("expected.mid"),
+        &[raise, restore, vec![strike(960, 76), release(1140, 76)]],
+    );
+    assert_eq!(event_stream(&actual), event_stream(&expected));
+}

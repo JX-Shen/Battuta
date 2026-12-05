@@ -1679,3 +1679,75 @@ fn equally_good_note_matches_span_the_whole_tolerance_window() {
     assert!(compare(&before, &after, "0").is_empty());
     assert!(compare(&before, &unique, "120").is_empty());
 }
+
+#[test]
+fn diff_locates_a_non_realtime_tuning_reordered_with_its_strike() {
+    use common::{build_state_tracks, release, strike};
+    use midly::TrackEventKind::SysEx;
+
+    let dir = tempfile::tempdir().unwrap();
+    const E: &[u8] = &[
+        0x7e, 0x7f, 8, 8, 0, 0, 1, 64, 64, 64, 64, 114, 64, 64, 64, 64, 64, 64, 64, 0xf7,
+    ];
+    const C: &[u8] = &[
+        0x7e, 0x7f, 8, 8, 0, 0, 1, 114, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 0xf7,
+    ];
+    for (tuning, affects_strike) in [(E, true), (C, false)] {
+        let write = (480, SysEx(tuning));
+        let note = strike(480, 76);
+        let end = release(938, 76);
+        let before = build_state_tracks(&dir.path().join("before.mid"), &[vec![write, note, end]]);
+        let after = build_state_tracks(&dir.path().join("after.mid"), &[vec![note, write, end]]);
+
+        let report = diff_json(&before, &after, Some("0"));
+        let sections = list(&report, "not_compared");
+        if affects_strike {
+            assert!(
+                sections.iter().any(|section| {
+                    section["kind"] == "sysex"
+                        && section["locations"].as_array().is_some_and(|locations| {
+                            locations
+                                .iter()
+                                .any(|site| site["track"] == 0 && site["tick"] == 480)
+                        })
+                }),
+                "{report}"
+            );
+        } else {
+            assert!(sections.is_empty(), "{report}");
+        }
+    }
+}
+
+#[test]
+fn a_later_written_table_is_read_after_redundant_cross_track_selectors() {
+    use common::{build_state_tracks, control_change as cc, release, strike};
+    use midly::TrackEventKind::SysEx;
+
+    let dir = tempfile::tempdir().unwrap();
+    let table = (
+        480,
+        SysEx(&[0x7e, 0x7f, 8, 7, 2, 3, 1, 75, 75, 64, 0, 0xf7]),
+    );
+    let mut voice = vec![cc(0, 101, 0), cc(10, 101, 0), cc(10, 100, 4), cc(10, 6, 2)];
+    voice.extend([cc(11, 100, 3), cc(11, 6, 3)]);
+    let other = vec![cc(0, 101, 0)];
+    let note = strike(480, 75);
+    let end = release(938, 75);
+    let before = build_state_tracks(
+        &dir.path().join("before.mid"),
+        &[
+            [voice.clone(), vec![table, note, end]].concat(),
+            other.clone(),
+        ],
+    );
+    let after = build_state_tracks(
+        &dir.path().join("after.mid"),
+        &[[voice, vec![note, table, end]].concat(), other],
+    );
+    let report = diff_json(&before, &after, Some("0"));
+    let disclosure = &report["not_compared"][0];
+    assert_eq!(disclosure["kind"], "sysex", "{report}");
+    assert_eq!(disclosure["locations"][0]["track"], 0);
+    assert_eq!(disclosure["locations"][0]["tick"], 480);
+}

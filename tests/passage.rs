@@ -1358,7 +1358,7 @@ fn midi_port(tick: u32, port: u8) -> Event {
     )
 }
 
-fn run_master_volume_passage(
+fn run_passage(
     command: &str,
     bars: &str,
     take: &std::path::Path,
@@ -1403,8 +1403,7 @@ fn play_and_render_refuse_a_new_tie_between_broadcast_master_volume_writes() {
         ] {
             master_volume_take(&take, &tracks, None);
             for command in ["play", "render"] {
-                let (output, fake, wav) =
-                    run_master_volume_passage(command, "2:2", &take, dir.path());
+                let (output, fake, wav) = run_passage(command, "2:2", &take, dir.path());
                 assert_eq!(output.status.code(), Some(1), "{command}: {output:?}");
                 let error = String::from_utf8(output.stderr).unwrap();
                 for phrase in [
@@ -1467,7 +1466,7 @@ fn play_and_render_keep_the_written_master_volume_in_safe_passages() {
         let take = dir.path().join("master-volume.mid");
         master_volume_take(&take, &tracks, None);
         for command in ["play", "render"] {
-            let (output, fake, wav) = run_master_volume_passage(command, bars, &take, dir.path());
+            let (output, fake, wav) = run_passage(command, bars, &take, dir.path());
             assert!(output.status.success(), "{command}, {case}: {output:?}");
             let bytes = std::fs::read(&fake.handed).unwrap();
             let handed = midly::Smf::parse(&bytes).unwrap();
@@ -1520,7 +1519,7 @@ fn play_and_render_keep_master_volume_writes_on_distinct_ports() {
         let take = dir.path().join("master-volume.mid");
         master_volume_take(&take, &tracks, Some(1));
         for command in ["play", "render"] {
-            let (output, fake, wav) = run_master_volume_passage(command, "2:2", &take, dir.path());
+            let (output, fake, wav) = run_passage(command, "2:2", &take, dir.path());
             assert!(output.status.success(), "{command}: {output:?}");
             let bytes = std::fs::read(&fake.handed).unwrap();
             let handed = midly::Smf::parse(&bytes).unwrap();
@@ -2320,5 +2319,126 @@ fn an_unranked_pedal_lift_does_not_reorder_the_notes_own_track() {
         assert!(!events
             .iter()
             .any(|(_, kind)| matches!(kind, TrackEventKind::Meta(MetaMessage::Tempo(_)))));
+    }
+}
+
+#[test]
+fn the_opening_keeps_single_note_tuning_with_the_strike_on_its_selected_table() {
+    const TABLE_3: TrackEventKind<'static> =
+        TrackEventKind::SysEx(&[0x7e, 0x7f, 8, 7, 2, 3, 1, 75, 75, 64, 0, 0xf7]);
+    const TABLE_4: TrackEventKind<'static> =
+        TrackEventKind::SysEx(&[0x7e, 0x7f, 8, 7, 2, 4, 1, 75, 75, 64, 0, 0xf7]);
+    let mut voice = vec![midi_port(0, 1)];
+    let cc = common::control_change;
+    voice.extend([
+        cc(0, 101, 0),
+        cc(0, 100, 4),
+        cc(0, 6, 2),
+        cc(1, 100, 3),
+        cc(1, 6, 3),
+        common::strike(BAR_2, 75),
+        common::release(BAR_2 + 120, 75),
+    ]);
+
+    for (table, port, same_track, refuses) in [
+        (TABLE_3, 1, false, true),
+        (TABLE_4, 1, false, false),
+        (TABLE_3, 2, false, false),
+        (TABLE_3, 1, true, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let take = dir.path().join("table.mid");
+        let write = (BAR_2 - 120, table);
+        let tracks = if same_track {
+            vec![[voice.clone(), vec![write]].concat()]
+        } else {
+            vec![voice.clone(), vec![midi_port(0, port), write]]
+        };
+        passage_case(&take, &tracks);
+        for command in ["play", "render"] {
+            let run = tempfile::tempdir().unwrap();
+            let (output, fake, wav) = run_passage(command, "2:2", &take, run.path());
+            if refuses {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(!output.status.success(), "{command}: {output:?}");
+                assert!(
+                    stderr.contains(&format!("tick {} on track 2", BAR_2 - 120)),
+                    "{stderr}"
+                );
+                assert!(
+                    stderr.contains(&format!("tick {BAR_2} on track 1")),
+                    "{stderr}"
+                );
+                assert!(!fake.handed.exists() && !wav.exists());
+            } else {
+                assert!(output.status.success(), "{command}: {output:?}");
+                let bytes = std::fs::read(&fake.handed).unwrap();
+                let smf = midly::Smf::parse(&bytes).unwrap();
+                let events = events_at_ticks(&smf.tracks[0]);
+                assert!(events.contains(&(0, table)));
+                assert!(events.contains(&common::strike(0, 75)));
+            }
+        }
+    }
+}
+
+#[test]
+fn the_opening_refuses_both_cross_track_orders_of_a_non_realtime_return_to_zero() {
+    const BASE: [u8; 20] = [
+        0x7e, 0x7f, 8, 8, 0, 0, 1, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 0xf7,
+    ];
+    const RAISE: [u8; 20] = {
+        let mut bytes = BASE;
+        bytes[0] = 0x7f;
+        bytes[7 + 3] = 114;
+        bytes
+    };
+    const REALTIME: [u8; 20] = {
+        let mut bytes = BASE;
+        bytes[0] = 0x7f;
+        bytes
+    };
+    let voice = vec![common::strike(BAR_2, 75), common::release(BAR_2 + 120, 75)];
+    for (raise, restore, refuses) in [
+        (true, &BASE, true),
+        (true, &REALTIME, false),
+        (false, &BASE, false),
+    ] {
+        let restore = TrackEventKind::SysEx(restore);
+        let mut writes = vec![(BAR_2 - 120, restore)];
+        if raise {
+            writes.insert(0, (BAR_2 - 240, TrackEventKind::SysEx(&RAISE)));
+        }
+        for tuning_first in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let take = dir.path().join("restore.mid");
+            let mut tracks = [writes.clone(), voice.clone()];
+            if !tuning_first {
+                tracks.swap(0, 1);
+            }
+            passage_case(&take, &tracks);
+            let (output, fake, _) = run_passage("play", "2:2", &take, dir.path());
+            if refuses {
+                let (writer, strike) = if tuning_first { (1, 2) } else { (2, 1) };
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(!output.status.success(), "{output:?}");
+                assert!(
+                    stderr.contains(&format!("tick {} on track {writer}", BAR_2 - 120)),
+                    "{stderr}"
+                );
+                assert!(
+                    stderr.contains(&format!("tick {BAR_2} on track {strike}")),
+                    "{stderr}"
+                );
+                assert!(!fake.handed.exists());
+            } else {
+                assert!(output.status.success(), "{output:?}");
+                let bytes = std::fs::read(&fake.handed).unwrap();
+                let smf = midly::Smf::parse(&bytes).unwrap();
+                let events = events_at_ticks(&smf.tracks[0]);
+                assert!(events.contains(&(0, restore)));
+                assert!(events.contains(&common::strike(0, 75)));
+            }
+        }
     }
 }

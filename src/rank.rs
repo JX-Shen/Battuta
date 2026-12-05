@@ -80,6 +80,8 @@ pub enum RankedPairKind {
     PortamentoAndStrike,
     /// A broadcast General MIDI System On and a Program written at its Tick. #155.
     GmSystemOnAndProgram,
+    /// Non-real-time tuning and the strike that reads its changed offset (#159).
+    TuningAndStrike,
 }
 
 impl RankedPairKind {
@@ -127,6 +129,7 @@ impl RankedPairKind {
             RankedPairKind::ReleaseAndStrike => "release and strike of the same key",
             RankedPairKind::PortamentoAndStrike => "portamento and strike",
             RankedPairKind::GmSystemOnAndProgram => "General MIDI System On and program change",
+            RankedPairKind::TuningAndStrike => "non-real-time tuning and strike",
         }
     }
 
@@ -152,6 +155,7 @@ impl RankedPairKind {
             RankedPairKind::ReleaseAndStrike => "release",
             RankedPairKind::PortamentoAndStrike => "portamento switch",
             RankedPairKind::GmSystemOnAndProgram => "General MIDI System On",
+            RankedPairKind::TuningAndStrike => "non-real-time tuning",
         }
     }
 
@@ -164,7 +168,8 @@ impl RankedPairKind {
             | Self::AllNotesOffAndStrike
             | Self::SostenutoAndStrike
             | Self::PortamentoAndStrike
-            | Self::ReleaseAndStrike => "strikes",
+            | Self::ReleaseAndStrike
+            | Self::TuningAndStrike => "strikes",
             Self::DamperAfterRelease | Self::SostenutoAndRelease => "releases",
             Self::BankSelectBeforeProgram | Self::GmSystemOnAndProgram => "program changes",
             Self::ParameterSelectBeforeData | Self::ControllerResetAndData => "data messages",
@@ -794,38 +799,354 @@ pub(crate) fn mixed_default_tunings_conflict(first: &[u8], second: &[u8]) -> boo
         && same_device(scale.device, device)
         && notes
             .into_iter()
-            .enumerate()
-            .any(|(key, offset)| offset.is_some_and(|offset| scale.offsets[key % 12] != offset))
+            .any(|(key, offset)| scale.offsets[usize::from(key % 12)] != offset)
 }
 
-fn default_note_tuning(bytes: &[u8]) -> Option<(u8, [Option<i32>; 128])> {
-    let [0x7f, device, 0x08, 0x02, 0x00, count, data @ .., 0xf7] = bytes else {
+fn default_note_tuning(bytes: &[u8]) -> Option<(u8, BTreeMap<u8, i32>)> {
+    // Keep #136's existing mixed-message check on the unbanked form.
+    if !matches!(bytes, [0x7f, _, 0x08, 0x02, ..]) {
         return None;
+    }
+    match note_tuning(bytes)? {
+        (device, true, TuningAddress::Table((0, 0), offsets)) => Some((device, offsets)),
+        _ => None,
+    }
+}
+
+/// A completed tuning write, located by its Tick, track and completing event.
+pub(crate) type TuningSite = (u32, usize, usize);
+
+struct TuningWrite<'a> {
+    payload: std::borrow::Cow<'a, [u8]>,
+    port: Option<u7>,
+    device: u8,
+    realtime: bool,
+    address: TuningAddress,
+}
+
+enum TuningAddress {
+    Scale(ScaleTuning),
+    Table((u8, u8), BTreeMap<u8, i32>),
+}
+
+impl TuningWrite<'_> {
+    fn offset(&self, channel: u8, key: u8, table: Option<(u8, u8)>) -> Option<i32> {
+        match &self.address {
+            TuningAddress::Scale(scale) => (scale.channels & (1 << channel) != 0)
+                .then_some(scale.offsets[usize::from(key % 12)]),
+            TuningAddress::Table(address, offsets) if Some(*address) == table => {
+                offsets.get(&key).copied()
+            }
+            _ => None,
+        }
+    }
+
+    fn shares_address(&self, other: &Self) -> bool {
+        match (&self.address, &other.address) {
+            (TuningAddress::Scale(_), TuningAddress::Scale(_)) => true,
+            (TuningAddress::Table(a, _), TuningAddress::Table(b, _)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+fn note_tuning(bytes: &[u8]) -> Option<(u8, bool, TuningAddress)> {
+    let (device, realtime, bank, program, count, data) = match bytes {
+        [mode @ (0x7e | 0x7f), device, 8, 7, bank, program, count, data @ .., 0xf7] => {
+            (*device, *mode == 0x7f, *bank, *program, *count, data)
+        }
+        [0x7f, device, 8, 2, program, count, data @ .., 0xf7] => {
+            (*device, true, 0, *program, *count, data)
+        }
+        _ => return None,
     };
-    if *device > 0x7f
-        || data.len() != usize::from(*count) * 4
-        || *count > 0x7f
-        || data.iter().any(|byte| *byte > 0x7f)
+    if [device, bank, program, count]
+        .into_iter()
+        .any(|byte| byte > 0x7f)
+        || data.len() != usize::from(count) * 4
+        || data.iter().any(|&byte| byte > 0x7f)
     {
         return None;
     }
-    let mut offsets = [None; 128];
+    let mut offsets = BTreeMap::new();
     for note in data.chunks_exact(4) {
         let [key, semitone, high, low] = [note[0], note[1], note[2], note[3]];
         if [semitone, high, low] != [0x7f; 3] {
             let cents = (i32::from(semitone) - i32::from(key)) * 100;
             let fraction = i32::from(high) << 7 | i32::from(low);
-            offsets[usize::from(key)] = Some(cents * 8192 + fraction * 50);
+            offsets.insert(key, cents * 8192 + fraction * 50);
         }
     }
-    Some((*device, offsets))
+    Some((
+        device,
+        realtime,
+        TuningAddress::Table((bank, program), offsets),
+    ))
 }
 
-/// A non-real-time Scale/Octave Tuning prepares the pitch of a later strike.
-pub(crate) fn non_realtime_tuning_offset(payload: &[u8], channel: u8, key: u8) -> Option<i32> {
-    let scale = scale_tuning(payload)?;
-    (!scale.realtime && scale.channels & (1 << channel) != 0)
-        .then_some(scale.offsets[usize::from(key % 12)])
+#[derive(Default)]
+pub(crate) struct TuningHistory<'a> {
+    writes: BTreeMap<TuningSite, TuningWrite<'a>>,
+    selectors: BTreeMap<(TuningSite, u8), (Option<u7>, ParameterOperation)>,
+    ports: BTreeMap<(usize, usize), u7>,
+    sequential: bool,
+}
+
+impl<'a> TuningHistory<'a> {
+    pub(crate) fn read(smf: &midly::Smf<'a>) -> Self {
+        if !smf
+            .tracks
+            .iter()
+            .flatten()
+            .any(|event| matches!(event.kind, TrackEventKind::SysEx(_)))
+        {
+            return Self::default();
+        }
+        Self::read_tracks(
+            smf.header.format,
+            smf.tracks.iter().map(|track| {
+                track.iter().scan(0, |tick, event| {
+                    *tick += event.delta.as_int();
+                    Some((*tick, event.kind))
+                })
+            }),
+        )
+    }
+
+    pub(crate) fn read_tracks<Events>(
+        format: midly::Format,
+        tracks: impl IntoIterator<Item = Events>,
+    ) -> Self
+    where
+        Events: IntoIterator<Item = (u32, TrackEventKind<'a>)>,
+    {
+        let mut history = Self {
+            sequential: format == midly::Format::Sequential,
+            ..Self::default()
+        };
+        for (track, events) in tracks.into_iter().enumerate() {
+            let mut port = None;
+            let events = events
+                .into_iter()
+                .enumerate()
+                .map(|(index, (tick, event))| {
+                    let site = (tick, track, index);
+                    match event {
+                        TrackEventKind::Meta(MetaMessage::MidiPort(written)) => {
+                            port = Some(written);
+                            history.ports.insert((track, index), written);
+                        }
+                        TrackEventKind::Midi {
+                            channel,
+                            message: MidiMessage::Controller { controller, value },
+                        } => {
+                            if let Some(operation) =
+                                ParameterOperation::read(controller.as_int(), value.as_int())
+                            {
+                                history
+                                    .selectors
+                                    .insert((site, channel.as_int()), (port, operation));
+                            }
+                        }
+                        _ => {}
+                    }
+                    (tick, event)
+                });
+            for (_, tick, index, port, payload) in crate::uncompared::routed_sysex(events) {
+                let tuning = scale_tuning(&payload)
+                    .map(|scale| (scale.device, scale.realtime, TuningAddress::Scale(scale)))
+                    .or_else(|| note_tuning(&payload));
+                if let Some((device, realtime, address)) = tuning {
+                    history.writes.insert(
+                        (tick, track, index),
+                        TuningWrite {
+                            payload,
+                            port,
+                            device,
+                            realtime,
+                            address,
+                        },
+                    );
+                }
+            }
+        }
+        history
+    }
+
+    pub(crate) fn has_non_realtime_writes(&self) -> bool {
+        self.writes.values().any(|write| !write.realtime)
+    }
+
+    pub(crate) fn meetings_at(
+        &self,
+        strike: TuningSite,
+        channel: u8,
+        message: MidiMessage,
+    ) -> impl Iterator<Item = TuningSite> + '_ {
+        self.tunings_at(strike.0)
+            .map(|(site, _)| site)
+            .filter(move |&site| {
+                site.1 != strike.1 && self.prepares(site, strike, channel, message)
+            })
+    }
+
+    pub(crate) fn tunings_at(&self, tick: u32) -> impl Iterator<Item = (TuningSite, &[u8])> {
+        self.writes
+            .range((tick, 0, 0)..=(tick, usize::MAX, usize::MAX))
+            .filter(|(_, write)| !write.realtime)
+            .map(|(&site, write)| (site, write.payload.as_ref()))
+    }
+
+    fn port_at(&self, (_, track, index): TuningSite) -> Option<u7> {
+        self.ports
+            .range((track, 0)..=(track, index))
+            .next_back()
+            .map(|(_, &port)| port)
+    }
+
+    fn precedes(&self, first: TuningSite, second: TuningSite) -> bool {
+        first.1 == second.1 && (first.0, first.2) < (second.0, second.2)
+            || !self.sequential && first.0 < second.0
+    }
+
+    fn selected_table(&self, strike: TuningSite, channel: u8) -> Option<(u8, u8)> {
+        let port = self.port_at(strike);
+        let events: Vec<_> = self
+            .selectors
+            .range(..=(strike, u8::MAX))
+            .filter_map(|(&(site, written_channel), &(written_port, operation))| {
+                (written_channel == channel
+                    && self.precedes(site, strike)
+                    && crate::uncompared::ports_may_share(port, written_port))
+                .then_some((site, operation))
+            })
+            .collect();
+        let mut selection = ParameterSelection::default();
+        let mut bank = Some(0);
+        let mut table = None;
+        for moment in events.chunk_by(|(first, _), (second, _)| first.0 == second.0) {
+            let (first, operation) = moment[0];
+            let one_track = moment.iter().all(|(site, _)| site.1 == first.1);
+            if !one_track && !moment.iter().all(|(_, other)| *other == operation) {
+                // The file doesn't order these writes. Later definite entries
+                // can still establish the table.
+                selection = ParameterSelection::default();
+                if moment.iter().any(|(_, operation)| {
+                    matches!(
+                        operation,
+                        ParameterOperation::Entry { part: 0, .. }
+                            | ParameterOperation::Adjust { .. }
+                    )
+                }) {
+                    bank = None;
+                    table = None;
+                }
+                continue;
+            }
+            for &(_, operation) in moment {
+                match operation {
+                    ParameterOperation::Select { kind, part, value } => {
+                        selection.select(kind, part, value)
+                    }
+                    ParameterOperation::ResetSelection => selection.reset(),
+                    ParameterOperation::Entry { part: 0, value } => {
+                        if let ParameterTarget::Selected { parameter } = selection.target() {
+                            match parameter {
+                                Parameter {
+                                    kind: ParameterKind::Rpn,
+                                    msb: 0,
+                                    lsb: 4,
+                                } => bank = Some(value),
+                                Parameter {
+                                    kind: ParameterKind::Rpn,
+                                    msb: 0,
+                                    lsb: 3,
+                                } => table = bank.map(|bank| (bank, value)),
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        table
+    }
+
+    /// Whether swapping a completed non-real-time tuning and a strike changes
+    /// the offset the strike reads (#159).
+    pub(crate) fn prepares(
+        &self,
+        tuning: TuningSite,
+        strike: TuningSite,
+        channel: u8,
+        message: MidiMessage,
+    ) -> bool {
+        let MidiMessage::NoteOn { key, vel } = message else {
+            return false;
+        };
+        let Some(write) = self.writes.get(&tuning) else {
+            return false;
+        };
+        let port = self.port_at(strike);
+        if vel.as_int() == 0
+            || write.realtime
+            || (self.sequential && tuning.1 != strike.1)
+            || !crate::uncompared::ports_may_share(write.port, port)
+        {
+            return false;
+        }
+        let key = key.as_int();
+        let table = match write.address {
+            TuningAddress::Scale(_) => None,
+            TuningAddress::Table(..) => self.selected_table(strike, channel),
+        };
+        let Some(offset) = write.offset(channel, key, table) else {
+            return false;
+        };
+
+        let previous_offset = |other: &TuningWrite<'_>| {
+            (same_device(write.device, other.device)
+                && write.shares_address(other)
+                && crate::uncompared::ports_may_share(port, other.port)
+                && crate::uncompared::ports_may_share(write.port, other.port))
+            .then(|| other.offset(channel, key, table))
+            .flatten()
+        };
+        if !self.sequential
+            && self
+                .writes
+                .range((tuning.0, 0, 0)..=(tuning.0, usize::MAX, usize::MAX))
+                .any(|(&site, other)| {
+                    site.1 != tuning.1
+                        && (site.1 != strike.1 || self.precedes(site, strike))
+                        && previous_offset(other).is_some_and(|previous| previous != offset)
+                })
+        {
+            return true;
+        }
+        let previous = self
+            .writes
+            .range(..tuning)
+            .rev()
+            .filter_map(|(&site, other)| {
+                self.precedes(site, tuning)
+                    .then(|| previous_offset(other))
+                    .flatten()
+                    .map(|offset| (site, offset))
+            });
+        let mut latest = None;
+        let mut tracks = BTreeSet::new();
+        for ((tick, track, _), previous) in previous {
+            if *latest.get_or_insert(tick) != tick {
+                break;
+            }
+            if tracks.insert(track) && previous != offset {
+                return true;
+            }
+        }
+        latest.is_none() && offset != 0
+    }
 }
 
 struct ScaleTuning {
@@ -1919,6 +2240,34 @@ fn claims(smf: &midly::Smf<'_>, notes: &[Note], history_only: bool) -> Claims {
                 );
             },
         );
+    }
+    if !history_only && smf.header.format == midly::Format::Parallel && smf.tracks.len() > 1 {
+        let tuning = TuningHistory::read(smf);
+        if tuning.has_non_realtime_writes() {
+            for (track, events) in smf.tracks.iter().enumerate() {
+                let mut tick = 0;
+                for (index, event) in events.iter().enumerate() {
+                    tick += event.delta.as_int();
+                    if let TrackEventKind::Midi { channel, message } = event.kind {
+                        let channel = channel.as_int();
+                        if is_strike(&message)
+                            && tuning
+                                .meetings_at((tick, track, index), channel, message)
+                                .next()
+                                .is_some()
+                        {
+                            claims
+                                .entry((tick, channel, RankedPairKind::TuningAndStrike))
+                                .or_insert_with(|| Claim {
+                                    unranked: true,
+                                    follows_convention: false,
+                                    relations: BTreeMap::new(),
+                                });
+                        }
+                    }
+                }
+            }
+        }
     }
     claims
 }
