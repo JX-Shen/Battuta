@@ -501,6 +501,81 @@ fn a_failed_render_leaves_the_destination_as_it_was() {
     assert_eq!(listing(&out), vec!["take.wav"]);
 }
 
+fn fake_with_diagnostic(dir: &Path, diagnostic: &str) -> common::FakeFluidsynth {
+    let fake = common::fake_fluidsynth(dir);
+    let executable = fake.dir.join("fluidsynth");
+    let script = std::fs::read_to_string(&executable).unwrap();
+    let before_exit = script.strip_suffix("exit 0\n").unwrap();
+    std::fs::write(
+        executable,
+        format!("{before_exit}printf '%s\\n' '{diagnostic}' >&2\nexit 0\n"),
+    )
+    .unwrap();
+    fake
+}
+
+#[test]
+fn a_reported_audio_write_failure_does_not_publish_a_valid_wav_prefix() {
+    let diagnostic = "fluidsynth: error: Audio file write error: System error : File too large.";
+    let complete = wave(&[1, 2, 3, 4, 5, 6, 7, 8]);
+    let prefix = wave(&[1, 2, 3, 4]);
+
+    for args in [&[FIXTURE][..], &[FIXTURE, "--json"][..]] {
+        for existing in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let out = dir.path().join("out");
+            let wav = out.join("take.wav");
+            std::fs::create_dir(&out).unwrap();
+            if existing {
+                std::fs::write(&wav, &complete).unwrap();
+            }
+            let original_digest = existing.then(|| sha256(&wav));
+            let rig = common::fake_soundfont(&dir.path().join("chosen.sf2"));
+            let rendered = render_writing(
+                dir.path(),
+                args,
+                Some(&rig),
+                fake_with_diagnostic(dir.path(), diagnostic),
+                prefix.clone(),
+            );
+
+            assert!(!rendered.output.status.success(), "{}", rendered.stderr());
+            assert!(rendered.stderr().contains(diagnostic));
+            assert!(!rendered.stderr().contains("not heard"));
+            assert!(rendered.stdout().is_empty());
+            if let Some(digest) = original_digest {
+                assert_eq!(sha256(&wav), digest);
+                assert_eq!(listing(&out), ["take.wav"]);
+            } else {
+                assert!(listing(&out).is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn an_unrelated_diagnostic_allows_a_short_complete_wav_to_be_published() {
+    let diagnostic = "fluidsynth: error: Unknown command: Audio file write error";
+    let dir = tempfile::tempdir().unwrap();
+    let rig = common::fake_soundfont(&dir.path().join("chosen.sf2"));
+    let rendered = render_writing(
+        dir.path(),
+        &[FIXTURE, "--json"],
+        Some(&rig),
+        fake_with_diagnostic(dir.path(), diagnostic),
+        wave(&[1, 2, 3, 4]),
+    );
+
+    assert!(rendered.output.status.success(), "{}", rendered.stderr());
+    assert!(rendered.stderr().contains(diagnostic));
+    let receipt: serde_json::Value = serde_json::from_str(&rendered.stdout()).unwrap();
+    assert_eq!(receipt["output"], rendered.wav.to_str().unwrap());
+    assert_eq!(
+        info(&rendered.rendered(), b"ICMT").unwrap(),
+        expected_attribution(Path::new(FIXTURE), "all", &rig)
+    );
+}
+
 /// A FluidSynth that succeeds without writing a WAV has rendered nothing that
 /// can be attributed; nothing is renamed onto the destination.
 #[test]
