@@ -1426,6 +1426,8 @@ fn program_strike_differences(
     for (mine, &partner) in before_notes.iter().zip(matched_to) {
         let Some(partner) = partner else { continue };
         let theirs = &after_notes[partner];
+        // The continuing Program line covers only strikes at the same Tick (#160).
+        let moved = mine.start != theirs.start;
         let (before_strike, after_strike) = (before.at_strike(mine), after.at_strike(theirs));
         let (before_end, after_end) = (
             before.active_at(mine.channel, mine.start),
@@ -1434,7 +1436,8 @@ fn program_strike_differences(
         let [before_value, after_value, before_end_value, after_end_value] =
             [before_strike, after_strike, before_end, after_end].map(|reading| reading.selection());
         if let (Some(before), Some(after)) = (before_value, after_value) {
-            let continuing = before_value == before_end_value && after_value == after_end_value;
+            let continuing =
+                !moved && before_value == before_end_value && after_value == after_end_value;
             if before == after || continuing {
                 continue;
             }
@@ -1449,9 +1452,8 @@ fn program_strike_differences(
         } else {
             let definite = before_strike.definitely_differs(after_strike);
             let continuing = before_strike == before_end && after_strike == after_end;
-            if !continuing
-                && (definite || (before_end_value.is_some() && after_end_value.is_some()))
-            {
+            let owed = definite || (before_end_value.is_some() && after_end_value.is_some());
+            if !continuing && (!moved || definite) && owed {
                 found.unranked.push(UnrankedProgramStrike {
                     at: mine.start,
                     channel: mine.channel,

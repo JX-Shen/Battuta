@@ -233,6 +233,66 @@ fn a_moved_strike_reports_the_program_it_now_reads() {
 }
 
 #[test]
+fn a_strike_moved_across_a_program_statement_reports_the_program_it_now_reads() {
+    // #160: olivia.mid's A4 strikes at Tick 0; Program 40 is stated at Tick 5.
+    let dir = tempfile::tempdir().unwrap();
+    let apply = |take: &str, name: &str, edits: &str| {
+        let out = dir.path().join(format!("{name}.mid"));
+        common::mid()
+            .args(["apply", take])
+            .arg(common::edit_set(dir.path(), name, edits))
+            .arg("-o")
+            .arg(&out)
+            .assert()
+            .success();
+        out
+    };
+    let base = apply(
+        "fixtures/olivia.mid",
+        "base",
+        r#"{ "kind": "set_program", "track": 1, "channel": 0, "tick": 5, "program": 40 }"#,
+    );
+    let moved_by = |name: &str, delta: i32| {
+        apply(
+            base.to_str().unwrap(),
+            name,
+            &format!(
+                r#"{{ "kind": "move_note", "id": "t1:c0:p69:s0:n0", "delta_ticks": {delta} }}"#
+            ),
+        )
+    };
+    let diff = |after: &Path| -> Value {
+        serde_json::from_str(&common::json_output(&[
+            "diff",
+            base.to_str().unwrap(),
+            after.to_str().unwrap(),
+            "--tolerance",
+            "6",
+            "--json",
+        ]))
+        .unwrap()
+    };
+
+    let crossed = diff(&moved_by("crossed", 6));
+    let rows = crossed["program_strikes"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{crossed}");
+    assert_eq!(rows[0]["before_note"], "t1:c0:p69:s0:n0");
+    assert_eq!(rows[0]["after_note"], "t1:c0:p69:s6:n0");
+    assert_eq!(rows[0]["before"]["program"], Value::Null, "unstated before");
+    assert_eq!(rows[0]["after"]["program"], 40);
+
+    // Moving short of the Program statement: the strike still reads no
+    // Program, so only the move is reported.
+    let before_program = diff(&moved_by("stays", 2));
+    assert_eq!(
+        before_program["program_strikes"],
+        json!([]),
+        "{before_program}"
+    );
+    assert_eq!(before_program["unranked_program_strikes"], json!([]));
+}
+
+#[test]
 fn a_strike_and_an_ineffective_program_restatement_can_swap() {
     use common::{build_state_tracks, control_change, program_change, release, strike};
 
