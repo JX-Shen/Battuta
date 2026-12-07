@@ -671,11 +671,16 @@ pub fn controller(readings: &Readings, held: &Controller, inside: bool) -> Vec<S
     let mut row = vec![
         channel(held.channel),
         controller_number(held.controller),
-        state_reading(
+        controller_reading(
             readings,
+            readings.track_names.before,
             &held.value,
-            |value| value.to_string(),
-            controller_value,
+            match held.value {
+                battuta::Reading::Reset { at } => {
+                    battuta::ResetAt::sources_at(&held.reset_sources, at)
+                }
+                _ => &[],
+            },
         ),
     ];
     let mut said = Vec::new();
@@ -704,11 +709,16 @@ pub fn controller(readings: &Readings, held: &Controller, inside: bool) -> Vec<S
         _ => {}
     }
     // Every clause, extreme or reset, in time order — #69.
-    clauses.extend(
-        held.resets
-            .iter()
-            .map(|&tick| (tick, reset(readings, tick))),
-    );
+    clauses.extend(held.resets.iter().map(|&tick| {
+        (
+            tick,
+            reset(
+                readings,
+                tick,
+                battuta::ResetAt::sources_at(&held.reset_sources, tick),
+            ),
+        )
+    }));
     said.extend(in_time_order(clauses));
     if !said.is_empty() {
         row.push(said.join(", "));
@@ -716,9 +726,42 @@ pub fn controller(readings: &Readings, held: &Controller, inside: bool) -> Vec<S
     row
 }
 
-/// Where an applicable Controller reset occurred (#63, #158).
-pub fn reset(readings: &Readings, tick: u32) -> String {
-    format!("reset at {}", at(readings, tick))
+/// Where a Controller reset occurred and what sent it, each by its own name
+/// (#63, #158). Two senders at one place are both named: the file does not say
+/// which the reading answers to.
+pub fn reset(readings: &Readings, tick: u32, sources: &[battuta::ResetSource]) -> String {
+    let names: Vec<_> = sources
+        .iter()
+        .map(|source| match source {
+            battuta::ResetSource::ResetAllControllers => "Reset All Controllers",
+            battuta::ResetSource::GmSystemOn => "GM System On",
+        })
+        .collect();
+    let said = format!("reset at {}", at(readings, tick));
+    if names.is_empty() {
+        said
+    } else {
+        format!("{said} ({})", names.join(" and "))
+    }
+}
+
+/// A Controller's reading as a cell, a reset naming what sent it.
+fn controller_reading(
+    readings: &Readings,
+    track_names: &TrackNameBytes,
+    reading: &battuta::Reading<u8, Option<u8>>,
+    sources: &[battuta::ResetSource],
+) -> String {
+    match reading {
+        battuta::Reading::Reset { at } => reset(readings, *at, sources),
+        _ => named_state_reading(
+            readings,
+            track_names,
+            reading,
+            u8::to_string,
+            controller_value,
+        ),
+    }
 }
 
 /// What a Controller candidate holds: a value, or `reset` where the track's
@@ -764,7 +807,7 @@ fn named_state_reading<T, C>(
                 state_candidates(track_names, candidates, candidate)
             )
         }
-        battuta::Reading::Reset { at } => reset(readings, *at),
+        battuta::Reading::Reset { at } => reset(readings, *at, &[]),
         _ => "unrecognised reading".to_string(),
     }
 }
@@ -1182,14 +1225,23 @@ pub fn controller_rows(readings: &Readings, difference: &ControllerDifference) -
             ),
             side.reset_at_start.or_else(|| side.resets.first().copied()),
         );
-        excursions.extend(
-            side.resets
-                .iter()
-                .map(|&tick| (tick, reset(readings, tick))),
-        );
+        excursions.extend(side.resets.iter().map(|&tick| {
+            (
+                tick,
+                reset(
+                    readings,
+                    tick,
+                    battuta::ResetAt::sources_at(&side.reset_sources, tick),
+                ),
+            )
+        }));
         Side {
             at_start: match (side.reset_at_start, side.at_start) {
-                (Some(tick), _) => reset(readings, tick),
+                (Some(tick), _) => reset(
+                    readings,
+                    tick,
+                    battuta::ResetAt::sources_at(&side.reset_sources, tick),
+                ),
                 (None, None) => "unstated".to_string(),
                 (None, Some(at_start)) => at_start.to_string(),
             },
@@ -1214,15 +1266,8 @@ pub fn controller_candidate_difference(
     readings: &Readings,
     difference: &battuta::ControllerCandidateDifference,
 ) -> Vec<String> {
-    let side = |reading, track_names| {
-        named_state_reading(
-            readings,
-            track_names,
-            reading,
-            u8::to_string,
-            controller_value,
-        )
-    };
+    let side =
+        |reading, track_names, sources| controller_reading(readings, track_names, reading, sources);
     let outcome = if difference.definite {
         "definite difference"
     } else {
@@ -1236,8 +1281,16 @@ pub fn controller_candidate_difference(
         span(readings, difference.from, difference.until),
         format!(
             "before {} -> after {} ({outcome})",
-            side(&difference.before, readings.track_names.before),
-            side(&difference.after, readings.track_names.after)
+            side(
+                &difference.before,
+                readings.track_names.before,
+                &difference.before_reset_sources
+            ),
+            side(
+                &difference.after,
+                readings.track_names.after,
+                &difference.after_reset_sources
+            )
         ),
     ]
 }

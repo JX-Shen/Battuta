@@ -88,8 +88,10 @@ use std::path::PathBuf;
 /// leaves other Controller values in force. A completed broadcast GM System On
 /// resets all Controllers. An affected Controller reads as
 /// reset until restated. A reset differs from every value and from `unstated`,
-/// while two resets agree wherever each was sent. A side says a reset where it happens — `100 ->
-/// reset at bar 3 beat 1+120`. This continuing-state
+/// while two resets agree wherever each was sent, so what sent one never
+/// makes a difference. A side says a reset where it happens and what sent it —
+/// `100 -> reset at bar 3 beat 1+120 (Reset All Controllers)`, or `(GM System
+/// On)`, or both where both sent it. This continuing-state
 /// reading gives the reset's location without substituting a Controller value. A
 /// side's extremes and resets are said in the order they happen, and an extreme
 /// reached after a reset is named `peak` or `lowest` rather than `up to` or
@@ -97,7 +99,10 @@ use std::path::PathBuf;
 /// `--json` each side also carries `reset_at_start`, the Tick of the reset in
 /// force where the span begins (`at_start` is then null), and `resets`, the
 /// Ticks of those inside the span; a side with either and a null `at_end` ends
-/// the span reset. Added or removed reset messages are disclosed under
+/// the span reset; `reset_sources` lists, for each of those Ticks, the senders
+/// as `reset_all_controllers` or `gm_system_on`, and is left out where a side
+/// has no reset. `controller_candidate_differences` say the same of a reading
+/// that is a reset in `before_reset_sources` and `after_reset_sources`. Added or removed reset messages are disclosed under
 /// `not_compared`. The Rank comparison below can report a change in order
 /// between a reset and another event at the same Tick.
 ///

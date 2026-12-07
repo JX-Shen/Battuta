@@ -40,7 +40,8 @@ pub use combine::{
     OrderContradiction, TrackEnd,
 };
 pub use controller::{
-    spec_name, Controller, ControllerExtreme, Controllers, StatedController, FIRST_CHANNEL_MODE,
+    spec_name, Controller, ControllerExtreme, Controllers, ResetAt, ResetSource, StatedController,
+    FIRST_CHANNEL_MODE,
 };
 pub use diff::{
     BendDifference, BendSide, Change, ControllerCandidateDifference, ControllerDifference,

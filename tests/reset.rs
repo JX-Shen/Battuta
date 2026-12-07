@@ -174,7 +174,7 @@ tempo at tick 4320: 120 bpm (500000 us per quarter), stated at tick 0
 
 no programs stated
 
-channel 0  CC11 (expression controller)          reset at bar 3 beat 1+120
+channel 0  CC11 (expression controller)          reset at bar 3 beat 1+120 (Reset All Controllers)
 channel 1  CC64 (damper pedal on/off (sustain))  0
 
 channel 0  bend  0
@@ -238,7 +238,7 @@ fn inspect_resets_expression_and_keeps_volume_in_force() {
         human
             .lines()
             .any(|line| line.starts_with("channel 0  CC11 ")
-                && line.ends_with("reset at bar 2 beat 1")),
+                && line.ends_with("reset at bar 2 beat 1 (Reset All Controllers)")),
         "{human}"
     );
 }
@@ -330,7 +330,7 @@ fn a_later_statement_reads_as_its_value_again() {
 
     assert_eq!(
         controller_line(&take, "2:2"),
-        "channel 0  CC11 (expression controller)  reset at bar 2 beat 1"
+        "channel 0  CC11 (expression controller)  reset at bar 2 beat 1 (Reset All Controllers)"
     );
     assert_eq!(
         controller_line(&take, "3:3"),
@@ -354,12 +354,12 @@ fn a_reset_inside_the_passage_is_said_on_the_row() {
     assert_eq!(
         controller_line(&take, "1:2"),
         "channel 0  CC11 (expression controller)  100  \
-         reset at bar 2 beat 1"
+         reset at bar 2 beat 1 (Reset All Controllers)"
     );
     assert_eq!(
         controller_line(&take, "2:3"),
         "channel 0  CC11 (expression controller)  \
-         reset at bar 2 beat 1  \
+         reset at bar 2 beat 1 (Reset All Controllers)  \
          peak 70 at bar 3 beat 1, lowest 70 at bar 3 beat 1"
     );
 
@@ -386,7 +386,7 @@ fn diff_reports_a_reset_as_a_controller_difference() {
     assert_eq!(
         common::human_output(&["diff", common::EXPRESSIVE, path]),
         "controller  bar 3 beat 1+120 onwards  channel 0  CC11 (expression controller)  \
-         100 -> reset at bar 3 beat 1+120\n\
+         100 -> reset at bar 3 beat 1+120 (Reset All Controllers)\n\
          bend        bar 3 beat 1+120 onwards  channel 0  unstated -> 0\n\
          not compared: channel mode message (before 1, after 2), MIDI messages in context (before 1, after 2)\n  \
          message placement differs on track 1 at Tick 3000\n"
@@ -409,6 +409,7 @@ fn diff_reports_a_reset_as_a_controller_difference() {
                 "at_start": null, "at_end": null, "peak": null, "peak_at": null,
                 "lowest": null, "lowest_at": null,
                 "reset_at_start": 3000, "resets": [],
+                "reset_sources": [{"at": 3000, "sources": ["reset_all_controllers"]}],
             },
         }]),
         "a reset side carries where the reset is, and no value"
@@ -441,7 +442,7 @@ fn a_reset_inside_a_span_is_said_on_its_side() {
         "\
 controller  bar 1 beat 1 onwards  channel 0  CC11 (expression controller)
   before    90
-  after     100, reset at bar 2 beat 1, ends at 100
+  after     100, reset at bar 2 beat 1 (Reset All Controllers), ends at 100
 bend        bar 2 beat 1 onwards  channel 0  unstated -> 0
 not compared: channel mode message (before 0, after 1), MIDI messages in context (before 0, after 1)
   message placement differs on track 1 at Tick 1920
@@ -492,7 +493,7 @@ fn a_span_side_states_its_reset_in_time_order_and_no_fall_across_it() {
         "\
 controller  bar 1 beat 1+300 onwards  channel 0  CC11 (expression controller)
   before    20
-  after     10, reset at bar 1 beat 2+120, lowest 5 at bar 1 beat 2+420, ends at 5
+  after     10, reset at bar 1 beat 2+120 (Reset All Controllers), lowest 5 at bar 1 beat 2+420, ends at 5
 bend        bar 1 beat 2+120 onwards  channel 0  unstated -> 0
 not compared: channel mode message (before 0, after 1), MIDI messages in context (before 0, after 1)
   message placement differs on track 1 at Tick 600
@@ -522,7 +523,7 @@ not compared: channel mode message (before 0, after 1), MIDI messages in context
         "\
 controller  bar 1 beat 1+300 onwards  channel 0  CC11 (expression controller)
   before    20
-  after     10, down to 5 at bar 1 beat 1+450, reset at bar 1 beat 2+120, peak 50 at bar 1 beat 2+420, ends at 50
+  after     10, down to 5 at bar 1 beat 1+450, reset at bar 1 beat 2+120 (Reset All Controllers), peak 50 at bar 1 beat 2+420, ends at 50
 bend        bar 1 beat 2+120 onwards  channel 0  unstated -> 0
 not compared: channel mode message (before 0, after 1), MIDI messages in context (before 0, after 1)
   message placement differs on track 1 at Tick 600
@@ -540,7 +541,7 @@ fn an_inspect_row_states_its_reset_in_time_order() {
     assert_eq!(
         controller_line(&take, "1:1"),
         "channel 0  CC11 (expression controller)  unstated  \
-         peak 10 at bar 1 beat 1+300, reset at bar 1 beat 2+120, \
+         peak 10 at bar 1 beat 1+300, reset at bar 1 beat 2+120 (Reset All Controllers), \
          lowest 5 at bar 1 beat 2+420"
     );
 }
@@ -1289,5 +1290,262 @@ fn a_controller_edit_is_placed_after_a_broadcast_completed_from_an_earlier_tick(
             common::event_stream(&expected)
         );
         std::fs::remove_file(result).unwrap();
+    }
+}
+
+/// What sent a reset is a fact the Take states, and the wording names it: a
+/// CC121 reads as before #158, a completed broadcast GM System On as itself,
+/// and a reset that both sent is said to be both (#63, #158).
+const GM_SYSTEM_ON: &[u8] = &[0x7e, 0x7f, 9, 1, 0xf7];
+
+fn gm(tick: u32) -> (u32, TrackEventKind<'static>) {
+    (tick, TrackEventKind::SysEx(GM_SYSTEM_ON))
+}
+
+/// The line `inspect` prints for channel 0's `CC<number>`.
+fn row(take: &Path, bars: &str, number: u8) -> String {
+    let said = common::human_output(&["inspect", take.to_str().unwrap(), "--bars", bars]);
+    let prefix = format!("channel 0  CC{number} ");
+    said.lines()
+        .find(|line| line.starts_with(&prefix))
+        .unwrap_or_else(|| panic!("no CC{number} row in:\n{said}"))
+        .to_string()
+}
+
+#[test]
+fn inspect_names_a_gm_system_on_as_what_reset_the_controller() {
+    let dir = tempfile::tempdir().unwrap();
+    let take = take(
+        dir.path(),
+        "gm.mid",
+        &[vec![
+            (0, control(0, 11, 100)),
+            (0, control(0, 7, 90)),
+            gm(1920),
+        ]],
+    );
+    assert_eq!(
+        row(&take, "2:2", 11),
+        "channel 0  CC11 (expression controller)  reset at bar 2 beat 1 (GM System On)"
+    );
+    assert_eq!(
+        row(&take, "2:2", 7),
+        "channel 0  CC7 (channel volume)          reset at bar 2 beat 1 (GM System On)"
+    );
+    let listing = json(&["inspect", take.to_str().unwrap(), "--bars", "2:2", "--json"]);
+    for number in [7, 11] {
+        let held = controller(&listing, 0, number);
+        assert_eq!(held["value"], json!({"kind":"reset","at":1920}));
+        assert_eq!(
+            held["reset_sources"],
+            json!([{"at":1920,"sources":["gm_system_on"]}])
+        );
+    }
+}
+
+#[test]
+fn a_cc121_keeps_its_name_and_leaves_volume_in_force_where_a_gm_system_on_does_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let take = take(
+        dir.path(),
+        "cc121.mid",
+        &[vec![
+            (0, control(0, 11, 100)),
+            (0, control(0, 7, 90)),
+            (1920, reset(0)),
+        ]],
+    );
+    assert_eq!(
+        row(&take, "2:2", 11),
+        "channel 0  CC11 (expression controller)  reset at bar 2 beat 1 (Reset All Controllers)"
+    );
+    assert!(row(&take, "2:2", 7).ends_with("  90"));
+    let listing = json(&["inspect", take.to_str().unwrap(), "--bars", "2:2", "--json"]);
+    assert_eq!(
+        controller(&listing, 0, 11)["reset_sources"],
+        json!([{"at":1920,"sources":["reset_all_controllers"]}])
+    );
+    assert!(controller(&listing, 0, 7)
+        .as_object()
+        .unwrap()
+        .get("reset_sources")
+        .is_none());
+}
+
+#[test]
+fn each_reset_in_a_passage_is_named_by_what_sent_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let take = take(
+        dir.path(),
+        "both.mid",
+        &[vec![
+            (0, control(0, 11, 100)),
+            (1920, reset(0)),
+            (2400, control(0, 11, 80)),
+            gm(3840),
+        ]],
+    );
+    assert_eq!(
+        row(&take, "1:3", 11),
+        "channel 0  CC11 (expression controller)  100  \
+         peak 100 at bar 1 beat 1, reset at bar 2 beat 1 (Reset All Controllers), \
+         lowest 80 at bar 2 beat 2, reset at bar 3 beat 1 (GM System On)"
+    );
+}
+
+#[test]
+fn a_reset_sent_by_both_at_one_place_is_named_for_both() {
+    let dir = tempfile::tempdir().unwrap();
+    let both = "channel 0  CC11 (expression controller)  \
+                reset at bar 2 beat 1 (Reset All Controllers and GM System On)";
+    let across_tracks = take(
+        dir.path(),
+        "across.mid",
+        &[
+            vec![(0, control(0, 11, 100)), (1920, reset(0))],
+            vec![gm(1920)],
+        ],
+    );
+    assert_eq!(row(&across_tracks, "2:2", 11), both);
+    let one_track = take(
+        dir.path(),
+        "one.mid",
+        &[vec![(0, control(0, 11, 100)), (1920, reset(0)), gm(1920)]],
+    );
+    assert_eq!(row(&one_track, "2:2", 11), both);
+    let listing = json(&[
+        "inspect",
+        across_tracks.to_str().unwrap(),
+        "--bars",
+        "2:2",
+        "--json",
+    ]);
+    assert_eq!(
+        controller(&listing, 0, 11)["reset_sources"],
+        json!([{"at":1920,"sources":["reset_all_controllers","gm_system_on"]}])
+    );
+}
+
+#[test]
+fn a_statement_after_the_reset_at_its_own_place_leaves_no_reset_to_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let take = take(
+        dir.path(),
+        "restated.mid",
+        &[vec![
+            (0, control(0, 11, 100)),
+            gm(1920),
+            (1920, control(0, 11, 70)),
+        ]],
+    );
+    assert_eq!(
+        row(&take, "2:2", 11),
+        "channel 0  CC11 (expression controller)  70"
+    );
+}
+
+/// Two Takes that differ by one reset, said on a span: the side that has the
+/// reset names what sent it, and a comparison does not tell a GM System On from
+/// a CC121 (#63: two resets agree wherever each was sent).
+#[test]
+fn diff_names_the_source_of_a_reset_on_its_side_and_never_compares_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let plain = take(dir.path(), "plain.mid", &[vec![(0, control(0, 11, 100))]]);
+    let by_gm = take(
+        dir.path(),
+        "by-gm.mid",
+        &[vec![(0, control(0, 11, 100)), gm(1920)]],
+    );
+    let by_cc121 = take(
+        dir.path(),
+        "by-cc121.mid",
+        &[vec![(0, control(0, 11, 100)), (1920, reset(0))]],
+    );
+    let said = |after: &Path| {
+        common::human_output(&["diff", plain.to_str().unwrap(), after.to_str().unwrap()])
+    };
+    let by_gm_said = said(&by_gm);
+    assert!(
+        by_gm_said.contains("100 -> reset at bar 2 beat 1 (GM System On)"),
+        "{by_gm_said}"
+    );
+    let by_cc121_said = said(&by_cc121);
+    assert!(
+        by_cc121_said.contains("100 -> reset at bar 2 beat 1 (Reset All Controllers)"),
+        "{by_cc121_said}"
+    );
+    let json = json(&[
+        "diff",
+        plain.to_str().unwrap(),
+        by_gm.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(
+        json["controllers"][0]["after"]["reset_sources"],
+        json!([{"at":1920,"sources":["gm_system_on"]}])
+    );
+    assert!(json["controllers"][0]["before"]
+        .as_object()
+        .unwrap()
+        .get("reset_sources")
+        .is_none());
+    let same = common::human_output(&["diff", by_gm.to_str().unwrap(), by_cc121.to_str().unwrap()]);
+    assert!(!same.contains("controller "), "{same}");
+}
+
+/// Where one side is unranked, both readings are said, and a side that reads as
+/// a reset still names what sent it.
+#[test]
+fn a_candidate_difference_names_the_source_of_the_reset_a_side_reads_as() {
+    let dir = tempfile::tempdir().unwrap();
+    let said =
+        |name, tracks: &[Vec<(u32, TrackEventKind<'static>)>]| take(dir.path(), name, tracks);
+    let unranked = said(
+        "unranked.mid",
+        &[
+            vec![(0, control(0, 11, 100)), (1920, control(0, 11, 50))],
+            vec![(1920, reset(0))],
+        ],
+    );
+    for (name, events, source, named) in [
+        (
+            "by-gm.mid",
+            vec![(0, control(0, 11, 100)), gm(1920)],
+            "gm_system_on",
+            "GM System On",
+        ),
+        (
+            "by-cc121.mid",
+            vec![(0, control(0, 11, 100)), (1920, reset(0))],
+            "reset_all_controllers",
+            "Reset All Controllers",
+        ),
+    ] {
+        let reset_side = said(name, &[events]);
+        let payload = json(&[
+            "diff",
+            reset_side.to_str().unwrap(),
+            unranked.to_str().unwrap(),
+            "--json",
+        ]);
+        let item = &payload["controller_candidate_differences"][0];
+        assert_eq!(item["before"], json!({"kind":"reset","at":1920}));
+        assert_eq!(item["before_reset_sources"], json!([source]));
+        assert!(item
+            .as_object()
+            .unwrap()
+            .get("after_reset_sources")
+            .is_none());
+        let human = common::human_output(&[
+            "diff",
+            reset_side.to_str().unwrap(),
+            unranked.to_str().unwrap(),
+        ]);
+        assert!(
+            human.contains(&format!(
+                "before reset at bar 2 beat 1 ({named}) -> after indeterminate"
+            )),
+            "{human}"
+        );
     }
 }

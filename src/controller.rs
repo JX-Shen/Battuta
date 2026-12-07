@@ -31,6 +31,9 @@ use std::sync::Arc;
 ///
 /// A candidate is `Option<u8>`: `None` is a track whose last word at that Tick
 /// is a reset — #63, #158.
+///
+/// `reset_sources` says what sent each reset this Controller's reading or
+/// `resets` speak of, and is left out where there are none (#158).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[non_exhaustive] // #146
 pub struct Controller {
@@ -41,6 +44,41 @@ pub struct Controller {
     pub unranked: Vec<UnrankedSpan<Option<u8>>>,
     pub lowest: ControllerExtreme,
     pub resets: Vec<u32>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub reset_sources: Vec<ResetAt>,
+}
+
+/// What sends a reset that ends a Controller's value (#63, #158).
+///
+/// A fact the file states, so the library says it and a consumer words it
+/// (ADR-0005). Where a Tick holds both, a reading names both rather than
+/// choosing (ADR-0009).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResetSource {
+    /// A Reset All Controllers (CC121) on the Controller's channel.
+    ResetAllControllers,
+    /// A completed broadcast GM System On.
+    GmSystemOn,
+}
+
+/// The reset at one Tick, and what sent it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive] // #146
+pub struct ResetAt {
+    pub at: u32,
+    /// Distinct, in the order of `ResetSource`; never empty.
+    pub sources: Vec<ResetSource>,
+}
+
+impl ResetAt {
+    /// The sources of the reset at `tick`, among `resets`.
+    pub fn sources_at(resets: &[ResetAt], tick: u32) -> &[ResetSource] {
+        resets
+            .iter()
+            .find(|reset| reset.at == tick)
+            .map_or(&[], |reset| &reset.sources)
+    }
 }
 
 /// One extreme of a complete interval, or a summary with unranked intervals —
@@ -137,6 +175,7 @@ pub(crate) struct ResetEvent {
     // CC121 addresses one channel. Broadcast GM System On resets every channel.
     channel: Option<u8>,
     port: Option<u7>,
+    source: ResetSource,
     tick: u32,
     event: usize,
 }
@@ -154,13 +193,13 @@ pub(crate) fn said(
     resets: &[ResetEvent],
     channel: u8,
     controller: u8,
-) -> Vec<Candidate<Option<u8>>> {
+) -> Said {
     let statements: Vec<_> = statements
         .iter()
         .filter(|found| found.stated.channel == channel && found.stated.controller == controller)
         .collect();
     let affected_by_reset = crate::rank::resets_controller(controller);
-    ordered_effects(
+    let ordered = ordered_tagged(
         statements
             .iter()
             .map(|found| {
@@ -173,6 +212,7 @@ pub(crate) fn said(
                         tick: stated.tick,
                         value: Some(stated.value),
                     },
+                    None,
                 )
             })
             .chain(
@@ -202,29 +242,92 @@ pub(crate) fn said(
                                 tick: reset.tick,
                                 value: None,
                             },
+                            Some(reset.source),
                         )
                     }),
             )
-            .collect(),
-    )
+            .collect::<Vec<_>>(),
+    );
+    // A Tick every track leaves on a reset is a reading of `Reset`. Each such
+    // track names what sent its trailing resets there, all of them, since the
+    // file does not say which one the reading answers to (#158, ADR-0009).
+    let mut resets: Vec<ResetAt> = Vec::new();
+    let mut at = 0;
+    while at < ordered.len() {
+        let tick = ordered[at].0.tick;
+        let end = at
+            + ordered[at..]
+                .iter()
+                .take_while(|(c, _)| c.tick == tick)
+                .count();
+        let mut sources = Vec::new();
+        let mut all_reset = true;
+        let mut track_start = at;
+        while track_start < end {
+            let track = ordered[track_start].0.track;
+            let track_end = track_start
+                + ordered[track_start..end]
+                    .iter()
+                    .take_while(|(c, _)| c.track == track)
+                    .count();
+            let trailing: Vec<_> = ordered[track_start..track_end]
+                .iter()
+                .rev()
+                .map_while(|(_, source)| *source)
+                .collect();
+            all_reset &= !trailing.is_empty();
+            sources.extend(trailing);
+            track_start = track_end;
+        }
+        if all_reset {
+            sources.sort_unstable();
+            sources.dedup();
+            resets.push(ResetAt { at: tick, sources });
+        }
+        at = end;
+    }
+    Said {
+        candidates: ordered.into_iter().map(|(said, _)| said).collect(),
+        resets,
+    }
+}
+
+/// What `said` reads: the candidates in order, and what sent the reset at each
+/// Tick that every track leaves on one (#158).
+pub(crate) struct Said {
+    pub(crate) candidates: Vec<Candidate<Option<u8>>>,
+    pub(crate) resets: Vec<ResetAt>,
 }
 
 /// Controller statements and channel resets in final within-track order.
 /// Resets before the first statement leave the Controller unstated (#63, #79).
 pub(crate) fn ordered_effects(
-    mut said: Vec<(usize, Candidate<Option<u8>>)>,
+    said: Vec<(usize, Candidate<Option<u8>>)>,
 ) -> Vec<Candidate<Option<u8>>> {
+    ordered_tagged(said.into_iter().map(|(event, said)| (event, said, None)))
+        .into_iter()
+        .map(|(said, _)| said)
+        .collect()
+}
+
+/// `ordered_effects`, each effect carrying what sent it where it is a reset.
+fn ordered_tagged(
+    said: impl IntoIterator<Item = (usize, Candidate<Option<u8>>, Option<ResetSource>)>,
+) -> Vec<(Candidate<Option<u8>>, Option<ResetSource>)> {
+    let mut said: Vec<_> = said.into_iter().collect();
     let Some(first) = said
         .iter()
-        .filter(|(_, said)| said.value.is_some())
-        .map(|(_, said)| said.tick)
+        .filter(|(_, said, _)| said.value.is_some())
+        .map(|(_, said, _)| said.tick)
         .min()
     else {
         return Vec::new();
     };
-    said.retain(|(_, said)| said.tick >= first);
-    said.sort_by_key(|(event, said)| (said.tick, said.track, *event));
-    said.into_iter().map(|(_, said)| said).collect()
+    said.retain(|(_, said, _)| said.tick >= first);
+    said.sort_by_key(|(event, said, _)| (said.tick, said.track, *event));
+    said.into_iter()
+        .map(|(_, said, source)| (said, source))
+        .collect()
 }
 
 /// What `said` leaves in force after each Tick. A Tick every track leaves on a
@@ -288,6 +391,7 @@ impl Take {
                     track_names: names.clone(),
                     channel: None,
                     port: reset.port,
+                    source: ResetSource::GmSystemOn,
                     tick: reset.tick,
                     event: reset.event,
                 }),
@@ -304,6 +408,7 @@ impl Take {
                             track_names: names.clone(),
                             channel: Some(channel.as_int()),
                             port: None,
+                            source: ResetSource::ResetAllControllers,
                             tick,
                             event: index,
                         });
@@ -391,10 +496,11 @@ impl Take {
         let controllers = addresses
             .into_iter()
             .map(|(channel, controller)| {
-                let reading = timeline(&said(&events, &resets, channel, controller));
+                let said = said(&events, &resets, channel, controller);
+                let reading = timeline(&said.candidates);
                 let value = handed_over(reading.at(start));
                 let unranked = reading.unranked(start, end);
-                let resets = reading
+                let resets: Vec<u32> = reading
                     .moments
                     .iter()
                     .filter(|(at, _)| start < *at && end.is_none_or(|end| *at < end))
@@ -442,6 +548,15 @@ impl Take {
                 } else {
                     (ControllerExtreme::Incomplete, ControllerExtreme::Incomplete)
                 };
+                let reset_sources = said
+                    .resets
+                    .iter()
+                    .filter(|reset| {
+                        resets.contains(&reset.at)
+                            || matches!(value, Reading::Reset { at } if at == reset.at)
+                    })
+                    .cloned()
+                    .collect();
                 Controller {
                     channel,
                     controller,
@@ -450,6 +565,7 @@ impl Take {
                     unranked,
                     lowest,
                     resets,
+                    reset_sources,
                 }
             })
             .collect();

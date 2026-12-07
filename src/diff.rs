@@ -184,6 +184,12 @@ pub struct ControllerCandidateDifference {
     pub until: Option<u32>,
     pub before: crate::Reading<u8, Option<u8>>,
     pub after: crate::Reading<u8, Option<u8>>,
+    /// What sent the reset a side reads as; empty, and left out, where that
+    /// side is not a reset (#158).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub before_reset_sources: Vec<crate::ResetSource>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub after_reset_sources: Vec<crate::ResetSource>,
     /// Whether the readings have no value or reset in common.
     pub definite: bool,
 }
@@ -380,6 +386,10 @@ pub struct ControllerSide {
     pub lowest_at: Option<u32>,
     pub reset_at_start: Option<u32>,
     pub resets: Vec<u32>,
+    /// What sent each reset of `reset_at_start` and `resets`; left out where
+    /// there are none (#158).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub reset_sources: Vec<crate::ResetAt>,
 }
 
 /// One channel, one moment, and the two Programs the Takes have it on there.
@@ -1502,8 +1512,17 @@ fn controller_differences(before: &Take, after: &Take) -> Result<ControllerDiffe
         let before_said =
             crate::controller::said(&before_stated, &before_resets, channel, controller);
         let after_said = crate::controller::said(&after_stated, &after_resets, channel, controller);
-        let before_timeline = crate::controller::timeline(&before_said);
-        let after_timeline = crate::controller::timeline(&after_said);
+        let before_timeline = crate::controller::timeline(&before_said.candidates);
+        let after_timeline = crate::controller::timeline(&after_said.candidates);
+        let sources_of = |said: &crate::controller::Said,
+                          reading: &crate::Reading<u8, Option<u8>>| {
+            match reading {
+                crate::Reading::Reset { at } => {
+                    crate::controller::ResetAt::sources_at(&said.resets, *at).to_vec()
+                }
+                _ => Vec::new(),
+            }
+        };
         let comparison = compare(&before_timeline, &after_timeline);
         candidate_differences.extend(
             candidate_comparisons(
@@ -1517,43 +1536,58 @@ fn controller_differences(before: &Take, after: &Take) -> Result<ControllerDiffe
                 },
             )
             .into_iter()
-            .map(|item| ControllerCandidateDifference {
-                channel,
-                controller,
-                from: item.from,
-                until: item.until,
-                before: crate::controller::handed_over(item.before),
-                after: crate::controller::handed_over(item.after),
-                definite: item.definite,
+            .map(|item| {
+                let before = crate::controller::handed_over(item.before);
+                let after = crate::controller::handed_over(item.after);
+                ControllerCandidateDifference {
+                    channel,
+                    controller,
+                    from: item.from,
+                    until: item.until,
+                    before_reset_sources: sources_of(&before_said, &before),
+                    after_reset_sources: sources_of(&after_said, &after),
+                    before,
+                    after,
+                    definite: item.definite,
+                }
             }),
         );
         let before_values = scalar_values(&before_timeline, |value| value.map(i64::from));
         let after_values = scalar_values(&after_timeline, |value| value.map(i64::from));
         let side = |scalars: &[(u32, Option<i64>)],
+                    said: &crate::controller::Said,
                     timeline: &crate::reading::Timeline<Option<u8>>,
                     from: u32,
                     until: Option<u32>| {
             let reading = reading(scalars, from, until, &comparison.moments, |_| true);
+            let reset_at_start = match timeline.at(from) {
+                crate::Reading::Reset { at } => Some(at),
+                _ => None,
+            };
+            let resets: Vec<u32> = timeline
+                .moments
+                .iter()
+                .filter(|(at, _)| from < *at && until.is_none_or(|until| *at < until))
+                .filter_map(|(_, held)| match held {
+                    crate::Reading::Reset { at } => Some(*at),
+                    _ => None,
+                })
+                .collect();
             ControllerSide {
+                reset_sources: said
+                    .resets
+                    .iter()
+                    .filter(|reset| reset_at_start == Some(reset.at) || resets.contains(&reset.at))
+                    .cloned()
+                    .collect(),
                 at_start: reading.at_start.map(|value| value as u8),
                 at_end: reading.at_end.map(|value| value as u8),
                 peak: reading.highest.map(|(value, _)| value as u8),
                 peak_at: reading.highest.map(|(_, tick)| tick),
                 lowest: reading.lowest.map(|(value, _)| value as u8),
                 lowest_at: reading.lowest.map(|(_, tick)| tick),
-                reset_at_start: match timeline.at(from) {
-                    crate::Reading::Reset { at } => Some(at),
-                    _ => None,
-                },
-                resets: timeline
-                    .moments
-                    .iter()
-                    .filter(|(at, _)| from < *at && until.is_none_or(|until| *at < until))
-                    .filter_map(|(_, held)| match held {
-                        crate::Reading::Reset { at } => Some(*at),
-                        _ => None,
-                    })
-                    .collect(),
+                reset_at_start,
+                resets,
             }
         };
         for (from, until) in comparison.differences.iter().copied() {
@@ -1562,8 +1596,8 @@ fn controller_differences(before: &Take, after: &Take) -> Result<ControllerDiffe
                 controller,
                 from,
                 until,
-                before: side(&before_values, &before_timeline, from, until),
-                after: side(&after_values, &after_timeline, from, until),
+                before: side(&before_values, &before_said, &before_timeline, from, until),
+                after: side(&after_values, &after_said, &after_timeline, from, until),
             });
         }
         unranked.extend(
