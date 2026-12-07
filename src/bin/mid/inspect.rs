@@ -55,11 +55,11 @@ use std::path::PathBuf;
 /// until the file selects a parameter again.
 ///
 /// Reset All Controllers (CC121) resets the Controllers listed by RP-015 and
-/// leaves other Controller values in force. A completed broadcast GM System On
+/// leaves other Controller values in force. A completed broadcast General MIDI System On
 /// resets all Controllers. Affected Controllers read as reset
 /// until restated, with the reset's position, what sent it and no value, for
-/// example `reset at bar 3 beat 1+120 (Reset All Controllers)` or `(GM System
-/// On)`, and both named where both sent it. A reset inside the passage
+/// example `reset at bar 3 beat 1+120 (Reset All Controllers)` or `(General MIDI
+/// System On)`, and both named where both sent it. A reset inside the passage
 /// is said on the Controller's row, beside its extremes. In JSON the reading is
 /// `{"kind": "reset", "at": TICK}`,
 /// a Controller's `resets` lists the Ticks of those inside the passage, its

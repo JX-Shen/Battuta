@@ -734,7 +734,7 @@ pub fn reset(readings: &Readings, tick: u32, sources: &[battuta::ResetSource]) -
         .iter()
         .map(|source| match source {
             battuta::ResetSource::ResetAllControllers => "Reset All Controllers",
-            battuta::ResetSource::GmSystemOn => "GM System On",
+            battuta::ResetSource::GmSystemOn => "General MIDI System On",
         })
         .collect();
     let said = format!("reset at {}", at(readings, tick));

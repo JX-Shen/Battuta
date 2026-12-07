@@ -1326,11 +1326,11 @@ fn inspect_names_a_gm_system_on_as_what_reset_the_controller() {
     );
     assert_eq!(
         row(&take, "2:2", 11),
-        "channel 0  CC11 (expression controller)  reset at bar 2 beat 1 (GM System On)"
+        "channel 0  CC11 (expression controller)  reset at bar 2 beat 1 (General MIDI System On)"
     );
     assert_eq!(
         row(&take, "2:2", 7),
-        "channel 0  CC7 (channel volume)          reset at bar 2 beat 1 (GM System On)"
+        "channel 0  CC7 (channel volume)          reset at bar 2 beat 1 (General MIDI System On)"
     );
     let listing = json(&["inspect", take.to_str().unwrap(), "--bars", "2:2", "--json"]);
     for number in [7, 11] {
@@ -1389,7 +1389,7 @@ fn each_reset_in_a_passage_is_named_by_what_sent_it() {
         row(&take, "1:3", 11),
         "channel 0  CC11 (expression controller)  100  \
          peak 100 at bar 1 beat 1, reset at bar 2 beat 1 (Reset All Controllers), \
-         lowest 80 at bar 2 beat 2, reset at bar 3 beat 1 (GM System On)"
+         lowest 80 at bar 2 beat 2, reset at bar 3 beat 1 (General MIDI System On)"
     );
 }
 
@@ -1397,7 +1397,7 @@ fn each_reset_in_a_passage_is_named_by_what_sent_it() {
 fn a_reset_sent_by_both_at_one_place_is_named_for_both() {
     let dir = tempfile::tempdir().unwrap();
     let both = "channel 0  CC11 (expression controller)  \
-                reset at bar 2 beat 1 (Reset All Controllers and GM System On)";
+                reset at bar 2 beat 1 (Reset All Controllers and General MIDI System On)";
     let across_tracks = take(
         dir.path(),
         "across.mid",
@@ -1466,7 +1466,7 @@ fn diff_names_the_source_of_a_reset_on_its_side_and_never_compares_it() {
     };
     let by_gm_said = said(&by_gm);
     assert!(
-        by_gm_said.contains("100 -> reset at bar 2 beat 1 (GM System On)"),
+        by_gm_said.contains("100 -> reset at bar 2 beat 1 (General MIDI System On)"),
         "{by_gm_said}"
     );
     let by_cc121_said = said(&by_cc121);
@@ -1512,7 +1512,7 @@ fn a_candidate_difference_names_the_source_of_the_reset_a_side_reads_as() {
             "by-gm.mid",
             vec![(0, control(0, 11, 100)), gm(1920)],
             "gm_system_on",
-            "GM System On",
+            "General MIDI System On",
         ),
         (
             "by-cc121.mid",

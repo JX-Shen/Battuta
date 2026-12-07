@@ -85,13 +85,13 @@ use std::path::PathBuf;
 /// and `lowest_at`.
 ///
 /// Reset All Controllers (CC121) resets the Controllers listed by RP-015 and
-/// leaves other Controller values in force. A completed broadcast GM System On
+/// leaves other Controller values in force. A completed broadcast General MIDI System On
 /// resets all Controllers. An affected Controller reads as
 /// reset until restated. A reset differs from every value and from `unstated`,
 /// while two resets agree wherever each was sent, so what sent one never
 /// makes a difference. A side says a reset where it happens and what sent it —
-/// `100 -> reset at bar 3 beat 1+120 (Reset All Controllers)`, or `(GM System
-/// On)`, or both where both sent it. This continuing-state
+/// `100 -> reset at bar 3 beat 1+120 (Reset All Controllers)`, or `(General MIDI
+/// System On)`, or both where both sent it. This continuing-state
 /// reading gives the reset's location without substituting a Controller value. A
 /// side's extremes and resets are said in the order they happen, and an extreme
 /// reached after a reset is named `peak` or `lowest` rather than `up to` or
