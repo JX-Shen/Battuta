@@ -1993,6 +1993,31 @@ pub fn not_compared(track_names: TrackNames, kinds: &[battuta::NotCompared]) -> 
                 write!(disclosure, "\n  damper lift on {named} at Tick {tick}, channel {channel} ends notes (before {}, after {})", ended(before_notes), ended(after_notes))
                      .expect("writing to a string cannot fail");
             }
+            NotComparedLocation::SostenutoLift {
+                track,
+                before_track_names,
+                after_track_names,
+                tick,
+                channel,
+                before_notes,
+                after_notes,
+            } => {
+                let named =
+                    track_in_both(*track, before_track_names, after_track_names, track_names);
+                let ended = |notes: &[battuta::NoteId]| {
+                    if notes.is_empty() {
+                        "none".to_string()
+                    } else {
+                        notes
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    }
+                };
+                write!(disclosure, "\n  sostenuto lift on {named} at Tick {tick}, channel {channel} ends notes (before {}, after {})", ended(before_notes), ended(after_notes))
+                     .expect("writing to a string cannot fail");
+            }
             NotComparedLocation::EndOfTrack {
                 track,
                 before_track_names,
@@ -2155,6 +2180,7 @@ fn uncompared(kind: battuta::Uncompared) -> &'static str {
         Uncompared::PolyphonicKeyPressure => "polyphonic key pressure",
         Uncompared::ChannelMode => "channel mode message",
         Uncompared::DamperLift => "damper lift",
+        Uncompared::SostenutoLift => "sostenuto lift",
         Uncompared::ReleaseVelocity => "release velocity",
         Uncompared::UnpairedRelease => "unpaired release",
         Uncompared::HeldKeyOrder => "held-key release and strike order",

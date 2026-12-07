@@ -556,6 +556,7 @@ impl Diff {
                         location,
                         crate::NotComparedLocation::SysExOrder { .. }
                             | crate::NotComparedLocation::DamperLift { .. }
+                            | crate::NotComparedLocation::SostenutoLift { .. }
                     ) || location.changes_sequence_structure()
                 })
             })

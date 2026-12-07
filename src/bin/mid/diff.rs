@@ -24,7 +24,8 @@ use std::path::PathBuf;
 /// held key reverse their written order, with the track, Tick, channel and
 /// pitch in `locations`.
 /// `damper_lift` counts sites where a same-Tick lift and re-press of the
-/// damper or sostenuto pedal ends a released note. Its locations list the notes ended on each Take.
+/// damper pedal ends a released note's sustain; `sostenuto_lift` counts the
+/// same for the sostenuto pedal and a latched note. Its locations list the notes ended on each Take.
 ///
 /// A comparison involving MIDI format 2 uses track numbers and local Ticks
 /// for notes. The `independent_sequences` entry in `not_compared` gives the

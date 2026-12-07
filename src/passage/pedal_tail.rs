@@ -218,13 +218,20 @@ fn restruck(open: &Note, other: &Note, events: &[Event]) -> bool {
     after_open || could_sound_at(other, events, (open.start, open.track, open.on_event))
 }
 
+/// The pedal whose same-Tick lift ended a note (#134, #163).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum LiftedPedal {
+    Damper,
+    Sostenuto,
+}
+
 /// Notes whose sustain is ended by a damper or sostenuto lift followed by a
 /// re-press on the same track and Tick (#134, #163). The Controller timeline
 /// reads the re-press.
 pub(crate) fn damper_lifts(
     smf: &Smf<'_>,
     notes: &[Note],
-) -> BTreeMap<(usize, u32, u8), Vec<NoteId>> {
+) -> BTreeMap<(LiftedPedal, usize, u32, u8), Vec<NoteId>> {
     let releases = paired_releases(notes);
     let timelines = voice_timelines(
         &smf.tracks,
@@ -275,6 +282,10 @@ pub(crate) fn damper_lifts(
             continue;
         };
         for &(track, lift) in sites[channel].get(&tick).into_iter().flatten() {
+            let pedal = match lift {
+                Action::Pedal(PedalAction::Sostenuto(_)) => LiftedPedal::Sostenuto,
+                _ => LiftedPedal::Damper,
+            };
             if independent && track != note.track {
                 continue;
             }
@@ -284,7 +295,7 @@ pub(crate) fn damper_lifts(
                 .filter(|event| (event.track, event.tick, event.action) != (track, tick, lift));
             if !replay_voice(note, kept, Some(tick)).could_have_stopped {
                 lifts
-                    .entry((track, tick, note.channel))
+                    .entry((pedal, track, tick, note.channel))
                     .or_default()
                     .push(note.id.clone());
             }

@@ -804,6 +804,17 @@ fn every_kind_not_compared_is_named_rather_than_no_differences() {
             let before = damper_lift_take(&dir.path().join("damper-before.mid"), 360, None, 960);
             let take = damper_lift_take(&dir.path().join("damper-after.mid"), 360, Some(960), 960);
             (before, take, "damper lift", Count::Events(0, 1))
+        } else if kind == "sostenuto_lift" {
+            let before =
+                pedal_lift_take(&dir.path().join("sostenuto-before.mid"), 66, 360, None, 960);
+            let take = pedal_lift_take(
+                &dir.path().join("sostenuto-after.mid"),
+                66,
+                360,
+                Some(960),
+                960,
+            );
+            (before, take, "sostenuto lift", Count::Events(0, 1))
         } else if kind == "message_context" {
             let [before, take, _] = portamento_control_takes(dir.path());
             (
@@ -855,7 +866,7 @@ fn every_kind_not_compared_is_named_rather_than_no_differences() {
             "`{kind}` is not disclosed as it should be"
         );
 
-        let prefix = if kind == "damper_lift" {
+        let prefix = if kind == "damper_lift" || kind == "sostenuto_lift" {
             ""
         } else {
             "no determinate differences; "
@@ -1217,7 +1228,7 @@ fn a_same_tick_sostenuto_lift_names_the_note_it_lets_go() {
         let reading = diff_json(left.to_str().unwrap(), right);
         assert_eq!(reading["controllers"], json!([]));
         let lift = &reading["not_compared"][0];
-        assert_eq!(lift["kind"], "damper_lift");
+        assert_eq!(lift["kind"], "sostenuto_lift");
         assert_eq!(lift["before"], usize::from(!added));
         assert_eq!(lift["after"], usize::from(added));
         let location = &lift["locations"][0];
@@ -1232,6 +1243,15 @@ fn a_same_tick_sostenuto_lift_names_the_note_it_lets_go() {
             location["after_notes"],
             if added { note.clone() } else { json!([]) }
         );
+        mid()
+            .arg("diff")
+            .args([left, right])
+            .assert()
+            .success()
+            .stdout(predicates::str::contains(
+                "sostenuto lift on track 0 at Tick 960, channel 0",
+            ))
+            .stdout(predicates::str::contains("t0:c0:p60:s120:n0"));
     }
 
     // The lift one Tick earlier is a Controller difference, not a disclosure.
@@ -1264,6 +1284,59 @@ fn a_same_tick_sostenuto_lift_names_the_note_it_lets_go() {
     assert_eq!(
         diff_json(before.to_str().unwrap(), &restated)["not_compared"],
         json!([])
+    );
+}
+
+/// Both pedals latch and sustain C4, and both are lifted and pressed again at
+/// one Tick: a constructed Take. Each lift is disclosed under its own pedal,
+/// naming the note (#163).
+#[test]
+fn both_pedals_lifted_at_one_tick_are_each_disclosed() {
+    use common::{control_change, release, strike};
+    let dir = tempfile::tempdir().unwrap();
+    let take = |name: &str, lifted: bool| {
+        let mut events = vec![
+            strike(120, 60),
+            control_change(150, 64, 127),
+            control_change(180, 66, 127),
+            release(360, 60),
+        ];
+        if lifted {
+            events.extend([control_change(960, 64, 0), control_change(960, 66, 0)]);
+        }
+        events.extend([
+            control_change(960, 64, 127),
+            control_change(960, 66, 127),
+            control_change(1800, 64, 0),
+            control_change(1800, 66, 0),
+        ]);
+        events.sort_by_key(|event| event.0);
+        common::build_state_tracks(&dir.path().join(name), &[events])
+    };
+    let before = take("both-restated.mid", false);
+    let after = take("both-lifted.mid", true);
+    let reading = diff_json(before.to_str().unwrap(), &after);
+    assert_eq!(reading["controllers"], json!([]));
+    let kinds: Vec<_> = reading["not_compared"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| {
+            let location = &entry["locations"][0];
+            (
+                entry["kind"].as_str().unwrap(),
+                location["tick"].as_u64().unwrap(),
+                location["after_notes"].clone(),
+            )
+        })
+        .collect();
+    let note = json!(["t0:c0:p60:s120:n0"]);
+    assert_eq!(
+        kinds,
+        [
+            ("damper_lift", 960, note.clone()),
+            ("sostenuto_lift", 960, note)
+        ]
     );
 }
 

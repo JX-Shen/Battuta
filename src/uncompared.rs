@@ -32,8 +32,10 @@ pub enum Uncompared {
     /// Controllers is one too: what it does to a Controller the Take had set is
     /// compared, as that Controller's reading, and the event is not (#63).
     ChannelMode,
-    /// A damper or sostenuto lift that ends a note before the pedal is pressed again at the same Tick (#134, #163).
+    /// A damper lift that ends sustain before the pedal is pressed again at the same Tick (#134).
     DamperLift,
+    /// A sostenuto lift that ends a latched note before the pedal is pressed again at the same Tick (#163).
+    SostenutoLift,
     /// The velocity a note-off carries. The release itself is compared, as the
     /// end of its note; this byte of it is not.
     ReleaseVelocity,
@@ -104,6 +106,15 @@ pub enum NotComparedLocation {
         pitch: Option<u8>,
     },
     DamperLift {
+        track: usize,
+        before_track_names: Arc<[String]>,
+        after_track_names: Arc<[String]>,
+        tick: u32,
+        channel: u8,
+        before_notes: Vec<NoteId>,
+        after_notes: Vec<NoteId>,
+    },
+    SostenutoLift {
         track: usize,
         before_track_names: Arc<[String]>,
         after_track_names: Arc<[String]>,
@@ -194,7 +205,7 @@ pub enum ReleaseMessage {
 #[serde(untagged)]
 pub enum Counted {
     /// How many events of the kind each Take holds. For `HeldKeyOrder` and
-    /// `DamperLift`, counts written sites. For `EndOfTrack`, counts valid ends
+    /// `DamperLift` and `SostenutoLift`, count written sites. For `EndOfTrack`, counts valid ends
     /// after their track's last event. For `PrematureEndOfTrack`, counts tracks.
     Events { before: usize, after: usize },
     /// How many matched notes differ in it: `ReleaseVelocity`, which is read
@@ -421,15 +432,15 @@ pub(crate) fn not_compared(
         found.insert(kind, count);
         written_locations.insert(kind, locations);
     }
-    if let Some((count, locations)) = damper_lift_locations(
+    for (kind, count, locations) in pedal_lift_locations(
         before_smf,
         after_smf,
         before_notes,
         after_notes,
         &mut names_at,
     ) {
-        found.insert(Uncompared::DamperLift, count);
-        written_locations.insert(Uncompared::DamperLift, locations);
+        found.insert(kind, count);
+        written_locations.insert(kind, locations);
     }
     if !held_key_orders.is_empty() {
         let sites = held_key_orders.len();
@@ -819,48 +830,82 @@ fn context_message(event: &TrackEventKind<'_>, parameter_readings: bool) -> Opti
     )
 }
 
-fn damper_lift_locations(
+fn pedal_lift_locations(
     before_smf: &midly::Smf<'_>,
     after_smf: &midly::Smf<'_>,
     before_notes: &[Note],
     after_notes: &[Note],
     names_at: &mut impl FnMut(usize) -> [Arc<[String]>; 2],
-) -> Option<(Counted, Vec<NotComparedLocation>)> {
+) -> Vec<(Uncompared, Counted, Vec<NotComparedLocation>)> {
+    use crate::passage::pedal_tail::LiftedPedal;
     if before_smf.header.format == after_smf.header.format && before_smf.tracks == after_smf.tracks
     {
-        return None;
+        return Vec::new();
     }
     let [mut before, mut after] = [(before_smf, before_notes), (after_smf, after_notes)]
         .map(|(smf, notes)| crate::passage::pedal_tail::damper_lifts(smf, notes));
     if before == after {
-        return None;
+        return Vec::new();
     }
-    let count = Counted::Events {
-        before: before.len(),
-        after: after.len(),
-    };
-    let sites: BTreeSet<_> = before.keys().chain(after.keys()).copied().collect();
-    let locations = sites
-        .into_iter()
-        .filter_map(|site @ (track, tick, channel)| {
-            let before_notes = before.remove(&site).unwrap_or_default();
-            let after_notes = after.remove(&site).unwrap_or_default();
-            if before_notes == after_notes {
-                return None;
+    let mut found = Vec::new();
+    for pedal in [LiftedPedal::Damper, LiftedPedal::Sostenuto] {
+        let [mut before, mut after] = [&mut before, &mut after].map(|lifts| {
+            let mut mine = BTreeMap::new();
+            for ((lifted, track, tick, channel), notes) in std::mem::take(lifts) {
+                if lifted == pedal {
+                    mine.insert((track, tick, channel), notes);
+                } else {
+                    lifts.insert((lifted, track, tick, channel), notes);
+                }
             }
-            let [before_track_names, after_track_names] = names_at(track);
-            Some(NotComparedLocation::DamperLift {
-                track,
-                before_track_names,
-                after_track_names,
-                tick,
-                channel,
-                before_notes,
-                after_notes,
+            mine
+        });
+        if before == after {
+            continue;
+        }
+        let count = Counted::Events {
+            before: before.len(),
+            after: after.len(),
+        };
+        let sites: BTreeSet<_> = before.keys().chain(after.keys()).copied().collect();
+        let locations = sites
+            .into_iter()
+            .filter_map(|site @ (track, tick, channel)| {
+                let before_notes = before.remove(&site).unwrap_or_default();
+                let after_notes = after.remove(&site).unwrap_or_default();
+                if before_notes == after_notes {
+                    return None;
+                }
+                let [before_track_names, after_track_names] = names_at(track);
+                Some(match pedal {
+                    LiftedPedal::Damper => NotComparedLocation::DamperLift {
+                        track,
+                        before_track_names,
+                        after_track_names,
+                        tick,
+                        channel,
+                        before_notes,
+                        after_notes,
+                    },
+                    LiftedPedal::Sostenuto => NotComparedLocation::SostenutoLift {
+                        track,
+                        before_track_names,
+                        after_track_names,
+                        tick,
+                        channel,
+                        before_notes,
+                        after_notes,
+                    },
+                })
             })
-        })
-        .collect();
-    Some((count, locations))
+            .collect();
+        let kind = match pedal {
+            LiftedPedal::Damper => Uncompared::DamperLift,
+            LiftedPedal::Sostenuto => Uncompared::SostenutoLift,
+        };
+        found.push((kind, count, locations));
+    }
+    found
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
