@@ -139,8 +139,7 @@ pub(super) fn voice_ends<'note>(
 
 /// Read earlier strikes at the passage boundary with the same voice model (#137).
 ///
-/// A strike on a key another voice holds leaves the receiver to say which
-/// voice goes on, so either is listed and not counted (#98, #133, #162).
+/// A voice struck on a key another voice holds is listed, not counted (#162).
 pub(crate) fn sounding_at(tracks: &[Vec<TrackEvent<'_>>], notes: &[Note], tick: u32) -> HeldVoices {
     let earlier = notes.iter().filter(|note| note.start < tick);
     let releases = paired_releases(notes);

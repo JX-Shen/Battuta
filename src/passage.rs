@@ -214,7 +214,7 @@ fn omitted_strikes(
         };
         for &(kept, sounds_until) in notes {
             let written = kept.start + kept.duration;
-            // A pedal that sustains the key past its written release is a held key too (#162).
+            // The key is held until the voice stops, not until the written release (#162).
             let overlaps_kept = match sounds_until {
                 None => kept.start <= tick,
                 Some(end) if end > written => kept.start <= tick && tick < end,
