@@ -41,6 +41,14 @@ visible.
   the recipe (`CHARTER.md`, *The repository is the whole record*). Name what the probe used by what it is — a tracked fixture, a hash,
   the Edit Set written out, the commit the binary was built from — so that
   the record rebuilds the input rather than pointing at where it once sat.
+- **Acceptance criteria state the behaviour itself.** Never give another
+  issue's output as the form to copy ("in the field and form of #N"). An
+  implementer who follows that sentence literally copies the other case's
+  name and meaning as well as its shape (#163 named a sostenuto lift a damper
+  lift). An issue that names a surface the code does not have, such as a
+  field, a refusal or an output, is a defect in the issue (#149). The
+  implementer stops there, as for any contradiction, until the issue is
+  corrected.
 - **Apply / remove labels**: `gh issue edit <number> --add-label "..."` / `--remove-label "..."`
 - **Close**: `gh issue close <number> --comment "..."`
 
