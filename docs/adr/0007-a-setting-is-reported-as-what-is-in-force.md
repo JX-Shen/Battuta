@@ -168,3 +168,26 @@ still there for them. Amended 2026-10-16.
 Amended 2026-12-02 by #108. The owner ruled that RP-015 belongs to the Piece, so
 the reset ends only the Controller values RP-015 specifies and the reading
 continues to give the position of the reset without a value.
+
+## Amended by #166
+
+One sentence was missing, and four judgements had been arguing it.
+
+**It said what a reading reports, and never that there is one reading.** Every
+command reported what is in force, but each entry was left to work that out for
+itself. `diff`'s Controller summaries read the timeline of last-written values
+(#137), its Bend summaries kept every statement, and `inspect`'s extremes read
+every statement. So `inspect` reported `lowest 30` for a CC11 written 30 and
+then 40 at one Tick — a value overwritten before anything could sound, never in
+force. #108 ("every reader takes it from there"), #133 ("one key history"), #158
+("in every reading") and #162 had each said the same thing for one message.
+
+The principle, now stated: **what is in force at an address is computed once,
+and every reading, comparison and summary reads that one timeline.** An extreme
+is a value the timeline holds. A value overwritten at its own Tick holds for no
+time, so it is no extreme; what it did on its way through — a pedal lifted and
+pressed again — is Rank's (ADR-0008) and #134's to disclose, not a summary's to
+report. This overturns #118's sentence "First-Tick statements count towards
+Controller and Bend extremes"; the first Tick's messages are still listed in
+`first_tick_events` and the statement listing, and that is where such a lift is
+located. Amended 2026-12-07.
