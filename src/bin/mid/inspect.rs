@@ -48,6 +48,11 @@ use std::path::PathBuf;
 /// through RPN 0, which appears with the other channel parameters. Where
 /// the file states no range, it depends on the Rig.
 ///
+/// Both kinds of extreme are read from what is in force: where one track
+/// states a Controller or a bend twice at one Tick, the value written first is
+/// overwritten before anything can sound and is never an extreme. It is still
+/// listed among the events.
+///
 /// Data Entry, Increment and Decrement show the RPN or NRPN they address
 /// in written order. JSON carries this as `parameter_target` on each data
 /// message. `parameters` lists the values in force after the opening Tick.

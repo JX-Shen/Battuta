@@ -2313,3 +2313,20 @@ fn controller_move_must_allow_both_conflicting_endpoints() {
         }
     }
 }
+
+/// #166: the help says an extreme is read from what is in force, so a reader
+/// who sees two statements at one Tick in the listing knows why only the last
+/// can be an extreme.
+#[test]
+fn the_help_says_an_overwritten_value_is_never_an_extreme() {
+    let out = common::mid()
+        .args(["inspect", "--help"])
+        .output()
+        .expect("mid runs");
+    assert!(out.status.success());
+    let help = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        help.contains("overwritten before anything can sound and is never an extreme"),
+        "the help does not say how an extreme reads an overwrite:\n{help}"
+    );
+}
