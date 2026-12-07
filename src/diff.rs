@@ -1426,9 +1426,6 @@ fn program_strike_differences(
     for (mine, &partner) in before_notes.iter().zip(matched_to) {
         let Some(partner) = partner else { continue };
         let theirs = &after_notes[partner];
-        if mine.start != theirs.start {
-            continue;
-        }
         let (before_strike, after_strike) = (before.at_strike(mine), after.at_strike(theirs));
         let (before_end, after_end) = (
             before.active_at(mine.channel, mine.start),

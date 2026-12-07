@@ -179,6 +179,59 @@ fn a_passage_reports_the_bank_its_opening_program_read() {
     }
 }
 
+fn welcome_with_one_strike_moved(dir: &Path, id: &str, name: &str) -> std::path::PathBuf {
+    let moved = dir.join(format!("{name}.mid"));
+    common::mid()
+        .args(["apply", WELCOME])
+        .arg(common::edit_set(
+            dir,
+            name,
+            &format!(r#"{{ "kind": "move_note", "id": "{id}", "delta_ticks": 1 }}"#),
+        ))
+        .arg("-o")
+        .arg(&moved)
+        .assert()
+        .success();
+    moved
+}
+
+#[test]
+fn a_moved_strike_reports_the_program_it_now_reads() {
+    // #160: at Tick 2184 track 9 writes Program 65, D4, Program 67, D3.
+    let dir = tempfile::tempdir().unwrap();
+    let moved = welcome_with_one_strike_moved(dir.path(), "t9:c7:p62:s2184:n0", "d4");
+    let args = [WELCOME, moved.to_str().unwrap(), "--tolerance", "1"];
+    let report: Value = serde_json::from_str(&common::json_output(
+        &[&["diff"], &args[..], &["--json"]].concat(),
+    ))
+    .unwrap();
+    let row = &report["program_strikes"][0];
+    assert_eq!(report["program_strikes"].as_array().unwrap().len(), 1);
+    assert_eq!(row["before_note"], "t9:c7:p62:s2184:n0");
+    assert_eq!(row["after_note"], "t9:c7:p62:s2185:n0");
+    assert_eq!(row["before"]["program"], 65);
+    assert_eq!(row["after"]["program"], 67);
+    for side in ["before", "after"] {
+        assert_eq!(row[side]["bank"], json!({ "msb": 0, "lsb": 0 }));
+    }
+    assert_eq!(report["unranked_program_strikes"], json!([]));
+    let text = common::human_output(&[&["diff"], &args[..]].concat());
+    assert!(
+        text.contains("reads program 65 (GM alto sax), Bank MSB 0, LSB 0 -> program 67"),
+        "{text}"
+    );
+
+    // D3 reads Program 67 before and after: its move is only a move.
+    let moved = welcome_with_one_strike_moved(dir.path(), "t9:c7:p50:s2184:n0", "d3");
+    let args = [WELCOME, moved.to_str().unwrap(), "--tolerance", "1"];
+    let report: Value = serde_json::from_str(&common::json_output(
+        &[&["diff"], &args[..], &["--json"]].concat(),
+    ))
+    .unwrap();
+    assert_eq!(report["program_strikes"], json!([]), "{report}");
+    assert_eq!(report["unranked_program_strikes"], json!([]), "{report}");
+}
+
 #[test]
 fn a_strike_and_an_ineffective_program_restatement_can_swap() {
     use common::{build_state_tracks, control_change, program_change, release, strike};
