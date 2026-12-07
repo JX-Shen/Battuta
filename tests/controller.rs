@@ -345,8 +345,9 @@ fn reports_a_controller_difference_as_a_span_over_what_is_in_force() {
 ///
 /// The peak in the same assertion is the wobble surviving: the curve reads 76,
 /// 80, 78, 84, 90, 88, 96 through Bar 2 and the highest of them is 96, not the
-/// end of the first stretch that happened to be rising. The two statements at
-/// the opening Tick also count, including the brief 30 before the 40. See #118.
+/// end of the first stretch that happened to be rising. The 30 is overwritten
+/// at its own Tick, so it holds for no time and is no extreme: the lowest the
+/// channel holds is the 40 (#166).
 #[test]
 fn holds_the_last_of_two_values_written_at_one_address() {
     let json = common::json_output(&["inspect", common::EXPRESSIVE, "--bars", "2:2", "--json"]);
@@ -359,11 +360,113 @@ fn holds_the_last_of_two_values_written_at_one_address() {
             "value": {"kind":"determinate", "value":40},
             "peak": {"kind":"complete", "value":96, "at":2760},
             "unranked": [],
-            "lowest": {"kind":"complete", "value":30, "at":1440},
+            "lowest": {"kind":"complete", "value":40, "at":1440},
             "resets": [],
         })),
         "the state does not hold the second of the two values: {controllers:#?}"
     );
+}
+
+/// An extreme is a value the timeline holds for some time (#166): the last word
+/// written at each Tick.
+mod heard {
+    use super::common;
+    use serde_json::{json, Value};
+
+    fn lowest(tracks: &[Vec<(u32, midly::TrackEventKind<'static>)>]) -> Value {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let take = common::build_state_tracks(&dir.path().join("heard.mid"), tracks);
+        let json = common::json_output(&["inspect", take.to_str().expect("a path"), "--json"]);
+        let (controllers, _) = common::controllers(&json);
+        controllers[0]["lowest"].clone()
+    }
+
+    #[test]
+    fn an_overwritten_value_at_a_later_tick_is_not_an_extreme() {
+        assert_eq!(
+            lowest(&[vec![
+                common::control_change(240, 11, 100),
+                common::control_change(960, 11, 30),
+                common::control_change(960, 11, 40),
+                common::strike(960, 60),
+                common::release(1200, 60),
+            ]]),
+            json!({"kind":"complete","value":40,"at":960})
+        );
+    }
+
+    #[test]
+    fn a_ramp_under_a_held_note_reports_its_peak() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let take = common::build_state_tracks(
+            &dir.path().join("ramp.mid"),
+            &[vec![
+                common::strike(240, 60),
+                common::control_change(480, 11, 20),
+                common::control_change(960, 11, 100),
+                common::control_change(1440, 11, 50),
+                common::release(1700, 60),
+            ]],
+        );
+        let json = common::json_output(&["inspect", take.to_str().expect("a path"), "--json"]);
+        let (controllers, _) = common::controllers(&json);
+        assert_eq!(
+            controllers[0]["peak"],
+            json!({"kind":"complete","value":100,"at":960})
+        );
+        assert_eq!(
+            controllers[0]["lowest"],
+            json!({"kind":"complete","value":20,"at":480})
+        );
+    }
+
+    #[test]
+    fn two_tracks_stating_different_values_at_one_tick_stay_incomplete() {
+        assert_eq!(
+            lowest(&[
+                vec![common::control_change(480, 11, 30)],
+                vec![common::control_change(480, 11, 40)],
+            ]),
+            json!({"kind":"incomplete"})
+        );
+    }
+
+    fn after_side(after: &[(u32, midly::TrackEventKind<'static>)]) -> Value {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let before = common::build_state_tracks(
+            &dir.path().join("before.mid"),
+            &[vec![common::control_change(240, 11, 100)]],
+        );
+        let after = common::build_state_tracks(
+            &dir.path().join("after.mid"),
+            &[[common::control_change(240, 11, 100)]
+                .into_iter()
+                .chain(after.iter().copied())
+                .collect()],
+        );
+        let json = common::json_output(&[
+            "diff",
+            before.to_str().expect("a path"),
+            after.to_str().expect("a path"),
+            "--json",
+        ]);
+        let diff: Value = serde_json::from_str(&json).expect("diff --json is JSON");
+        diff["controllers"][0]["after"].clone()
+    }
+
+    #[test]
+    fn diff_reads_the_last_word_at_a_tick() {
+        let side = after_side(&[
+            common::control_change(960, 11, 30),
+            common::control_change(960, 11, 40),
+            common::strike(960, 60),
+            common::release(1200, 60),
+        ]);
+        assert_eq!(
+            (&side["at_start"], &side["lowest"], &side["lowest_at"]),
+            (&json!(40), &json!(40), &json!(960))
+        );
+    }
 }
 
 /// A channel mode message is not a Controller, and `inspect` never mentions one

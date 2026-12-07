@@ -547,3 +547,66 @@ bar 8 beat 2  track 2  A3   velocity 38  duration 955   t2:c1:p57:s10560:n0
 "
     );
 }
+
+/// An extreme is a value the timeline holds for some time (#166), in `inspect`
+/// and in `diff` alike.
+mod heard {
+    use super::common;
+    use serde_json::{json, Value};
+
+    fn extremes(events: Vec<(u32, midly::TrackEventKind<'static>)>) -> Value {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let take = common::build_state_tracks(&dir.path().join("heard.mid"), &[events]);
+        let json = common::json_output(&["inspect", take.to_str().expect("a path"), "--json"]);
+        let listing: Value = serde_json::from_str(&json).expect("inspect --json is JSON");
+        listing["bends"][0]["extremes"].clone()
+    }
+
+    #[test]
+    fn an_overwritten_bend_at_a_later_tick_is_not_an_extreme() {
+        assert_eq!(
+            extremes(vec![
+                common::pitch_bend(240, 200),
+                common::pitch_bend(960, -4000),
+                common::pitch_bend(960, 1000),
+            ]),
+            json!({"kind":"complete","furthest_down":200,"furthest_down_at":240,"furthest_up":1000,"furthest_up_at":960})
+        );
+    }
+
+    fn after_side(after: &[(u32, midly::TrackEventKind<'static>)]) -> Value {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let before = common::build_state_tracks(
+            &dir.path().join("before.mid"),
+            &[vec![common::pitch_bend(240, 200)]],
+        );
+        let after = common::build_state_tracks(
+            &dir.path().join("after.mid"),
+            &[[common::pitch_bend(240, 200)]
+                .into_iter()
+                .chain(after.iter().copied())
+                .collect()],
+        );
+        let json = common::json_output(&[
+            "diff",
+            before.to_str().expect("a path"),
+            after.to_str().expect("a path"),
+            "--json",
+        ]);
+        let diff: Value = serde_json::from_str(&json).expect("diff --json is JSON");
+        diff["bends"][0]["after"].clone()
+    }
+
+    #[test]
+    fn diff_does_not_show_a_bend_overwritten_at_its_own_tick() {
+        let side = after_side(&[
+            common::pitch_bend(960, 500),
+            common::pitch_bend(1440, -4000),
+            common::pitch_bend(1440, 1000),
+        ]);
+        assert_eq!(
+            (&side["furthest_down"], &side["furthest_down_at"]),
+            (&json!(500), &json!(960))
+        );
+    }
+}

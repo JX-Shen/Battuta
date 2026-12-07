@@ -1140,17 +1140,10 @@ fn bend_differences(
         let before_timeline = crate::bend::timeline(&before_stated, channel);
         let after_timeline = crate::bend::timeline(&after_stated, channel);
         let comparison = compare(&before_timeline, &after_timeline);
-        // Keep raw within-Tick excursions for determinate intervals, as the
-        // existing summaries do. These lists never decide comparability — #42.
-        let on = |stated: &[crate::StatedBend]| -> Vec<(u32, Option<i64>)> {
-            stated
-                .iter()
-                .filter(|stated| stated.channel == channel)
-                .map(|stated| (stated.tick, Some(i64::from(stated.value))))
-                .collect()
-        };
-        let before_values = on(&before_stated);
-        let after_values = on(&after_stated);
+        // The last word at each Tick, as a Controller's summary reads: a value
+        // overwritten at its own Tick holds for no time (#166).
+        let before_values = scalar_values(&before_timeline, |value| Some(i64::from(value)));
+        let after_values = scalar_values(&after_timeline, |value| Some(i64::from(value)));
         for (from, until) in comparison.differences {
             differences.push(BendDifference {
                 channel,

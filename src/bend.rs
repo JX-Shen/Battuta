@@ -232,13 +232,11 @@ impl Take {
                     .map(|value| (start, value))
                     .into_iter()
                     .chain(
-                        all.iter()
-                            .filter(|stated| {
-                                stated.channel == channel
-                                    && start <= stated.tick
-                                    && end.is_none_or(|end| stated.tick < end)
-                            })
-                            .map(|stated| (stated.tick, stated.value)),
+                        timeline
+                            .moments
+                            .iter()
+                            .filter(|(at, _)| start <= *at && end.is_none_or(|end| *at < end))
+                            .filter_map(|(at, held)| Some((*at, held.determinate().flatten()?))),
                     );
                 let (tick, first) = values
                     .next()

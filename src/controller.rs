@@ -464,9 +464,10 @@ impl Take {
     /// The Controllers of a passage: what each channel holds when it begins, and
     /// where the passage states another.
     ///
-    /// The starting reading is what the first Tick leaves in force. Statements
-    /// at that Tick still belong to the passage and count towards its extremes.
-    /// See #118. Requires a shared channel space (#138).
+    /// The starting reading is what the first Tick leaves in force. The
+    /// extremes are the values the timeline holds from that Tick on: a value
+    /// overwritten at its own Tick holds for no time and is none (#166).
+    /// Requires a shared channel space (#138).
     pub fn controllers_in(&self, bars: Option<BarRange>) -> Result<Controllers> {
         self.require_shared_timeline()?;
         // Whole-Take queries have no upper endpoint; every Tick is valid. #80.
@@ -516,14 +517,13 @@ impl Take {
                         .map(|value| (start, value))
                         .into_iter()
                         .chain(
-                            all.iter()
-                                .filter(|stated| {
-                                    stated.channel == channel
-                                        && stated.controller == controller
-                                        && start <= stated.tick
-                                        && end.is_none_or(|end| stated.tick < end)
-                                })
-                                .map(|stated| (stated.tick, stated.value)),
+                            reading
+                                .moments
+                                .iter()
+                                .filter(|(at, _)| start <= *at && end.is_none_or(|end| *at < end))
+                                .filter_map(|(at, held)| {
+                                    Some((*at, held.determinate().flatten().flatten()?))
+                                }),
                         );
                     // A reset in force from the passage's start, and nothing
                     // stated inside it, leaves no value to have an extreme.

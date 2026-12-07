@@ -128,16 +128,16 @@ fn the_first_tick_counts_a_damper_excursion_and_collapses_restated_values_for_re
                 .iter()
                 .find(|state| state["channel"] == 7 && state["controller"] == 64)
                 .unwrap();
-            let expected_lowest = if name == "dip" { 0 } else { 119 };
+            // The 0 is overwritten at its own Tick, so it holds for no time
+            // and is no extreme (#166).
+            let expected_at = if window == "26:27" { 96000 } else { 99840 };
             assert_eq!(
                 damper["lowest"],
-                json!({"kind":"complete","value":expected_lowest,"at":99840}),
+                json!({"kind":"complete","value":119,"at":expected_at}),
                 "{name}, Bars {window}"
             );
             let human = common::human_output(&["inspect", path, "--bars", window]);
-            if name == "dip" {
-                assert!(human.contains("lowest 0 at bar 27 beat 1"), "{human}");
-            }
+            assert!(!human.contains("lowest 0 at"), "{human}");
             if window == "27:27" {
                 assert_eq!(damper["value"], json!({"kind":"determinate","value":119}));
                 let opening: Vec<_> = listing["stated_controllers"]
@@ -187,9 +187,10 @@ fn the_first_tick_counts_a_bend_before_the_continuing_reading() {
         listing["bends"][0]["value"],
         json!({"kind":"determinate","value":1000})
     );
+    // The -4000 is overwritten at its own Tick and holds for no time (#166).
     assert_eq!(
         listing["bends"][0]["extremes"],
-        json!({"kind":"complete","furthest_down":-4000,"furthest_down_at":1920,"furthest_up":1000,"furthest_up_at":1920}),
+        json!({"kind":"complete","furthest_down":1000,"furthest_down_at":1920,"furthest_up":1000,"furthest_up_at":1920}),
     );
     assert_eq!(listing["stated_bends"].as_array().unwrap().len(), 2);
     assert!(common::human_output(&["inspect", path, "--bars", "2:2"])
