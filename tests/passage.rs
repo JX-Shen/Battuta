@@ -2091,6 +2091,70 @@ fn play_and_render_carry_the_release_and_disclose_the_omitted_restrike() {
     }
 }
 
+/// #162: a key the damper still sustains is a held key for a restrike (#136).
+#[test]
+fn an_omitted_restrike_of_a_key_a_pedal_sustains_is_disclosed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pedal.mid");
+    let fake = fake_fluidsynth(dir.path());
+    std::fs::write(&fake.renders, common::wave(&[0; 4])).unwrap();
+    let rig = common::fake_soundfont(&dir.path().join("rig.sf2"));
+    let first = [common::strike(100, 60), common::release(400, 60)];
+    let pedal = |down, up| {
+        [
+            common::control_change(down, 64, 127),
+            common::control_change(up, 64, 0),
+        ]
+    };
+    let restrike = |channel| {
+        [
+            common::strike_on(channel, 1200, 60),
+            common::release_on(channel, 1400, 60),
+        ]
+    };
+    let overlap = serde_json::json!([{
+        "event": "strike", "tick": 1200,
+        "kept_note": "t1:c0:p60:s100:n0", "omitted_note": "t1:c0:p60:s1200:n0",
+    }]);
+    for (events, expected) in [
+        (
+            [&first[..], &pedal(50, 1500)[..], &restrike(0)[..]].concat(),
+            Some(overlap),
+        ),
+        // The pedal is up before the restrike.
+        (
+            [&first[..], &pedal(50, 1100)[..], &restrike(0)[..]].concat(),
+            None,
+        ),
+        // No pedal.
+        ([&first[..], &restrike(0)[..]].concat(), None),
+        // Another channel.
+        (
+            [&first[..], &pedal(50, 1500)[..], &restrike(1)[..]].concat(),
+            None,
+        ),
+    ] {
+        passage_case(&path, &[events]);
+        let output = mid()
+            .args(["render"])
+            .arg(&path)
+            .args(["--bars", "1:1", "--rig"])
+            .arg(&rig)
+            .arg("--json")
+            .arg("-o")
+            .arg(dir.path().join("excerpt.wav"))
+            .env("PATH", &fake.dir)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        match expected {
+            Some(expected) => assert_eq!(json["passage_note_overlaps"], expected),
+            None => assert!(json.get("passage_note_overlaps").is_none(), "{json}"),
+        }
+    }
+}
+
 #[test]
 fn a_passage_checks_tuning_values_only_where_targets_overlap() {
     const FLAT: [u8; 20] = [

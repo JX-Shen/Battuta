@@ -1092,6 +1092,103 @@ fn held_in_preserves_an_unordered_damper_and_release() {
     );
 }
 
+/// A 4/4 Take at 480 PPQ, so that Bar 2 opens at Tick 1920: a conductor track,
+/// then each given track as written.
+fn held_take(path: &std::path::Path, tracks: &[Vec<(u32, midly::TrackEventKind<'static>)>]) {
+    let end = 3840;
+    let timed = |mut events: Vec<(u32, midly::TrackEventKind<'static>)>| {
+        events.sort_by_key(|(tick, _)| *tick);
+        events.push((
+            end,
+            midly::TrackEventKind::Meta(midly::MetaMessage::EndOfTrack),
+        ));
+        let mut previous = 0;
+        events
+            .into_iter()
+            .map(|(tick, kind)| {
+                let delta = (tick - previous).into();
+                previous = tick;
+                midly::TrackEvent { delta, kind }
+            })
+            .collect::<Vec<_>>()
+    };
+    let conductor = vec![(
+        0,
+        midly::TrackEventKind::Meta(midly::MetaMessage::TimeSignature(4, 2, 24, 8)),
+    )];
+    midly::Smf {
+        header: midly::Header::new(midly::Format::Parallel, midly::Timing::Metrical(480.into())),
+        tracks: std::iter::once(conductor)
+            .chain(tracks.iter().cloned())
+            .map(timed)
+            .collect(),
+    }
+    .save(path)
+    .unwrap();
+}
+
+/// #162: a receiver reads the channel's key, so a strike on a key another voice
+/// holds leaves it to the receiver which voice goes on sounding.
+#[test]
+fn held_in_leaves_a_restruck_key_to_the_receiver() {
+    use serde_json::{json, Value};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("key.mid");
+    let held = |tracks: &[Vec<_>]| -> Value {
+        held_take(&path, tracks);
+        serde_json::from_str(&common::json_output(&[
+            "inspect",
+            path.to_str().unwrap(),
+            "--bars",
+            "2:2",
+            "--json",
+        ]))
+        .unwrap()
+    };
+    let note = |channel, start, end| {
+        vec![
+            common::strike_on(channel, start, 60),
+            common::release_on(channel, end, 60),
+        ]
+    };
+
+    // A release on another track can end the voice that was struck on a held key.
+    let flute = held(&[note(0, 1000, 2800), note(0, 500, 1500)]);
+    assert_eq!(flute["held_in"], 0);
+    assert_eq!(
+        flute["held_in_indeterminate"],
+        json!(["t1:c0:p60:s1000:n0"])
+    );
+    let said = common::human_output(&["inspect", path.to_str().unwrap(), "--bars", "2:2"]);
+    assert!(
+        said.contains("may still be sounding: t1:c0:p60:s1000:n0"),
+        "{said}"
+    );
+
+    // A restrike on a held key, on one track: both voices are the receiver's.
+    let one_track = held(&[[note(0, 500, 2800), note(0, 1000, 3000)].concat()]);
+    assert_eq!(one_track["held_in"], 0);
+    assert_eq!(
+        one_track["held_in_indeterminate"],
+        json!(["t1:c0:p60:s500:n0", "t1:c0:p60:s1000:n0"])
+    );
+
+    // Controls: another channel, no other strike, a key that was up, and a
+    // release at the Tick of the next strike on one track.
+    for (tracks, count) in [
+        (vec![note(0, 1000, 2800), note(1, 500, 1500)], 1),
+        (vec![note(0, 1000, 2800)], 1),
+        (vec![note(0, 1000, 2800), note(0, 100, 800)], 1),
+        (vec![[note(0, 500, 1000), note(0, 1000, 2800)].concat()], 1),
+        (vec![[note(0, 500, 2800), note(1, 1000, 3000)].concat()], 2),
+    ] {
+        let report = held(&tracks);
+        assert_eq!(report["held_in"], count, "{tracks:?}");
+        assert!(report["held_in_indeterminate"].is_null(), "{tracks:?}");
+    }
+}
+
 // #80: the large absolute Tick is reached with legal 28-bit MIDI deltas.
 fn state_at_tick(
     dir: &std::path::Path,

@@ -96,6 +96,23 @@ pub(super) fn sounding_end<'note>(
     start: u32,
     take_end: u32,
 ) -> (Option<u32>, Option<&'note Note>) {
+    let mut closing = None;
+    for (note, end) in voice_ends(tracks, notes, selection, start) {
+        let Some(end) = end else {
+            return (Some(take_end), Some(note));
+        };
+        closing = closing.max(Some(end));
+    }
+    (closing, None)
+}
+
+/// Where each kept note's voice stops, `None` where nothing in the Take stops it.
+pub(super) fn voice_ends<'note>(
+    tracks: &[Vec<TrackEvent<'_>>],
+    notes: &[&'note Note],
+    selection: &[NoteSelection],
+    start: u32,
+) -> Vec<(&'note Note, Option<u32>)> {
     let timelines = voice_timelines(
         tracks,
         notes.iter().map(|note| note.channel),
@@ -103,25 +120,27 @@ pub(super) fn sounding_end<'note>(
         // An independent release can determine the end of the tail that carries it (#136).
         |track, index, tick| tick >= start && selection[track].is_unpaired_release(index),
     );
-    let mut closing = None;
-    for note in notes {
-        let release = note.start + note.duration;
-        let channel = &timelines[usize::from(note.channel)];
-        let end = if channel.engaged {
-            let Some(end) = replay_voice(note, channel.events.iter().copied(), None).stopped_at
-            else {
-                return (Some(take_end), Some(note));
+    notes
+        .iter()
+        .map(|&note| {
+            let release = note.start + note.duration;
+            let channel = &timelines[usize::from(note.channel)];
+            let end = if channel.engaged {
+                replay_voice(note, channel.events.iter().copied(), None)
+                    .stopped_at
+                    .map(|end| end.max(release))
+            } else {
+                Some(release)
             };
-            end.max(release)
-        } else {
-            release
-        };
-        closing = closing.max(Some(end));
-    }
-    (closing, None)
+            (note, end)
+        })
+        .collect()
 }
 
 /// Read earlier strikes at the passage boundary with the same voice model (#137).
+///
+/// A strike on a key another voice holds leaves the receiver to say which
+/// voice goes on, so either is listed and not counted (#98, #133, #162).
 pub(crate) fn sounding_at(tracks: &[Vec<TrackEvent<'_>>], notes: &[Note], tick: u32) -> HeldVoices {
     let earlier = notes.iter().filter(|note| note.start < tick);
     let releases = paired_releases(notes);
@@ -131,23 +150,55 @@ pub(crate) fn sounding_at(tracks: &[Vec<TrackEvent<'_>>], notes: &[Note], tick: 
         Some(tick),
         |track, index, _| !releases.contains(&(track, index)),
     );
+    let mut keys: BTreeMap<(u8, u8), Vec<&Note>> = BTreeMap::new();
+    for note in notes.iter().filter(|note| note.start <= tick) {
+        keys.entry((note.channel, note.pitch))
+            .or_default()
+            .push(note);
+    }
+    let history = |note: &Note| {
+        let events = &timelines[usize::from(note.channel)].events;
+        replay_voice(note, events.iter().copied(), Some(tick))
+    };
     let mut held = HeldVoices::default();
     for note in earlier {
-        let events = &timelines[usize::from(note.channel)].events;
-        if events.is_empty() {
-            held.sounding += usize::from(note.start + note.duration > tick);
+        let voice = history(note);
+        if voice.stopped_at.is_some() {
             continue;
         }
-        let voice = replay_voice(note, events.iter().copied(), Some(tick));
-        if voice.stopped_at.is_none() {
-            if voice.could_have_stopped {
-                held.indeterminate.push(note.id.clone());
-            } else {
-                held.sounding += 1;
-            }
+        let restruck = keys[&(note.channel, note.pitch)]
+            .iter()
+            .any(|&other| other.id != note.id && restruck(note, other, history(other).stopped_at));
+        if voice.could_have_stopped || restruck {
+            held.indeterminate.push(note.id.clone());
+        } else {
+            held.sounding += 1;
         }
     }
     held
+}
+
+/// Whether one of two notes on a key was struck while the other still sounded.
+/// `open` has not stopped by the opening; `other_end` is where `other` stopped,
+/// if it did. A release and a strike at one Tick are ordered only on one track.
+fn restruck(open: &Note, other: &Note, other_end: Option<u32>) -> bool {
+    let while_sounding = |earlier: &Note, end: Option<u32>, later: &Note| {
+        let same_track = earlier.track == later.track;
+        let first = if same_track {
+            earlier.on_event < later.on_event
+        } else {
+            earlier.start <= later.start
+        };
+        first
+            && end.is_none_or(|end| {
+                later.start < end
+                    || (later.start == end
+                        && same_track
+                        && end == earlier.start + earlier.duration
+                        && later.on_event < earlier.off_event)
+            })
+    };
+    while_sounding(open, None, other) || while_sounding(other, other_end, open)
 }
 
 /// Notes whose sustain is ended by a damper lift followed by a re-press on

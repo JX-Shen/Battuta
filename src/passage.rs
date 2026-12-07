@@ -181,7 +181,11 @@ impl Take {
         let take = Take::from_smf(&smf)?;
         Ok(PreparedPassage {
             take,
-            note_overlaps: omitted_strikes(&all_notes, &kept, window),
+            note_overlaps: omitted_strikes(
+                &all_notes,
+                pedal_tail::voice_ends(&source.tracks, &kept, &notes, span.start),
+                window,
+            ),
             selection_end,
         })
     }
@@ -189,15 +193,15 @@ impl Take {
 
 fn omitted_strikes(
     all_notes: &[Note],
-    kept: &[&Note],
+    kept: Vec<(&Note, Option<u32>)>,
     window: PassageWindow,
 ) -> Vec<PassageNoteOverlap> {
     let mut by_pitch: BTreeMap<_, Vec<_>> = BTreeMap::new();
-    for &note in kept {
+    for (note, sounds_until) in kept {
         by_pitch
             .entry((note.channel, note.pitch))
             .or_default()
-            .push(note);
+            .push((note, sounds_until));
     }
     let mut overlaps = Vec::new();
     for omitted in all_notes
@@ -208,13 +212,17 @@ fn omitted_strikes(
         let Some(notes) = by_pitch.get(&(omitted.channel, omitted.pitch)) else {
             continue;
         };
-        for &kept in notes {
-            let end = kept.start + kept.duration;
-            let overlaps_kept = if kept.track == omitted.track {
-                let strike = (tick, omitted.on_event);
-                (kept.start, kept.on_event) < strike && strike < (end, kept.off_event)
-            } else {
-                kept.start <= tick && tick <= end
+        for &(kept, sounds_until) in notes {
+            let written = kept.start + kept.duration;
+            // A pedal that sustains the key past its written release is a held key too (#162).
+            let overlaps_kept = match sounds_until {
+                None => kept.start <= tick,
+                Some(end) if end > written => kept.start <= tick && tick < end,
+                _ if kept.track == omitted.track => {
+                    let strike = (tick, omitted.on_event);
+                    (kept.start, kept.on_event) < strike && strike < (written, kept.off_event)
+                }
+                _ => kept.start <= tick && tick <= written,
             };
             if overlaps_kept {
                 overlaps.push(PassageNoteOverlap {
