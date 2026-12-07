@@ -1111,3 +1111,86 @@ fn a_tuning_program_restated_after_a_bank_selection_is_disclosed_in_place() {
     assert_eq!(comparison["parameters"], json!([]));
     assert_eq!(comparison["not_compared"], json!([]));
 }
+
+/// The fixture's channel 2 range, then 99 cents at Tick 69 and the range
+/// selected again at Tick 400, with `extra` (controller, Tick, value) added (#161).
+fn welcome_range(path: &Path, extra: &[(u8, u32, u8)]) {
+    fixture_track(path, WELCOME, 1, |events| {
+        let write = |controller: u8, value: u8| TrackEventKind::Midi {
+            channel: u4::new(2),
+            message: MidiMessage::Controller {
+                controller: u7::new(controller),
+                value: u7::new(value),
+            },
+        };
+        events.push((69, write(38, 99)));
+        events.push((400, write(101, 0)));
+        events.push((400, write(100, 0)));
+        for &(controller, tick, value) in extra {
+            events.push((tick, write(controller, value)));
+        }
+    });
+}
+
+#[test]
+fn welcome_range_restated_by_one_half_after_reselection_is_not_determined() {
+    let dir = tempfile::tempdir().unwrap();
+    let common = dir.path().join("common.mid");
+    welcome_range(&common, &[]);
+    let range = json!({"kind": "rpn", "msb": 0, "lsb": 0});
+    for (name, write, known) in [
+        ("msb.mid", (6, 401, 12), json!({"msb": 12, "lsb": null})),
+        ("lsb.mid", (38, 401, 99), json!({"msb": null, "lsb": 99})),
+    ] {
+        let take = dir.path().join(name);
+        welcome_range(&take, &[write]);
+        let comparison = diff(&common, &take);
+        assert_eq!(
+            comparison["parameters"],
+            json!([{
+                "channel": 2, "parameter": range,
+                "from": 401, "until": null,
+                "before": {"msb": 12, "lsb": 99},
+                "after": {"kind": "undeterminable", "known": known}
+            }]),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn welcome_range_stated_whole_after_reselection_is_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let common = dir.path().join("common.mid");
+    welcome_range(&common, &[]);
+    for (name, extra) in [
+        ("both.mid", vec![(6, 401, 12), (38, 401, 99)]),
+        ("early.mid", vec![(6, 399, 12)]),
+    ] {
+        let take = dir.path().join(name);
+        welcome_range(&take, &extra);
+        let comparison = diff(&common, &take);
+        assert_eq!(comparison["parameters"], json!([]), "{name}");
+        assert_eq!(comparison["not_compared"], json!([]), "{name}");
+    }
+}
+
+#[test]
+fn welcome_range_halves_split_across_ticks_are_not_determined_until_both_are_stated() {
+    let dir = tempfile::tempdir().unwrap();
+    let common = dir.path().join("common.mid");
+    welcome_range(&common, &[]);
+    let split = dir.path().join("split.mid");
+    welcome_range(&split, &[(6, 401, 12), (38, 402, 99)]);
+    let comparison = diff(&common, &split);
+    assert_eq!(
+        comparison["parameters"],
+        json!([{
+            "channel": 2, "parameter": {"kind": "rpn", "msb": 0, "lsb": 0},
+            "from": 401, "until": 402,
+            "before": {"msb": 12, "lsb": 99},
+            "after": {"kind": "undeterminable", "known": {"msb": 12, "lsb": null}}
+        }])
+    );
+    assert_eq!(comparison["not_compared"], json!([]));
+}
