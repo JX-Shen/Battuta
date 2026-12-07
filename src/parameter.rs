@@ -91,13 +91,16 @@ enum Byte {
     Unstated,
     Known(u8),
     Undeterminable,
+    /// The parameter was selected again and a Data Entry wrote the other
+    /// byte. What the receiver keeps in this one is its own (#161).
+    NotRestated,
 }
 
 impl Byte {
     fn known(self) -> Option<u8> {
         match self {
             Self::Known(value) => Some(value),
-            Self::Unstated | Self::Undeterminable => None,
+            Self::Unstated | Self::Undeterminable | Self::NotRestated => None,
         }
     }
 }
@@ -118,7 +121,7 @@ impl Value {
     }
 
     fn reading(self) -> ParameterReading {
-        if self.0.contains(&Byte::Undeterminable) {
+        if self.0.contains(&Byte::Undeterminable) || self.0.contains(&Byte::NotRestated) {
             ParameterReading::Undeterminable {
                 known: self.known(),
             }
@@ -189,6 +192,17 @@ impl Operation {
 pub(crate) fn is_parameter_controller(controller: u8) -> bool {
     matches!(Operation::read(controller, 0), Some(operation) if operation != Operation::ResetSelection)
 }
+
+const TUNING_PROGRAM: Parameter = Parameter {
+    kind: ParameterKind::Rpn,
+    msb: 0,
+    lsb: 3,
+};
+const TUNING_BANK: Parameter = Parameter {
+    kind: ParameterKind::Rpn,
+    msb: 0,
+    lsb: 4,
+};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Active {
@@ -330,6 +344,11 @@ fn adjust(parameter: Parameter, value: &mut Value, step: i16) -> bool {
 struct Channel {
     selection: Selection,
     values: BTreeMap<Parameter, Value>,
+    /// A selection has been written since the last Data Entry to a selected
+    /// parameter (#161).
+    reselected: bool,
+    /// The tuning bank changed since the last tuning Program Data Entry (#161).
+    bank_changed: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -343,6 +362,8 @@ pub(crate) enum Effect {
 struct Outcome {
     target: ParameterTarget,
     covered: bool,
+    /// Not covered only until the entry's companion byte is stated (#161).
+    partial: bool,
     unranked: bool,
     effect: Option<Effect>,
 }
@@ -352,6 +373,7 @@ impl Outcome {
         Self {
             target,
             covered: false,
+            partial: false,
             unranked,
             effect: None,
         }
@@ -376,29 +398,55 @@ impl Channel {
         match operation {
             Operation::Select { kind, part, value } => {
                 self.selection.select(kind, part, value);
+                self.reselected = true;
                 return None;
             }
             Operation::ResetSelection => {
                 self.selection.reset();
+                self.reselected = true;
                 return None;
             }
             Operation::SystemOn => {
                 self.selection.reset();
                 self.end_written_values();
+                self.reselected = true;
+                self.bank_changed = false;
                 return None;
             }
             _ => {}
         }
         let target = self.selection.target();
+        let mut partial = false;
         let (covered, effect) = match target {
             ParameterTarget::Selected { parameter } => {
+                let reselected = std::mem::take(&mut self.reselected);
                 let current = self.values.entry(parameter).or_default();
                 match operation {
                     Operation::Entry { part, value } => {
-                        if part == 0 || !parameter.msb_only() {
+                        let mut covered = true;
+                        if parameter.msb_only() {
+                            if part == 0 {
+                                if parameter == TUNING_BANK && current.0[0] != Byte::Known(value) {
+                                    self.bank_changed = true;
+                                }
+                                current.0[0] = Byte::Known(value);
+                                if parameter == TUNING_PROGRAM {
+                                    covered = !std::mem::take(&mut self.bank_changed);
+                                }
+                            }
+                        } else {
+                            if reselected {
+                                for byte in &mut current.0 {
+                                    if matches!(*byte, Byte::Known(_)) {
+                                        *byte = Byte::NotRestated;
+                                    }
+                                }
+                            }
                             current.0[part] = Byte::Known(value);
+                            partial = current.0.contains(&Byte::NotRestated);
+                            covered = !partial;
                         }
-                        (true, Some(Effect::Entry(parameter)))
+                        (covered, Some(Effect::Entry(parameter)))
                     }
                     Operation::Adjust { step } => {
                         let covered = adjust(parameter, current, step);
@@ -432,6 +480,7 @@ impl Channel {
         Some(Outcome {
             target,
             covered,
+            partial,
             unranked: self.selection.target_is_unranked(),
             effect,
         })
@@ -489,6 +538,8 @@ impl Channel {
     }
 
     fn meet(&mut self, other: &Self, conflicts: &mut BTreeSet<Parameter>) {
+        self.reselected |= other.reselected;
+        self.bank_changed |= other.bank_changed;
         if self.selection.current != other.selection.current {
             self.selection.current = Active::Unranked;
         }
@@ -588,6 +639,7 @@ impl Orders {
                     prior.unranked = true;
                 }
                 prior.covered &= outcome.covered;
+                prior.partial |= outcome.partial;
                 prior.unranked |= outcome.unranked;
                 if prior.effect != outcome.effect {
                     prior.effect = None;
@@ -606,6 +658,8 @@ pub(crate) struct Analysis {
     values: BTreeMap<Address, Vec<(u32, Value)>>,
     outcomes: BTreeMap<Source, Outcome>,
     covered: BTreeSet<Source>,
+    /// Entries uncovered until the companion byte of their parameter is stated.
+    awaiting: BTreeMap<Address, Vec<Source>>,
     unranked: BTreeSet<Source>,
     unresolved_channels: BTreeSet<u8>,
 }
@@ -789,6 +843,18 @@ impl Analysis {
             self.unranked.insert(source);
         } else if outcome.covered {
             self.covered.insert(source);
+        }
+        if let ParameterTarget::Selected { parameter } = outcome.target {
+            let address = (channel, parameter);
+            if outcome.partial {
+                self.awaiting.entry(address).or_default().push(source);
+            } else if outcome.covered {
+                for source in self.awaiting.remove(&address).into_iter().flatten() {
+                    if !self.unranked.contains(&source) {
+                        self.covered.insert(source);
+                    }
+                }
+            }
         }
     }
 

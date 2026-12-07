@@ -997,3 +997,117 @@ fn many_tracks_can_agree_on_one_selection_before_the_data_arrives() {
         })
     );
 }
+
+/// Pitch-bend range as 12 semitones and 99 cents, selected again at Tick 400,
+/// with `after` written to the Take (#161).
+fn reselected_range(
+    dir: &Path,
+    name: &str,
+    before_reselect: &[(u8, u8)],
+    after_reselect: &[(u8, u8)],
+) -> std::path::PathBuf {
+    use common::{build_state_tracks, control_change, release, strike};
+    let mut events = vec![control_change(0, 101, 0), control_change(0, 100, 0)];
+    events.extend([control_change(10, 6, 12), control_change(11, 38, 99)]);
+    events.extend(
+        before_reselect
+            .iter()
+            .map(|&(controller, value)| control_change(300, controller, value)),
+    );
+    events.extend([control_change(400, 101, 0), control_change(400, 100, 0)]);
+    events.extend(
+        after_reselect
+            .iter()
+            .map(|&(controller, value)| control_change(401, controller, value)),
+    );
+    events.extend([strike(600, 60), release(1080, 60)]);
+    build_state_tracks(&dir.join(name), &[events])
+}
+
+#[test]
+fn a_half_restated_after_reselection_leaves_the_other_half_not_determined() {
+    let dir = tempfile::tempdir().unwrap();
+    let common = reselected_range(dir.path(), "common.mid", &[], &[]);
+    for (name, write, known) in [
+        ("msb.mid", (6, 12), json!({"msb": 12, "lsb": null})),
+        ("lsb.mid", (38, 99), json!({"msb": null, "lsb": 99})),
+    ] {
+        let take = reselected_range(dir.path(), name, &[], &[write]);
+        let comparison = diff(&common, &take);
+        assert_eq!(
+            comparison["parameters"],
+            json!([{
+                "channel": 0, "parameter": {"kind": "rpn", "msb": 0, "lsb": 0},
+                "from": 401, "until": null,
+                "before": {"msb": 12, "lsb": 99},
+                "after": {"kind": "undeterminable", "known": known}
+            }]),
+            "{name}"
+        );
+        assert_eq!(comparison["controllers"], json!([]));
+        // The half the file wrote is not counted as covered.
+        assert_eq!(
+            comparison["not_compared"][0]["locations"][0]["tick"], 401,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_parameter_stated_whole_keeps_its_result_after_reselection() {
+    let dir = tempfile::tempdir().unwrap();
+    let common = reselected_range(dir.path(), "common.mid", &[], &[]);
+    for (name, before, after) in [
+        // both halves after the reselection, restating the same values
+        ("both.mid", &[][..], &[(6, 12), (38, 99)][..]),
+        // the MSB written before the reselection, nothing after
+        ("early.mid", &[(6, 12)][..], &[][..]),
+    ] {
+        let take = reselected_range(dir.path(), name, before, after);
+        let comparison = diff(&common, &take);
+        assert_eq!(comparison["parameters"], json!([]), "{name}");
+        assert_eq!(comparison["not_compared"], json!([]), "{name}");
+    }
+}
+
+/// Tuning Program 0 under tuning bank 0, then bank 1 selected at Tick 300 and
+/// the program selector returned to at Tick 310, with `extra` written (#161).
+fn tuning_banks(dir: &Path, name: &str, extra: Option<u32>) -> std::path::PathBuf {
+    use common::{build_state_tracks, control_change, release, strike};
+    let mut events = vec![
+        control_change(100, 101, 0),
+        control_change(100, 100, 4),
+        control_change(101, 6, 0),
+        control_change(110, 100, 3),
+        control_change(111, 6, 0),
+        control_change(300, 100, 4),
+        control_change(301, 6, 1),
+        control_change(310, 100, 3),
+        strike(600, 60),
+        release(1080, 60),
+    ];
+    if let Some(tick) = extra {
+        events.push(control_change(tick, 6, 0));
+    }
+    events.sort_by_key(|(tick, _)| *tick);
+    build_state_tracks(&dir.join(name), &[events])
+}
+
+#[test]
+fn a_tuning_program_restated_after_a_bank_selection_is_disclosed_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let common = tuning_banks(dir.path(), "common.mid", None);
+
+    let after_bank = tuning_banks(dir.path(), "after-bank.mid", Some(500));
+    let comparison = diff(&common, &after_bank);
+    assert_eq!(comparison["parameters"], json!([]));
+    let not_compared = comparison["not_compared"].as_array().unwrap();
+    assert_eq!(not_compared.len(), 1, "{comparison}");
+    assert_eq!(not_compared[0]["kind"], "message_context");
+    assert_eq!(not_compared[0]["locations"][0]["tick"], 500);
+
+    let before_bank = tuning_banks(dir.path(), "before-bank.mid", Some(200));
+    let comparison = diff(&common, &before_bank);
+    assert_eq!(comparison["parameters"], json!([]));
+    assert_eq!(comparison["not_compared"], json!([]));
+}
