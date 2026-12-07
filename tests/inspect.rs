@@ -1174,11 +1174,29 @@ fn held_in_leaves_a_restruck_key_to_the_receiver() {
         json!(["t1:c0:p60:s500:n0", "t1:c0:p60:s1000:n0"])
     );
 
-    // Controls: another channel, no other strike, a key that was up, and a
-    // release at the Tick of the next strike on one track.
+    // A release on another track at the Tick of the strike is unranked, so the
+    // surviving voice is the receiver's, and so is a strike at the opening Tick.
+    for (tracks, voice) in [
+        (vec![note(0, 1000, 2800), note(0, 500, 1000)], "s1000"),
+        (vec![note(0, 500, 2800), note(0, 1920, 2400)], "s500"),
+    ] {
+        let report = held(&tracks);
+        assert_eq!(report["held_in"], 0, "{tracks:?}");
+        assert_eq!(
+            report["held_in_indeterminate"],
+            json!([format!("t1:c0:p60:{voice}:n0")]),
+            "{tracks:?}"
+        );
+    }
+
+    // Controls: another channel, the earlier note deleted, a key that was up, a
+    // strike one Tick after the other track's release or after the opening, and
+    // a release at the Tick of the next strike on one track.
     for (tracks, count) in [
         (vec![note(0, 1000, 2800), note(1, 500, 1500)], 1),
         (vec![note(0, 1000, 2800)], 1),
+        (vec![note(0, 1001, 2800), note(0, 500, 1000)], 1),
+        (vec![note(0, 500, 2800), note(0, 1921, 2400)], 1),
         (vec![note(0, 1000, 2800), note(0, 100, 800)], 1),
         (vec![[note(0, 500, 1000), note(0, 1000, 2800)].concat()], 1),
         (vec![[note(0, 500, 2800), note(1, 1000, 3000)].concat()], 2),

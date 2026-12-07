@@ -183,7 +183,8 @@ impl Take {
             take,
             note_overlaps: omitted_strikes(
                 &all_notes,
-                pedal_tail::voice_ends(&source.tracks, &kept, &notes, span.start),
+                &kept,
+                pedal_tail::kept_voices(&source.tracks, &kept, &notes, span.start),
                 window,
             ),
             selection_end,
@@ -193,15 +194,16 @@ impl Take {
 
 fn omitted_strikes(
     all_notes: &[Note],
-    kept: Vec<(&Note, Option<u32>)>,
+    kept: &[&Note],
+    voices: pedal_tail::KeptVoices,
     window: PassageWindow,
 ) -> Vec<PassageNoteOverlap> {
     let mut by_pitch: BTreeMap<_, Vec<_>> = BTreeMap::new();
-    for (note, sounds_until) in kept {
+    for &note in kept {
         by_pitch
             .entry((note.channel, note.pitch))
             .or_default()
-            .push((note, sounds_until));
+            .push(note);
     }
     let mut overlaps = Vec::new();
     for omitted in all_notes
@@ -212,17 +214,16 @@ fn omitted_strikes(
         let Some(notes) = by_pitch.get(&(omitted.channel, omitted.pitch)) else {
             continue;
         };
-        for &(kept, sounds_until) in notes {
+        for &kept in notes {
             let written = kept.start + kept.duration;
-            // The key is held until the voice stops, not until the written release (#162).
-            let overlaps_kept = match sounds_until {
-                None => kept.start <= tick,
-                Some(end) if end > written => kept.start <= tick && tick < end,
-                _ if kept.track == omitted.track => {
-                    let strike = (tick, omitted.on_event);
-                    (kept.start, kept.on_event) < strike && strike < (written, kept.off_event)
-                }
-                _ => kept.start <= tick && tick <= written,
+            // A pedal holds the key until the voice stops, not until the release (#162).
+            let overlaps_kept = if voices.engaged(kept.channel) {
+                voices.sounds_at(kept, (tick, omitted.track, omitted.on_event))
+            } else if kept.track == omitted.track {
+                let strike = (tick, omitted.on_event);
+                (kept.start, kept.on_event) < strike && strike < (written, kept.off_event)
+            } else {
+                kept.start <= tick && tick <= written
             };
             if overlaps_kept {
                 overlaps.push(PassageNoteOverlap {

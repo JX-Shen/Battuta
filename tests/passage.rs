@@ -2116,25 +2116,57 @@ fn an_omitted_restrike_of_a_key_a_pedal_sustains_is_disclosed() {
         "event": "strike", "tick": 1200,
         "kept_note": "t1:c0:p60:s100:n0", "omitted_note": "t1:c0:p60:s1200:n0",
     }]);
-    for (events, expected) in [
+    let lift = |tick| common::control_change(tick, 64, 0);
+    let down = common::control_change(50, 64, 127);
+    for (tracks, expected) in [
         (
-            [&first[..], &pedal(50, 1500)[..], &restrike(0)[..]].concat(),
-            Some(overlap),
+            vec![[&first[..], &pedal(50, 1500)[..], &restrike(0)[..]].concat()],
+            Some(overlap.clone()),
         ),
         // The pedal is up before the restrike.
         (
-            [&first[..], &pedal(50, 1100)[..], &restrike(0)[..]].concat(),
+            vec![[&first[..], &pedal(50, 1100)[..], &restrike(0)[..]].concat()],
             None,
         ),
         // No pedal.
-        ([&first[..], &restrike(0)[..]].concat(), None),
+        (vec![[&first[..], &restrike(0)[..]].concat()], None),
         // Another channel.
         (
-            [&first[..], &pedal(50, 1500)[..], &restrike(1)[..]].concat(),
+            vec![[&first[..], &pedal(50, 1500)[..], &restrike(1)[..]].concat()],
+            None,
+        ),
+        // One track, one Tick: the lift written first has ended the voice.
+        (
+            vec![[&first[..], &[down, lift(1200)][..], &restrike(0)[..]].concat()],
+            None,
+        ),
+        // The lift written after the restrike has not.
+        (
+            vec![[&first[..], &[down][..], &restrike(0)[..], &[lift(1200)][..]].concat()],
+            Some(overlap.clone()),
+        ),
+        // Another track's lift at that Tick is unranked against the restrike.
+        (
+            vec![
+                [&first[..], &restrike(0)[..]].concat(),
+                vec![down, lift(1200)],
+            ],
+            Some(overlap),
+        ),
+        // The same layout, the restrike one Tick later.
+        (
+            vec![
+                [
+                    &first[..],
+                    &[common::strike(1201, 60), common::release(1400, 60)][..],
+                ]
+                .concat(),
+                vec![down, lift(1200)],
+            ],
             None,
         ),
     ] {
-        passage_case(&path, &[events]);
+        passage_case(&path, &tracks);
         let output = mid()
             .args(["render"])
             .arg(&path)

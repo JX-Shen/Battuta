@@ -96,9 +96,10 @@ pub(super) fn sounding_end<'note>(
     start: u32,
     take_end: u32,
 ) -> (Option<u32>, Option<&'note Note>) {
+    let voices = kept_voices(tracks, notes, selection, start);
     let mut closing = None;
-    for (note, end) in voice_ends(tracks, notes, selection, start) {
-        let Some(end) = end else {
+    for &note in notes {
+        let Some(end) = voices.end(note) else {
             return (Some(take_end), Some(note));
         };
         closing = closing.max(Some(end));
@@ -106,35 +107,66 @@ pub(super) fn sounding_end<'note>(
     (closing, None)
 }
 
-/// Where each kept note's voice stops, `None` where nothing in the Take stops it.
-pub(super) fn voice_ends<'note>(
+/// The voices of the kept notes, read through the Take's whole length.
+pub(super) struct KeptVoices([ChannelTimeline; 16]);
+
+pub(super) fn kept_voices(
     tracks: &[Vec<TrackEvent<'_>>],
-    notes: &[&'note Note],
+    notes: &[&Note],
     selection: &[NoteSelection],
     start: u32,
-) -> Vec<(&'note Note, Option<u32>)> {
-    let timelines = voice_timelines(
+) -> KeptVoices {
+    KeptVoices(voice_timelines(
         tracks,
         notes.iter().map(|note| note.channel),
         None,
         // An independent release can determine the end of the tail that carries it (#136).
         |track, index, tick| tick >= start && selection[track].is_unpaired_release(index),
-    );
-    notes
-        .iter()
-        .map(|&note| {
-            let release = note.start + note.duration;
-            let channel = &timelines[usize::from(note.channel)];
-            let end = if channel.engaged {
-                replay_voice(note, channel.events.iter().copied(), None)
-                    .stopped_at
-                    .map(|end| end.max(release))
-            } else {
-                Some(release)
-            };
-            (note, end)
-        })
-        .collect()
+    ))
+}
+
+impl KeptVoices {
+    /// Where the voice stops, `None` where nothing in the Take stops it.
+    fn end(&self, note: &Note) -> Option<u32> {
+        let channel = &self.0[usize::from(note.channel)];
+        if channel.engaged {
+            replay_voice(note, channel.events.iter().copied(), None)
+                .stopped_at
+                .map(|end| end.max(note.start + note.duration))
+        } else {
+            Some(note.start + note.duration)
+        }
+    }
+
+    /// Whether a pedal reaches this channel, so that a voice outlasts its release.
+    pub(super) fn engaged(&self, channel: u8) -> bool {
+        self.0[usize::from(channel)].engaged
+    }
+
+    /// Whether the voice can still sound at a strike's place (#162).
+    pub(super) fn sounds_at(&self, note: &Note, strike: Place) -> bool {
+        could_sound_at(note, &self.0[usize::from(note.channel)].events, strike)
+    }
+}
+
+/// Where an event sits: its Tick, its track, and its index within the track.
+pub(super) type Place = (u32, usize, usize);
+
+/// Whether a voice can still sound at a place, reading only what must come
+/// before it: earlier Ticks, and earlier events on the place's own track
+/// (ADR-0008). Another track's events at that Tick are unranked against it.
+fn could_sound_at(note: &Note, events: &[Event], (tick, track, index): Place) -> bool {
+    let before = |event_tick: u32, event_track: usize, event_index: usize| {
+        event_tick < tick || (event_tick == tick && event_track == track && event_index < index)
+    };
+    before(note.start, note.track, note.on_event)
+        && replay_events(
+            voice_events(note, events.iter().copied())
+                .filter(|event| before(event.tick, event.track, event.index)),
+            None,
+        )
+        .stopped_at
+        .is_none()
 }
 
 /// Read earlier strikes at the passage boundary with the same voice model (#137).
@@ -155,19 +187,16 @@ pub(crate) fn sounding_at(tracks: &[Vec<TrackEvent<'_>>], notes: &[Note], tick: 
             .or_default()
             .push(note);
     }
-    let history = |note: &Note| {
-        let events = &timelines[usize::from(note.channel)].events;
-        replay_voice(note, events.iter().copied(), Some(tick))
-    };
     let mut held = HeldVoices::default();
     for note in earlier {
-        let voice = history(note);
+        let events = &timelines[usize::from(note.channel)].events;
+        let voice = replay_voice(note, events.iter().copied(), Some(tick));
         if voice.stopped_at.is_some() {
             continue;
         }
         let restruck = keys[&(note.channel, note.pitch)]
             .iter()
-            .any(|&other| other.id != note.id && restruck(note, other, history(other).stopped_at));
+            .any(|&other| other.id != note.id && restruck(note, other, events));
         if voice.could_have_stopped || restruck {
             held.indeterminate.push(note.id.clone());
         } else {
@@ -177,27 +206,16 @@ pub(crate) fn sounding_at(tracks: &[Vec<TrackEvent<'_>>], notes: &[Note], tick: 
     held
 }
 
-/// Whether one of two notes on a key was struck while the other still sounded.
-/// `open` has not stopped by the opening; `other_end` is where `other` stopped,
-/// if it did. A release and a strike at one Tick are ordered only on one track.
-fn restruck(open: &Note, other: &Note, other_end: Option<u32>) -> bool {
-    let while_sounding = |earlier: &Note, end: Option<u32>, later: &Note| {
-        let same_track = earlier.track == later.track;
-        let first = if same_track {
-            earlier.on_event < later.on_event
-        } else {
-            earlier.start <= later.start
-        };
-        first
-            && end.is_none_or(|end| {
-                later.start < end
-                    || (later.start == end
-                        && same_track
-                        && end == earlier.start + earlier.duration
-                        && later.on_event < earlier.off_event)
-            })
+/// Whether one of two notes on a key was struck where the other can still
+/// sound. `open` has not stopped by the opening, so it sounds at any strike
+/// after its own; whether `other` does is read at `open`'s strike.
+fn restruck(open: &Note, other: &Note, events: &[Event]) -> bool {
+    let after_open = if open.track == other.track {
+        open.on_event < other.on_event
+    } else {
+        open.start <= other.start
     };
-    while_sounding(open, None, other) || while_sounding(other, other_end, open)
+    after_open || could_sound_at(other, events, (open.start, open.track, open.on_event))
 }
 
 /// Notes whose sustain is ended by a damper lift followed by a re-press on
@@ -519,7 +537,11 @@ fn replay_voice(
     timeline: impl Iterator<Item = Event>,
     through: Option<u32>,
 ) -> VoiceHistory {
-    let mut events = voice_events(note, timeline).peekable();
+    replay_events(voice_events(note, timeline), through)
+}
+
+fn replay_events(events: impl Iterator<Item = Event>, through: Option<u32>) -> VoiceHistory {
+    let mut events = events.peekable();
     let mut states = HashSet::from([State::default()]);
     let mut batch = Vec::new();
     let mut could_have_stopped = false;
