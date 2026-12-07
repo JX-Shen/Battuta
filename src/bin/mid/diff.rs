@@ -137,6 +137,17 @@ use std::path::PathBuf;
 /// 12, "lsb": null}}`. Context the file leaves undeterminable is disclosed in
 /// `not_compared`.
 ///
+/// `MIDI messages in context` (`message_context` in JSON) covers the Controller
+/// messages whose meaning depends on what is stated around them: Bank Select,
+/// Data Entry, Data Increment and Decrement, RPN and NRPN selection, Channel
+/// Mode messages, and controllers 84 and 88. Where one Take places such a
+/// message on another track, at another Tick, or in another written order among
+/// the messages at its Tick, the diff does not judge which later message or
+/// note it governs, and says only that the placement was not compared in
+/// context. Its detail line is `message placement differs on track N at Tick
+/// T`; the same kind also reports `parameter data is unranked` or `is
+/// undeterminable` at a Tick.
+///
 /// Same-Tick ordering is compared too, and it is a layer under both of those.
 /// A file is a sequence, so *the same Tick* means *no time between* rather than
 /// *at once*, and two Takes holding the same events at the same Ticks can still

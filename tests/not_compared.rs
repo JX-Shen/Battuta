@@ -1436,6 +1436,28 @@ fn the_help_says_some_of_the_piece_is_not_compared() {
     );
 }
 
+/// `mid diff --help` is the only place the kind "MIDI messages in context" is
+/// defined (#164), so its definition is carried by the help.
+#[test]
+fn the_help_defines_midi_messages_in_context() {
+    let out = common::mid()
+        .args(["diff", "--help"])
+        .output()
+        .expect("mid runs");
+    assert!(out.status.success());
+    let help = String::from_utf8_lossy(&out.stdout);
+    for sentence in [
+        "`MIDI messages in context` (`message_context` in JSON) covers the Controller",
+        "Mode messages, and controllers 84 and 88.",
+        "`message placement differs on track N at Tick",
+    ] {
+        assert!(
+            help.contains(sentence),
+            "the help does not define MIDI messages in context ({sentence:?}):\n{help}"
+        );
+    }
+}
+
 #[test]
 fn diff_compares_selectable_bar_grids_with_fractional_beats() {
     let dir = tempfile::tempdir().expect("temp dir");
