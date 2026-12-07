@@ -284,6 +284,21 @@ unsupported, does not read `src/` to guess the schema, is sent here and then to
 note is audibly governed by the Controller at its own Tick. Run it before a
 release that changed anything an agent is told about.
 
+**Run it with a small model, forbidden from opening the source.** A strong
+model fills a gap in the help from what it already knows, and a small one stops
+there, so the small model shows where the gap is. In 0.4.1 a Haiku run found
+two help gaps and one false summary (#166), none of which the stronger runs had
+reported. When it has to guess what an output means, that is a defect in the
+help, not in the model.
+
+**Listen before the tag, not after.** An issue that closes with a listening
+recipe gets its *Heard* line from the human before the release is tagged:
+*Audition is the ultimate test* is a release gate, not a footnote. Where the
+change sits under the mix, render the affected channel alone as well. In 0.4.1
+a change of instrument 18 dB under the mix was inaudible in the full render and
+plain on its own channel, and the comparison has to be of the change, not of
+the arrangement around it.
+
 ## Git conventions
 
 - **No `Co-Authored-By` trailer, for agents or tools.** A commit is authored by
