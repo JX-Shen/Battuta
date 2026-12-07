@@ -129,8 +129,13 @@ use std::path::PathBuf;
 /// Parameter rows name the RPN or NRPN whose value in force differs.
 /// Repeating a Data Entry for the same parameter and value adds no difference.
 /// `parameters` in JSON gives the channel, selector numbers, the span's Ticks
-/// and the written value bytes on each side. Context the file leaves
-/// undeterminable is disclosed in `not_compared`.
+/// and the written value bytes on each side. A value reads
+/// `undeterminable (known MSB 12)` where the parameter was selected again and
+/// only one of its two bytes has been stated since: whether the receiver keeps
+/// or clears the other byte is the Rig's, so `mid` names only the byte the file
+/// stated. In JSON that side is `{"kind": "undeterminable", "known": {"msb":
+/// 12, "lsb": null}}`. Context the file leaves undeterminable is disclosed in
+/// `not_compared`.
 ///
 /// Same-Tick ordering is compared too, and it is a layer under both of those.
 /// A file is a sequence, so *the same Tick* means *no time between* rather than
