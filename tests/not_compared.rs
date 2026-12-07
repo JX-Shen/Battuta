@@ -1100,23 +1100,33 @@ fn swapping_a_held_keys_release_and_strike_is_disclosed_outside_rank() {
     assert_eq!(result["changed"][0]["after"]["velocity"], 91);
 }
 
-fn damper_lift_take(path: &Path, release: u32, lift: Option<u32>, repress: u32) -> PathBuf {
+fn pedal_lift_take(
+    path: &Path,
+    pedal: u8,
+    release: u32,
+    lift: Option<u32>,
+    repress: u32,
+) -> PathBuf {
     use common::{control_change, strike};
 
     let mut events = vec![
         strike(120, 60),
-        control_change(180, 64, 127),
+        control_change(180, pedal, 127),
         common::release(release, 60),
     ];
     if let Some(lift) = lift {
-        events.push(control_change(lift, 64, 0));
+        events.push(control_change(lift, pedal, 0));
     }
     events.extend([
-        control_change(repress, 64, 127),
-        control_change(1800, 64, 0),
+        control_change(repress, pedal, 127),
+        control_change(1800, pedal, 0),
     ]);
     events.sort_by_key(|event| event.0);
     common::build_state_tracks(path, &[events])
+}
+
+fn damper_lift_take(path: &Path, release: u32, lift: Option<u32>, repress: u32) -> PathBuf {
+    pedal_lift_take(path, 64, release, lift, repress)
 }
 
 #[test]
@@ -1183,6 +1193,72 @@ fn a_same_tick_damper_lift_names_the_note_whose_sustain_it_ends() {
         "plain-restatement",
         |tracks| {
             add(tracks, 0, 960, common::control_change(960, 64, 127).1);
+        },
+    );
+    assert_eq!(
+        diff_json(before.to_str().unwrap(), &restated)["not_compared"],
+        json!([])
+    );
+}
+
+/// A constructed Take: C4 struck at 120 and latched by CC66 at 180, released at
+/// 360. The lift at 960 lets the note go, and the press after it does not
+/// bring it back (#163).
+#[test]
+fn a_same_tick_sostenuto_lift_names_the_note_it_lets_go() {
+    let dir = tempfile::tempdir().unwrap();
+    let take = |name: &str, release, lift, repress| {
+        pedal_lift_take(&dir.path().join(name), 66, release, lift, repress)
+    };
+    let before = take("restated.mid", 360, None, 960);
+    let after = take("same-tick.mid", 360, Some(960), 960);
+    let note = json!(["t0:c0:p60:s120:n0"]);
+    for (left, right, added) in [(&before, &after, true), (&after, &before, false)] {
+        let reading = diff_json(left.to_str().unwrap(), right);
+        assert_eq!(reading["controllers"], json!([]));
+        let lift = &reading["not_compared"][0];
+        assert_eq!(lift["kind"], "damper_lift");
+        assert_eq!(lift["before"], usize::from(!added));
+        assert_eq!(lift["after"], usize::from(added));
+        let location = &lift["locations"][0];
+        assert_eq!(location["track"], 0);
+        assert_eq!(location["channel"], 0);
+        assert_eq!(location["tick"], 960);
+        assert_eq!(
+            location["before_notes"],
+            if added { json!([]) } else { note.clone() }
+        );
+        assert_eq!(
+            location["after_notes"],
+            if added { note.clone() } else { json!([]) }
+        );
+    }
+
+    // The lift one Tick earlier is a Controller difference, not a disclosure.
+    let split = take("one-tick.mid", 360, Some(960), 961);
+    let reading = diff_json(before.to_str().unwrap(), &split);
+    assert_eq!(reading["not_compared"], json!([]));
+    assert_eq!(reading["controllers"][0]["controller"], 66);
+    assert_eq!(reading["controllers"][0]["from"], 960);
+    assert_eq!(reading["controllers"][0]["until"], 961);
+
+    // The key still down: the lift changes nothing.
+    let held_base = take("held-restated.mid", 1440, None, 960);
+    let held_pulse = take("held-pulse.mid", 1440, Some(960), 960);
+    for (left, right) in [(&held_base, &held_pulse), (&held_pulse, &held_base)] {
+        assert_eq!(
+            common::human_output(&["diff", left.to_str().unwrap(), right.to_str().unwrap()]).trim(),
+            "no differences"
+        );
+    }
+
+    // A restatement without a lift.
+    let restated = fixture_with(
+        before.to_str().unwrap(),
+        dir.path(),
+        "plain-restatement",
+        |tracks| {
+            add(tracks, 0, 960, common::control_change(960, 66, 127).1);
         },
     );
     assert_eq!(

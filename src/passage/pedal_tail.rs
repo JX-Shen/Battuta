@@ -218,8 +218,9 @@ fn restruck(open: &Note, other: &Note, events: &[Event]) -> bool {
     after_open || could_sound_at(other, events, (open.start, open.track, open.on_event))
 }
 
-/// Notes whose sustain is ended by a damper lift followed by a re-press on
-/// the same track and Tick (#134). The Controller timeline reads the re-press.
+/// Notes whose sustain is ended by a damper or sostenuto lift followed by a
+/// re-press on the same track and Tick (#134, #163). The Controller timeline
+/// reads the re-press.
 pub(crate) fn damper_lifts(
     smf: &Smf<'_>,
     notes: &[Note],
@@ -237,15 +238,18 @@ pub(crate) fn damper_lifts(
             .events
             .chunk_by(|a, b| a.tick == b.tick && a.track == b.track)
         {
-            let mut damper = events.iter().rev().filter_map(|event| match event.action {
-                Action::Pedal(PedalAction::Damper(down)) => Some(down),
-                _ => None,
-            });
-            if damper.next() == Some(true) && damper.any(|down| !down) {
-                by_tick
-                    .entry(events[0].tick)
-                    .or_default()
-                    .push(events[0].track);
+            for pedal in [PedalAction::Damper, PedalAction::Sostenuto] {
+                let mut written = events.iter().rev().filter_map(|event| match event.action {
+                    Action::Pedal(action) if action == pedal(true) => Some(true),
+                    Action::Pedal(action) if action == pedal(false) => Some(false),
+                    _ => None,
+                });
+                if written.next() == Some(true) && written.any(|down| !down) {
+                    by_tick
+                        .entry(events[0].tick)
+                        .or_default()
+                        .push((events[0].track, Action::Pedal(pedal(false))));
+                }
             }
         }
         by_tick
@@ -270,16 +274,14 @@ pub(crate) fn damper_lifts(
         let Some(tick) = replay_voice(note, timeline(), Some(last_tick)).stopped_at else {
             continue;
         };
-        for &track in sites[channel].get(&tick).into_iter().flatten() {
+        for &(track, lift) in sites[channel].get(&tick).into_iter().flatten() {
             if independent && track != note.track {
                 continue;
             }
             // Taking away this lift must leave the voice sounding. The same
             // model accounts for held keys, either pedal and cross-track cuts.
-            let kept = timeline().filter(|event| {
-                (event.track, event.tick, event.action)
-                    != (track, tick, Action::Pedal(PedalAction::Damper(false)))
-            });
+            let kept = timeline()
+                .filter(|event| (event.track, event.tick, event.action) != (track, tick, lift));
             if !replay_voice(note, kept, Some(tick)).could_have_stopped {
                 lifts
                     .entry((track, tick, note.channel))

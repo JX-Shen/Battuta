@@ -32,7 +32,7 @@ pub enum Uncompared {
     /// Controllers is one too: what it does to a Controller the Take had set is
     /// compared, as that Controller's reading, and the event is not (#63).
     ChannelMode,
-    /// A damper lift that ends sustain before the pedal is pressed again at the same Tick (#134).
+    /// A damper or sostenuto lift that ends a note before the pedal is pressed again at the same Tick (#134, #163).
     DamperLift,
     /// The velocity a note-off carries. The release itself is compared, as the
     /// end of its note; this byte of it is not.
