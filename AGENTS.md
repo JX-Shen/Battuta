@@ -287,8 +287,8 @@ release that changed anything an agent is told about.
 **Run it with a small model, forbidden from opening the source.** A strong
 model fills a gap in the help from what it already knows, and a small one stops
 there, so the small model shows where the gap is. In 0.4.1 a Haiku run found
-two help gaps and one false summary (#166), none of which the stronger runs had
-reported. When it has to guess what an output means, that is a defect in the
+two help gaps and one false summary (#166) that the release's implementers
+and reviewers had all missed. When it has to guess what an output means, that is a defect in the
 help, not in the model.
 
 **Listen before the tag, not after.** An issue that closes with a listening
