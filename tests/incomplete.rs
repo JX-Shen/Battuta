@@ -509,3 +509,102 @@ fn complete_takes_report_the_earliest_written_pending_strike() {
         ])
     );
 }
+
+/// Format 1, 480 PPQ: track 0 strikes C4 on channel 0 at Tick 0; track 1 holds
+/// `second` (delta-time-first event bytes), and track 0 also holds `first_tail`
+/// after the strike.
+fn two_track_take(first_tail: &[u8], second: &[u8]) -> Vec<u8> {
+    let mut bytes = b"MThd\0\0\0\x06\0\x01\0\x02\x01\xe0".to_vec();
+    for events in [
+        [&[0, 0x90, 0x3c, 0x50][..], first_tail].concat(),
+        second.to_vec(),
+    ] {
+        let body = [&events[..], &[0, 0xff, 0x2f, 0]].concat();
+        bytes.extend_from_slice(b"MTrk");
+        bytes.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(&body);
+    }
+    bytes
+}
+
+fn refusal_of(command: &[&str], bytes: &[u8], name: &str) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let path = take(dir.path(), name, bytes);
+    let own = take(
+        dir.path(),
+        "own.mid",
+        &two_track_take(&[0x64, 0x80, 0x3c, 0x40], &[]),
+    );
+    let mut args: Vec<std::ffi::OsString> = command.iter().map(Into::into).collect();
+    match command[0] {
+        "diff" => args.extend([path.into(), own.into()]),
+        "derive" => args.extend([
+            "-o".into(),
+            dir.path().join("out.mid").into(),
+            own.into(),
+            path.into(),
+        ]),
+        _ => args.push(path.into()),
+    }
+    let output = mid().args(args).output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    String::from_utf8(output.stderr).unwrap()
+}
+
+#[test]
+fn a_release_on_another_track_is_stated_where_it_is() {
+    // Released on track 1 at Tick 180, by a note-off.
+    let off = two_track_take(&[], &[0x81, 0x34, 0x80, 0x3c, 0x40]);
+    // The same release written as a note-on with velocity 0.
+    let zero = two_track_take(&[], &[0x81, 0x34, 0x90, 0x3c, 0x00]);
+    for bytes in [&off, &zero] {
+        for command in [
+            &["inspect"][..],
+            &["inspect", "--json"],
+            &["diff"],
+            &["diff", "--json"],
+            &["derive"],
+            &["derive", "--json"],
+        ] {
+            let stderr = refusal_of(command, bytes, "elsewhere.mid");
+            assert!(
+                stderr.contains(
+                    "track 0 has a note on channel 0, pitch 60, that is released on track 1 at tick 180"
+                ),
+                "{command:?}: {stderr}"
+            );
+            assert!(!stderr.contains("never released"), "{stderr}");
+        }
+    }
+}
+
+#[test]
+fn a_release_of_another_channel_or_pitch_on_another_track_is_not_this_strike_s() {
+    for release in [
+        [0x81, 0x34, 0x81, 0x3c, 0x40],
+        [0x81, 0x34, 0x80, 0x3d, 0x40],
+    ] {
+        let stderr = refusal_of(
+            &["inspect"],
+            &two_track_take(&[], &release),
+            "elsewhere-other.mid",
+        );
+        assert!(
+            stderr.contains("track 0 has a note on channel 0, pitch 60, that is never released"),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
+fn a_note_released_on_its_own_track_is_not_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = take(
+        dir.path(),
+        "own.mid",
+        &two_track_take(&[0x64, 0x80, 0x3c, 0x40], &[]),
+    );
+    let output = mid().arg("inspect").arg(path).output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+}

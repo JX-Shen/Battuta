@@ -111,6 +111,18 @@ pub enum Error {
         pitch: u8,
     },
 
+    #[error(
+        "track {track} has a note on channel {channel}, pitch {pitch}, that is released on \
+         track {release_track} at tick {release_tick}, not on the track that strikes it"
+    )]
+    ReleasedOnAnotherTrack {
+        track: usize,
+        channel: u8,
+        pitch: u8,
+        release_track: usize,
+        release_tick: u32,
+    },
+
     #[error("{path} states 0 ticks per quarter note, so nothing in it can be placed in time")]
     ZeroPpq { path: PathBuf },
 

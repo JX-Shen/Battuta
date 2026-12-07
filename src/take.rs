@@ -888,7 +888,18 @@ impl Take {
                 .iter()
                 .filter_map(|(key, strikes)| strikes.first().map(|strike| (key, strike)))
                 .min_by_key(|(_, strike)| strike.on_event);
-            if let Some((&(channel, pitch), _)) = first_pending {
+            if let Some((&(channel, pitch), strike)) = first_pending {
+                if let Some((release_track, release_tick)) =
+                    release_elsewhere(&smf.tracks, track_index, channel, pitch, strike.start)
+                {
+                    return Err(Error::ReleasedOnAnotherTrack {
+                        track: track_index,
+                        channel,
+                        pitch,
+                        release_track,
+                        release_tick,
+                    });
+                }
                 return Err(Error::UnterminatedNote {
                     track: track_index,
                     channel,
@@ -929,6 +940,46 @@ impl Take {
             })
             .collect())
     }
+}
+
+/// The first release of a channel and pitch on a track other than the strike's,
+/// at or after the strike's Tick: the earliest Tick, then the lowest track (#149).
+fn release_elsewhere(
+    tracks: &[Vec<TrackEvent<'_>>],
+    strike_track: usize,
+    channel: u8,
+    pitch: u8,
+    strike_tick: u32,
+) -> Option<(usize, u32)> {
+    let mut found: Option<(u32, usize)> = None;
+    for (index, events) in tracks.iter().enumerate() {
+        if index == strike_track {
+            continue;
+        }
+        let mut tick = 0u32;
+        for event in events {
+            tick += event.delta.as_int();
+            let TrackEventKind::Midi {
+                channel: ch,
+                message,
+            } = event.kind
+            else {
+                continue;
+            };
+            let released = match message {
+                MidiMessage::NoteOff { key, .. } => key.as_int() == pitch,
+                MidiMessage::NoteOn { key, vel } => key.as_int() == pitch && vel.as_int() == 0,
+                _ => false,
+            };
+            if released && ch.as_int() == channel && tick >= strike_tick {
+                if found.is_none_or(|(best, _)| tick < best) {
+                    found = Some((tick, index));
+                }
+                break;
+            }
+        }
+    }
+    found.map(|(tick, track)| (track, tick))
 }
 
 /// A note-on waiting for the note-off that ends it.
