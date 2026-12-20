@@ -10,6 +10,7 @@ rust-version = "1.85"
 description = "The core of Battuta: read, change, compare and audition a Take."
 license = "MIT"
 repository = "https://github.com/JX-Shen/Battuta"
+homepage = "https://jxshen.me/projects/battuta/"
 readme = "README.md"
 keywords = ["midi", "music", "diff", "agent", "cli"]
 categories = ["command-line-utilities", "multimedia::audio", "parser-implementations"]
